@@ -69,7 +69,7 @@ static void logf(const char* fmt, ...)
 {
 	va_list ap;
 	va_start(ap, fmt);
-	std::printf("[inj] ");
+	std::printf("skin ");
 	std::vprintf(fmt, ap);
 	std::printf("\n");
 	std::fflush(stdout);
@@ -78,7 +78,7 @@ static void logf(const char* fmt, ...)
 	va_start(ap, fmt);
 	ensure_log();
 	if (g_logFile) {
-		std::fprintf(g_logFile, "[inj] ");
+		std::fprintf(g_logFile, "skin ");
 		std::vfprintf(g_logFile, fmt, ap);
 		std::fprintf(g_logFile, "\n");
 		std::fflush(g_logFile);
@@ -90,7 +90,7 @@ static void loge(const char* fmt, ...)
 {
 	va_list ap;
 	va_start(ap, fmt);
-	std::printf("[inj] 错误: ");
+	std::printf("skin 错误: ");
 	std::vprintf(fmt, ap);
 	std::printf("\n");
 	std::fflush(stdout);
@@ -99,7 +99,7 @@ static void loge(const char* fmt, ...)
 	va_start(ap, fmt);
 	ensure_log();
 	if (g_logFile) {
-		std::fprintf(g_logFile, "[inj] 错误: ");
+		std::fprintf(g_logFile, "skin 错误: ");
 		std::vfprintf(g_logFile, fmt, ap);
 		std::fprintf(g_logFile, "\n");
 		std::fflush(g_logFile);
@@ -350,7 +350,20 @@ static bool hook_thread(HMODULE hmodSelf, DWORD tid, HOOKPROC proc, HHOOK& outHo
 {
 	outHook = ::SetWindowsHookExW(WH_GETMESSAGE, proc, hmodSelf, tid);
 	if (!outHook) {
-		loge("SetWindowsHookExW 失败, Win32=%lu", ::GetLastError());
+		loge("SetWindowsHookExW(WH_GETMESSAGE) 失败, Win32=%lu", ::GetLastError());
+		return false;
+	}
+	return true;
+}
+
+// 备选钩子：WH_CALLWNDPROC 在消息被"发送"到窗口过程时触发，
+// 不依赖目标线程调用 GetMessage 取消息。
+// 若 WH_GETMESSAGE 装了但回调不来，这个是首选替代。
+static bool hook_thread_callwndproc(HMODULE hmodSelf, DWORD tid, HOOKPROC proc, HHOOK& outHook)
+{
+	outHook = ::SetWindowsHookExW(WH_CALLWNDPROC, proc, hmodSelf, tid);
+	if (!outHook) {
+		loge("SetWindowsHookExW(WH_CALLWNDPROC) 失败, Win32=%lu", ::GetLastError());
 		return false;
 	}
 	return true;
@@ -439,7 +452,6 @@ static int real_main(int argc, wchar_t** argv)
 					break;
 				case Stage::Lobby:
 					logf("[等待] 已检测到客户端 LeagueClient.exe（大厅/选英雄/加载中）");
-					logf("       进入对局后 %ls 才会出现，届时自动注入。", kGameExe);
 					break;
 				case Stage::InGame:
 					logf("[等待] 对局进程已启动，正在选择目标窗口 ...");
@@ -465,6 +477,29 @@ static int real_main(int argc, wchar_t** argv)
 found:
 	logf("发现游戏 pid=%lu tid=%lu", target.pid, target.tid);
 	logf("目标窗口: %ls", target.title.c_str());
+
+	// 关键自检：tid 必须真的是该窗口的线程，且该线程属于目标进程。
+	// 若两者不一致，钩子会挂到别的线程上，永远不会在游戏窗口的消息泵里触发。
+	{
+		DWORD hwndPid{ 0 };
+		const auto hwndTid{ ::GetWindowThreadProcessId(target.hwnd, &hwndPid) };
+		logf("自检: 窗口 tid=%lu pid=%lu", hwndTid, hwndPid);
+		if (hwndTid != target.tid)
+			loge("自检失败：记录的 tid=%lu 与窗口实际 tid=%lu 不一致", target.tid, hwndTid);
+		if (hwndPid != target.pid)
+			loge("自检失败：窗口属于 pid=%lu，与目标 pid=%lu 不一致", hwndPid, target.pid);
+
+		// 确认线程仍存活
+		const auto th{ ::OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, target.tid) };
+		if (!th) {
+			loge("自检失败：无法打开线程 %lu (Win32=%lu)", target.tid, ::GetLastError());
+		} else {
+			DWORD code{ 0 };
+			if (::GetExitCodeThread(th, &code))
+				logf("自检: 线程 %lu 退出码=%lu (259=STILL_ACTIVE)", target.tid, code);
+			::CloseHandle(th);
+		}
+	}
 
 	if (probe) {
 		logf("--probe 模式：不实际注入。");
@@ -530,15 +565,36 @@ found:
 
 		// 第二条触发路径：直接给目标窗口发消息。
 		// WH_GETMESSAGE 在目标线程 GetMessage/PeekMessage 取到该消息时回调。
-		// 走窗口消息比 PostThreadMessage 更可靠，因为它不要求调用方与目标
-		// 属于同一会话的消息队列语义，且游戏窗口一定在处理自己的消息。
-		for (int k = 0; k < 5; ++k) {
-			DWORD_PTR r{ 0 };
-			::SendMessageTimeoutW(target.hwnd, WM_NULL, 0, 0,
-				SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &r);
-			::Sleep(50);
+		// 走窗口消息比 PostThreadMessage 更可靠：SendMessage 会同步进入
+		// 目标窗口过程，强制其消息泵运转一次。
+		//
+		// 必须检查返回值：SendMessageTimeoutW 返回 0 表示超时或失败，
+		// 此时说明消息根本没被处理，钩子自然也不会触发。
+		// 之前只调用不检查，等于放弃了这条最重要的判据。
+		{
+			int sent{ 0 };
+			for (int k = 0; k < 5; ++k) {
+				DWORD_PTR r{ 0 };
+				const auto ok{ ::SendMessageTimeoutW(
+					target.hwnd, WM_NULL, 0, 0,
+					SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &r) };
+				if (ok) {
+					++sent;
+				} else {
+					const auto err{ ::GetLastError() };
+					loge("SendMessageTimeoutW 失败 (Win32=%lu)", err);
+					if (err == 1400)      // ERROR_INVALID_WINDOW_HANDLE
+						loge("窗口句柄失效，窗口可能已销毁");
+					else if (err == 1460) // ERROR_TIMEOUT
+						loge("目标窗口 500ms 内未处理消息，该线程可能已挂起或阻塞");
+				}
+				::Sleep(50);
+			}
+			if (sent)
+				logf("已向目标窗口发送 WM_NULL %d/5 次并收到应答", sent);
+			else
+				loge("目标窗口未应答任何 WM_NULL —— 该窗口的消息泵不可用");
 		}
-		logf("已向目标窗口发送 WM_NULL 触发消息处理");
 
 		// 两级等待，用于区分失败原因：
 		//   Hooked_v2 —— HookProc 首次被调用，说明 DLL 确实已映射进游戏
@@ -556,19 +612,46 @@ found:
 
 		const auto waitHooked{ ::WaitForSingleObject(evHooked, 20000) };
 		if (waitHooked != WAIT_OBJECT_0) {
-			::CloseHandle(evHooked);
-			::CloseHandle(evReady);
+			// WH_GETMESSAGE 未触发。先别放弃：换成 WH_CALLWNDPROC 再试一次。
+			// 后者在"消息发送到窗口过程"时触发，不依赖 GetMessage。
+			loge("WH_GETMESSAGE 20 秒内未触发，改用 WH_CALLWNDPROC 重试 ...");
 			::UnhookWindowsHookEx(hook);
 
-			loge("20 秒内 HookProc 未被调用 —— DLL 没有真正进入游戏进程。");
-			loge("可能原因：");
-			loge("  1. 目标线程不处理 WM_GETMESSAGE 类消息（钩子不触发）");
-			loge("  2. 游戏为全屏独占，该线程不走常规消息循环");
-			loge("  3. ACE 拦截了全局/线程钩子");
-			logf("排查见 %%TEMP%%\\r3nz_inj.log");
+			HHOOK hook2{ nullptr };
+			if (hook_thread_callwndproc(hmodSelf, target.tid, proc, hook2)) {
+				logf("WH_CALLWNDPROC 挂钩成功，再次触发窗口消息 ...");
+
+				for (int k = 0; k < 5; ++k) {
+					DWORD_PTR r{ 0 };
+					const auto ok{ ::SendMessageTimeoutW(
+						target.hwnd, WM_NULL, 0, 0,
+						SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &r) };
+					if (!ok)
+						loge("WM_NULL 第 %d 次失败 (Win32=%lu)", k + 1, ::GetLastError());
+					::Sleep(50);
+				}
+
+				const auto wait2{ ::WaitForSingleObject(evHooked, 20000) };
+				if (wait2 == WAIT_OBJECT_0) {
+					logf("WH_CALLWNDPROC 生效，DLL 已进入游戏进程。");
+					hook = hook2;   // 用这个钩子继续
+					goto hooked_ok;
+				}
+				loge("WH_CALLWNDPROC 20 秒内仍未触发。");
+				::UnhookWindowsHookEx(hook2);
+			}
+
+			::CloseHandle(evHooked);
+			::CloseHandle(evReady);
+
+			loge("两种钩子均未触发，DLL 无法被映射进游戏进程。");
+			loge("已排除：进程存在、窗口选中、钩子注册成功、消息已投递。");
+			loge("待查：游戏窗口线程是否真的运行标准消息泵。");
+			logf("详细记录见 %%TEMP%%\\r3nz_inj.log");
 			return 8;
 		}
 
+	hooked_ok:
 		logf("DLL 已进入游戏进程（收到 Hooked 事件），等待初始化完成 ...");
 
 		const auto waitReady{ ::WaitForSingleObject(evReady, 30000) };
