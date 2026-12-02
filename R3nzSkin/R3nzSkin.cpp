@@ -1,4 +1,4 @@
-#pragma warning(disable : 6387 4715)
+﻿#pragma warning(disable : 6387 4715)
 
 #include <Windows.h>
 #include <clocale>
@@ -12,6 +12,9 @@
 #include "Memory.hpp"
 
 #include "SDK/GameState.hpp"
+
+// 由 hook_entry.cpp 提供（C 链接）
+extern "C" __declspec(dllimport) void __cdecl R3nzSkinSignalReady();
 
 bool WINAPI HideThread(const HANDLE hThread) noexcept
 {
@@ -33,6 +36,11 @@ bool WINAPI HideThread(const HANDLE hThread) noexcept
 __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp) noexcept
 {
 	using namespace std::chrono_literals;
+
+	// locale 在这里设置，不在 DllMain：
+	// DllMain 处于加载器锁内，setlocale 要拿 CRT locale 锁，容易死锁。
+	// 工作线程已经脱离了加载器锁，可以安全调用。
+	std::setlocale(LC_ALL, ".utf8");
 
 	cheatManager.start();
 	if (HideThread(::GetCurrentThread()))
@@ -67,7 +75,6 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 	cheatManager.hooks->install();
 
 	// 握手：告诉注入器"初始化完成"，而不是仅"挂钩成功"
-	extern void R3nzSkinSignalReady();
 	R3nzSkinSignalReady();
 		
 	while (cheatManager.cheatState)
@@ -86,10 +93,20 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 
 // 供 hook_entry.cpp 调用：由 SetWindowsHookEx 回调首次触发时起工作线程。
 // 必须是 C 链接且导出，否则 GetProcAddress 找不到。
+//
+// 用 CreateThread 而不是 _beginthreadex：
+//   本函数运行在游戏线程的钩子回调里。_beginthreadex 会触碰 CRT 的
+//   线程局部存储与初始化表，属于"在加载器锁/回调上下文里做重活"，
+//   实测会让目标线程的消息处理卡住。CreateThread 只走 kernel32。
+//   工作线程内部再按需使用 C++ 运行时即可（那时已脱离回调上下文）。
 extern "C" __declspec(dllexport) void __cdecl R3nzSkinStartWorker()
 {
-	::_beginthreadex(nullptr, 0u,
-		reinterpret_cast<_beginthreadex_proc_type>(DllAttach), nullptr, 0u, nullptr);
+	const HANDLE th = ::CreateThread(
+		nullptr, 0u,
+		reinterpret_cast<LPTHREAD_START_ROUTINE>(DllAttach),
+		nullptr, 0u, nullptr);
+	if (th)
+		::CloseHandle(th);
 }
 
 __declspec(safebuffers) BOOL APIENTRY DllMain(const HMODULE hModule, const DWORD reason, [[maybe_unused]] LPVOID reserved)
@@ -99,11 +116,16 @@ __declspec(safebuffers) BOOL APIENTRY DllMain(const HMODULE hModule, const DWORD
 	if (reason != DLL_PROCESS_ATTACH)
 		return FALSE;
 
-	HideThread(hModule);
-	std::setlocale(LC_ALL, ".utf8");
-
-	// 不在此处启动 DllAttach —— 见文件顶部的说明。
-	// 初始化由 R3nzSkinHookProc 首次被调用时经 R3nzSkinStartWorker 发起。
+	// DllMain 处于加载器锁内，只能做最轻的事。
+	//
+	// 已移除 std::setlocale(LC_ALL, ".utf8")：
+	//   它要拿 CRT 的 locale 锁，而 CRT 初始化本身在加载器锁内，
+	//   在钩子映射路径上调用会显著延长持锁时间，甚至死锁。
+	//   实测表现就是装钩子后目标线程的 SendMessage 全部超时。
+	//   locale 改到工作线程（DllAttach）里设置。
+	//
+	// 同样不在此处起线程：初始化由 R3nzSkinHookProc 首次被调用时
+	// 经 R3nzSkinStartWorker 发起。
 	::CloseHandle(hModule);
 	return TRUE;
 }
