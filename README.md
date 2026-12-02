@@ -110,6 +110,8 @@ python tools\pe_probe\dll_import_probe.py artifacts\p3-injector\R3nzSkin_Injecto
 
 完整步骤与预期输出见 [docs/06-交付与使用.md](docs/06-交付与使用.md)。
 
+**换肤怎么操作**（菜单结构、快捷切肤、为什么可能没效果）见 [docs/10-注入后如何换肤.md](docs/10-注入后如何换肤.md)。
+
 ### 调试入口
 
 | 想知道 | 看哪里 |
@@ -146,7 +148,6 @@ python tools\pe_probe\dll_import_probe.py artifacts\p3-injector\R3nzSkin_Injecto
 │
 ├── docs/                     完整开发文档（从 01 开始读）
 ├── artifacts/                构建产物与阶段记录（二进制不入库）
-├── PythonScripts/            上游附带的辅助脚本
 └── R3nzSkin.sln              VS 解决方案
 ```
 

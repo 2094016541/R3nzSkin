@@ -6,13 +6,26 @@ jobs:
   build:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [windows-2022]
+        # VS2026 on windows-2025 image ships the v145 toolset, which the
+        # project requires (VS2026 dropped v143). windows-2022 has only v143
+        # and would fail with MSB8020.
+        os: [windows-2025]
         configuration: [RiotGamesServers, ChinaServer]
     steps:
-    - uses: actions/checkout@v3.5.2
+    - uses: actions/checkout@v4
+
     - name: Add msbuild to PATH
-      uses: microsoft/setup-msbuild@v1.3.1
+      uses: microsoft/setup-msbuild@v2
+
     - name: Build
       shell: cmd
-      run: msbuild R3nzSkin/R3nzSkin.vcxproj /p:Platform=x64 /p:Configuration=${{ matrix.configuration }}
+      run: msbuild R3nzSkin/R3nzSkin.vcxproj /p:Platform=x64 /p:Configuration=${{ matrix.configuration }} /m /v:m
+
+    - name: Verify output is x64 DLL
+      shell: pwsh
+      run: |
+        $dll = "Release/${{ matrix.configuration }}/R3nzSkin.dll"
+        if (-not (Test-Path $dll)) { throw "missing $dll" }
+        python -c "import sys; d=open(sys.argv[1],'rb').read(); import struct; e=struct.unpack_from('<I',d,0x3C)[0]; m=struct.unpack_from('<H',d,e+4)[0]; print('machine=0x%04X' % m); sys.exit(0 if m==0x8664 else 1)" $dll
