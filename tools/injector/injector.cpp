@@ -1,4 +1,4 @@
-﻿// R3nzSkin 注入器（纯 C++ 控制台版）
+// R3nzSkin 注入器（纯 C++ 控制台版）
 //
 // 与上游 Injector 的区别：
 //   1. 注入原语：VirtualAllocEx + WriteProcessMemory + NtCreateThreadEx
@@ -503,6 +503,43 @@ found:
 
 		logf("挂钩成功，等待 DLL 进入游戏进程 ...");
 
+		// WH_GETMESSAGE 型钩子只在目标线程"取消息"时被调用。
+		// 游戏渲染线程在稳态下可能长时间不产生新消息，回调就不会发生。
+		// 主动向该线程投递若干条空消息，逼它走一次消息泵。
+		// 这是让钩子生效的必要动作，不是可选优化。
+		logf("主动触发目标线程消息泵 ...");
+		{
+			int posted{ 0 };
+			DWORD lastErr{ 0 };
+			for (int k = 0; k < 5; ++k) {
+				if (::PostThreadMessageW(target.tid, WM_NULL, 0, 0))
+					++posted;
+				else
+					lastErr = ::GetLastError();
+				::Sleep(50);
+			}
+			if (posted == 0) {
+				// 1444 = ERROR_INVALID_THREAD_ID
+				loge("PostThreadMessage 全部失败 (Win32=%lu)，无法触发消息泵。", lastErr);
+				if (lastErr == 1444)
+					loge("线程 %lu 已不存在或没有消息队列。", target.tid);
+			} else {
+				logf("已投递 %d/5 条消息到 tid=%lu", posted, target.tid);
+			}
+		}
+
+		// 第二条触发路径：直接给目标窗口发消息。
+		// WH_GETMESSAGE 在目标线程 GetMessage/PeekMessage 取到该消息时回调。
+		// 走窗口消息比 PostThreadMessage 更可靠，因为它不要求调用方与目标
+		// 属于同一会话的消息队列语义，且游戏窗口一定在处理自己的消息。
+		for (int k = 0; k < 5; ++k) {
+			DWORD_PTR r{ 0 };
+			::SendMessageTimeoutW(target.hwnd, WM_NULL, 0, 0,
+				SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &r);
+			::Sleep(50);
+		}
+		logf("已向目标窗口发送 WM_NULL 触发消息处理");
+
 		// 两级等待，用于区分失败原因：
 		//   Hooked_v2 —— HookProc 首次被调用，说明 DLL 确实已映射进游戏
 		//   Ready_v1  —— 初始化全部完成
@@ -595,12 +632,14 @@ int wmain(int argc, wchar_t** argv)
 	}
 
 	if (launched_from_explorer()) {
+		// 关键：先 flush 所有输出，再等按键。
+		// 否则控制台缓冲区里的内容可能还没刷出来，用户以为程序"没输出"。
 		std::printf("\n按任意键关闭窗口……\n");
 		std::fflush(stdout);
-		// 用 _getch：ReadConsoleW 走行缓冲，必须回车才返回，
-		// 与"按任意键"的语义不符。
-		::FlushConsoleInputBuffer(::GetStdHandle(STD_INPUT_HANDLE));
-		_getch();
+		::FlushFileBuffers(::GetStdHandle(STD_OUTPUT_HANDLE));
+
+		// 不用 FlushConsoleInputBuffer：部分终端下它会把按键吃掉。
+		(void)_getch();
 	}
 	return rc;
 }
