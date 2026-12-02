@@ -1,4 +1,4 @@
-﻿// R3nzSkin 注入器（纯 C++ 控制台版）
+// R3nzSkin 注入器（纯 C++ 控制台版）
 //
 // 与上游 Injector 的区别：
 //   1. 注入原语：VirtualAllocEx + WriteProcessMemory + NtCreateThreadEx
@@ -412,32 +412,52 @@ static int real_main(int argc, wchar_t** argv)
 		}
 	} else {
 		logf("正在等待 %ls ...（先启动本程序，再启动游戏）", kGameExe);
+		logf("提示：在大厅/选英雄阶段看不到该进程是正常的 —— 它只在进入对局时创建。");
+
+		bool lastClient = false;      // 上一轮 LeagueClient.exe 是否存在
+		bool announcedLobby = false;  // 是否已提示"检测到大厅"
+
 		for (int round = 0; round < 30 * 60; ++round) {   // 最多等 30 分钟
 			const auto pids{ pids_of(kGameExe) };
 
-			// 每 10 秒记录一次探测详情，便于判断是"没进程"还是"有进程但选不到窗口"
-			if (round % 10 == 0) {
-				if (pids.empty()) {
-					logf("[probe %d] 未找到 %ls 进程", round, kGameExe);
-				} else {
+			// 状态变化时立刻打印，不等到下一个 5 秒点位
+			const bool hasClient{ !pids_of(L"LeagueClient.exe").empty() };
+
+			if (!pids.empty()) {
+				// ---- 已进入对局：有对局进程 ----
+				for (auto pid : pids) {
+					if (find_target(pid, target))
+						goto found;
+				}
+
+				// 有进程但选不到窗口
+				if (round % 5 == 0) {
 					for (auto pid : pids) {
-						Target t{};
-						const bool ok{ find_target(pid, t) };
-						if (ok) {
-							logf("[probe %d] pid=%lu -> 命中 tid=%lu 标题=%ls",
-								round, pid, t.tid, t.title.c_str());
-						} else {
-							logf("[probe %d] pid=%lu -> 未选出窗口（无顶层窗口，或不应答 WM_NULL）",
-								round, pid);
-						}
+						logf("[等待 %ds] 对局进程已启动 pid=%lu，但尚无可用窗口"
+							"（正在加载，或窗口未响应）", round, pid);
+					}
+				}
+			} else {
+				// ---- 还没进对局 ----
+				if (hasClient && !announcedLobby) {
+					logf("[状态] 已检测到客户端 LeagueClient.exe（大厅/选英雄/加载中）");
+					logf("       进入对局后 %ls 才会出现，届时自动注入。", kGameExe);
+					announcedLobby = true;
+				} else if (!hasClient && lastClient) {
+					logf("[状态] 客户端已退出");
+					announcedLobby = false;
+				}
+
+				if (round % 5 == 0) {
+					if (hasClient) {
+						logf("[等待 %ds] 在大厅或加载中，尚未进入对局", round);
+					} else {
+						logf("[等待 %ds] 未检测到游戏客户端，请启动游戏", round);
 					}
 				}
 			}
 
-			for (auto pid : pids) {
-				if (find_target(pid, target))
-					goto found;
-			}
+			lastClient = hasClient;
 			::Sleep(1000);
 		}
 		loge("等待超时（30 分钟），未发现可注入的游戏窗口。");
