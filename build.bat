@@ -176,5 +176,7 @@ del /q "%ROOT%\tools\injector\*.obj" >nul 2>&1
 del /q "%ROOT%\artifacts\p3-injector\R3nzSkin.dll" >nul 2>&1
 del /q "%ROOT%\artifacts\p3-injector\R3nzSkin_Injector.exe" >nul 2>&1
 del /q "%ROOT%\artifacts\p3-injector\R3nzSkin_Injector_new.exe" >nul 2>&1
+del /q "%ROOT%\artifacts\p3-injector\R3nzSkin.exp" >nul 2>&1
+del /q "%ROOT%\artifacts\p3-injector\R3nzSkin.lib" >nul 2>&1
 echo Íê³É¡£
 exit /b 0
