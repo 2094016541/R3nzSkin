@@ -1,4 +1,4 @@
-// R3nzSkin 注入器（纯 C++ 控制台版）
+﻿// R3nzSkin 注入器（纯 C++ 控制台版）
 //
 // 与上游 Injector 的区别：
 //   1. 注入原语：VirtualAllocEx + WriteProcessMemory + NtCreateThreadEx
@@ -44,6 +44,25 @@ static const wchar_t* kReadyEventName = L"R3nzSkin_Ready_v1";
 static constexpr int kMaxHookAttempts = 5;
 
 // ---- 日志 ----
+// 同时写控制台与 %TEMP%\r3nz_inj.log。
+// 后者是必需的：用完提权重启后控制台可能一闪而过（甚至看不到），
+// 只有落盘日志才能事后判断走到哪一步、为什么退出。
+static FILE* g_logFile{ nullptr };
+
+static void ensure_log()
+{
+	if (g_logFile)
+		return;
+
+	wchar_t tmp[MAX_PATH]{};
+	if (!::GetTempPathW(MAX_PATH, tmp))
+		return;
+
+	std::wstring path{ tmp };
+	path += L"r3nz_inj.log";
+	::_wfopen_s(&g_logFile, path.c_str(), L"a");
+}
+
 static void logf(const char* fmt, ...)
 {
 	va_list ap;
@@ -52,6 +71,16 @@ static void logf(const char* fmt, ...)
 	std::vprintf(fmt, ap);
 	std::printf("\n");
 	std::fflush(stdout);
+	va_end(ap);
+
+	va_start(ap, fmt);
+	ensure_log();
+	if (g_logFile) {
+		std::fprintf(g_logFile, "[inj] ");
+		std::vfprintf(g_logFile, fmt, ap);
+		std::fprintf(g_logFile, "\n");
+		std::fflush(g_logFile);
+	}
 	va_end(ap);
 }
 
@@ -64,6 +93,36 @@ static void loge(const char* fmt, ...)
 	std::printf("\n");
 	std::fflush(stdout);
 	va_end(ap);
+
+	va_start(ap, fmt);
+	ensure_log();
+	if (g_logFile) {
+		std::fprintf(g_logFile, "[inj] 错误: ");
+		std::vfprintf(g_logFile, fmt, ap);
+		std::fprintf(g_logFile, "\n");
+		std::fflush(g_logFile);
+	}
+	va_end(ap);
+}
+
+// 关键节点额外记录，便于事后确认进程启动与参数
+static void log_boot(int argc, wchar_t** argv)
+{
+	ensure_log();
+	if (!g_logFile)
+		return;
+
+	SYSTEMTIME st{};
+	::GetLocalTime(&st);
+	std::fprintf(g_logFile,
+		"\n===== %04d-%02d-%02d %02d:%02d:%02d  启动 =====\n",
+		st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+	std::fprintf(g_logFile, "argv:");
+	for (int i = 0; i < argc; ++i)
+		std::fprintf(g_logFile, " %ls", argv[i] ? argv[i] : L"(null)");
+	std::fprintf(g_logFile, "\n");
+	std::fflush(g_logFile);
 }
 
 // ---- 提权 ----
@@ -98,11 +157,15 @@ static int relaunch_elevated()
 	}
 	args += L" --no-elevate";
 
+	logf("需要管理员权限，正在请求提权……原窗口即将关闭。");
+
 	const auto rc{ reinterpret_cast<INT_PTR>(::ShellExecuteW(
 		nullptr, L"runas", exe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL)) };
 
 	if (rc > 32) {
-		logf("已请求管理员权限，请在弹出的新窗口查看结果。");
+		// 新窗口是本程序自己起的，由它打印后续内容。
+		// 这里等一小会让用户能看清这一行，然后退出。
+		::Sleep(1500);
 		return 0;
 	}
 	loge("提权失败 (ShellExecuteW=%lld)。请手动右键 -> 以管理员身份运行。", (long long)rc);
@@ -278,13 +341,15 @@ static bool hook_thread(HMODULE hmodSelf, DWORD tid, HOOKPROC proc, HHOOK& outHo
 	return true;
 }
 
-int wmain(int argc, wchar_t** argv)
+static int real_main(int argc, wchar_t** argv)
 {
 	// 控制台输出是 UTF-8 文本（源码经 /utf-8 编译，字面量即 UTF-8 字节）。
 	// 默认代码页是 GBK(936)，不切换就会显示成"鑻遍泟"这类乱码。
 	// 输入同样切到 UTF-8，避免 --dll 传入中文路径时读错。
 	::SetConsoleOutputCP(CP_UTF8);
 	::SetConsoleCP(CP_UTF8);
+
+	log_boot(argc, argv);
 
 	bool probe{ false };
 	bool allowElevate{ true };
@@ -430,4 +495,37 @@ found:
 
 	::FreeLibrary(hmodSelf);
 	return 9;
+}
+// ---- 统一出口 ----
+// 双击运行时，进程退出会连控制台一起关掉，导致错误信息一闪而过。
+// 这里包一层：正常交互（有父控制台、从命令行调用）时不停顿；
+// 从资源管理器双击启动时（控制台是新建的、且以非 0 退出号结束）等待按键。
+static bool launched_from_explorer()
+{
+	// 双击启动时没有父控制台，GetConsoleProcessList 只返回自己
+	DWORD pids[8]{};
+	const auto n{ ::GetConsoleProcessList(pids, 8) };
+	return n <= 1;
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+	const auto rc{ real_main(argc, argv) };
+
+	ensure_log();
+	if (g_logFile) {
+		std::fprintf(g_logFile, "===== 退出码 %d =====\n", rc);
+		std::fflush(g_logFile);
+		std::fclose(g_logFile);
+		g_logFile = nullptr;
+	}
+
+	if (launched_from_explorer()) {
+		std::printf("\n按任意键关闭窗口……\n");
+		::FlushConsoleInputBuffer(::GetStdHandle(STD_INPUT_HANDLE));
+		wchar_t ch{};
+		DWORD read{ 0 };
+		::ReadConsoleW(::GetStdHandle(STD_INPUT_HANDLE), &ch, 1, &read, nullptr);
+	}
+	return rc;
 }
