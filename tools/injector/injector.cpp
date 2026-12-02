@@ -1,4 +1,4 @@
-// R3nzSkin 注入器（纯 C++ 控制台版）
+﻿// R3nzSkin 注入器（纯 C++ 控制台版）
 //
 // 与上游 Injector 的区别：
 //   1. 注入原语：VirtualAllocEx + WriteProcessMemory + NtCreateThreadEx
@@ -239,7 +239,14 @@ static BOOL CALLBACK enum_windows_proc(HWND hwnd, LPARAM lparam)
 	}
 	const bool named{ lower.find(L"league of legends") != std::wstring::npos };
 
-	const int score{ (visible ? 1 : 0) + (named ? 2 : 0) };
+	// 硬性门槛：必须是可见窗口，且标题含 league of legends。
+	// 只靠打分不够 —— bestScore 从 -1 起，第一个遇到的窗口（哪怕打分 0，
+	// 例如 BaseWndA9T4 / Default IME / Temp Window）会被直接选中，
+	// 挂到那些内部窗口的线程上，钩子自然不触发。
+	if (!visible || !named)
+		return TRUE;
+
+	const int score{ 2 };   // 可见 + 命名，固定最高
 	if (score > s->bestScore) {
 		s->bestScore = score;
 		s->bestHwnd = hwnd;
@@ -412,52 +419,43 @@ static int real_main(int argc, wchar_t** argv)
 		}
 	} else {
 		logf("正在等待 %ls ...（先启动本程序，再启动游戏）", kGameExe);
-		logf("提示：在大厅/选英雄阶段看不到该进程是正常的 —— 它只在进入对局时创建。");
 
-		bool lastClient = false;      // 上一轮 LeagueClient.exe 是否存在
-		bool announcedLobby = false;  // 是否已提示"检测到大厅"
+		// 只在状态变化时打印一次，避免刷屏
+		enum class Stage { NoClient, Lobby, InGame };
+		Stage last{ Stage::NoClient };
+		bool first{ true };
 
 		for (int round = 0; round < 30 * 60; ++round) {   // 最多等 30 分钟
 			const auto pids{ pids_of(kGameExe) };
-
-			// 状态变化时立刻打印，不等到下一个 5 秒点位
 			const bool hasClient{ !pids_of(L"LeagueClient.exe").empty() };
 
-			if (!pids.empty()) {
-				// ---- 已进入对局：有对局进程 ----
+			const Stage stage{ !pids.empty() ? Stage::InGame
+				: (hasClient ? Stage::Lobby : Stage::NoClient) };
+
+			if (first || stage != last) {
+				switch (stage) {
+				case Stage::NoClient:
+					logf("[等待] 未检测到游戏客户端，请启动游戏");
+					break;
+				case Stage::Lobby:
+					logf("[等待] 已检测到客户端 LeagueClient.exe（大厅/选英雄/加载中）");
+					logf("       进入对局后 %ls 才会出现，届时自动注入。", kGameExe);
+					break;
+				case Stage::InGame:
+					logf("[等待] 对局进程已启动，正在选择目标窗口 ...");
+					break;
+				}
+				last = stage;
+				first = false;
+			}
+
+			if (stage == Stage::InGame) {
 				for (auto pid : pids) {
 					if (find_target(pid, target))
 						goto found;
 				}
-
-				// 有进程但选不到窗口
-				if (round % 5 == 0) {
-					for (auto pid : pids) {
-						logf("[等待 %ds] 对局进程已启动 pid=%lu，但尚无可用窗口"
-							"（正在加载，或窗口未响应）", round, pid);
-					}
-				}
-			} else {
-				// ---- 还没进对局 ----
-				if (hasClient && !announcedLobby) {
-					logf("[状态] 已检测到客户端 LeagueClient.exe（大厅/选英雄/加载中）");
-					logf("       进入对局后 %ls 才会出现，届时自动注入。", kGameExe);
-					announcedLobby = true;
-				} else if (!hasClient && lastClient) {
-					logf("[状态] 客户端已退出");
-					announcedLobby = false;
-				}
-
-				if (round % 5 == 0) {
-					if (hasClient) {
-						logf("[等待 %ds] 在大厅或加载中，尚未进入对局", round);
-					} else {
-						logf("[等待 %ds] 未检测到游戏客户端，请启动游戏", round);
-					}
-				}
 			}
 
-			lastClient = hasClient;
 			::Sleep(1000);
 		}
 		loge("等待超时（30 分钟），未发现可注入的游戏窗口。");
