@@ -1,4 +1,4 @@
-﻿// R3nzSkin 注入器（纯 C++ 控制台版）
+// R3nzSkin 注入器（纯 C++ 控制台版）
 //
 // 与上游 Injector 的区别：
 //   1. 注入原语：VirtualAllocEx + WriteProcessMemory + NtCreateThreadEx
@@ -371,36 +371,44 @@ static bool hook_thread_callwndproc(HMODULE hmodSelf, DWORD tid, HOOKPROC proc, 
 }
 
 // 检查指定模块是否已加载进目标进程。
-// 这是判断"DLL 有没有被映射"的直接证据，不依赖任何事件或握手。
-static bool module_loaded(DWORD pid, const wchar_t* moduleName)
+// 返回三态：1=已加载，0=确定未加载，-1=无法判断（枚举被拒）。
+//
+// 不能把"枚举失败"当成"未加载"——游戏进程对 EnumProcessModulesEx
+// 可能返回 Win32=5(ACCESS_DENIED)，此时我们对模块列表一无所知。
+// 把无法判断误报成"从未被映射"会把人引向完全错误的修复方向。
+static int module_loaded(DWORD pid, const wchar_t* moduleName)
 {
 	const auto h{ ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid) };
 	if (!h) {
-		loge("OpenProcess 失败 (Win32=%lu)，无法枚举模块", ::GetLastError());
-		return false;
+		loge("OpenProcess 失败 (Win32=%lu)", ::GetLastError());
+		return -1;
 	}
 
-	bool found{ false };
+	int result{ -1 };
 	auto mods{ std::make_unique<HMODULE[]>(2048) };
 	DWORD needed{ 0 };
 	if (::K32EnumProcessModulesEx(h, mods.get(), 2048 * sizeof(HMODULE),
 		&needed, LIST_MODULES_ALL)) {
+		result = 0;
 		const auto count{ needed / sizeof(HMODULE) };
 		for (DWORD i = 0; i < count; ++i) {
 			wchar_t buf[MAX_PATH]{};
 			if (::K32GetModuleBaseNameW(h, mods[i], buf, MAX_PATH)) {
 				if (_wcsicmp(buf, moduleName) == 0) {
-					found = true;
+					result = 1;
 					break;
 				}
 			}
 		}
 	} else {
-		loge("EnumProcessModulesEx 失败 (Win32=%lu)", ::GetLastError());
+		const auto err{ ::GetLastError() };
+		loge("EnumProcessModulesEx 失败 (Win32=%lu)", err);
+		if (err == 5)
+			loge("目标进程拒绝模块枚举 —— 无法判断 DLL 是否已映射");
 	}
 
 	::CloseHandle(h);
-	return found;
+	return result;
 }
 
 static int real_main(int argc, wchar_t** argv)
@@ -560,6 +568,37 @@ found:
 	for (int attempt = 1; attempt <= kMaxHookAttempts; ++attempt) {
 		logf("挂钩尝试 %d/%d ...", attempt, kMaxHookAttempts);
 
+		// 关键：挂钩之前先验证目标窗口的消息泵是否可用。
+		//
+		// 实测证据：同一个游戏窗口，诊断脚本单独测 WM_NULL 是 10/10 全应答，
+		// 而注入器在 SetWindowsHookExW 之后测却是 1/5。
+		// 两者的唯一差异就是"有没有先装钩子"。
+		//
+		// 推断：一旦钩子挂上，目标线程在取消息时会被回调进我们的 DLL；
+		// 若此时 DLL 尚未完整映射（钩子机制本身要求先映射），
+		// 或回调路径阻塞，线程就会卡在消息处理里，表现为后续 SendMessage 超时。
+		//
+		// 因此顺序必须反过来：先证明消息泵可用，再装钩子。
+		// 这样能排除"窗口本身不可用"的干扰，也能避免装钩子反而拖垮线程。
+		{
+			DWORD_PTR r{ 0 };
+			const auto ok{ ::SendMessageTimeoutW(
+				target.hwnd, WM_NULL, 0, 0,
+				SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &r) };
+			if (!ok) {
+				const auto err{ ::GetLastError() };
+				loge("挂钩前探测失败：目标窗口 2000ms 内未应答 (Win32=%lu)", err);
+				loge("此时尚未安装任何钩子，说明该窗口本身不可用。");
+				::Sleep(1000);
+				if (!find_target(target.pid, target)) {
+					loge("目标窗口消失，放弃。");
+					break;
+				}
+				continue;
+			}
+			logf("挂钩前探测通过：目标窗口正常应答 WM_NULL");
+		}
+
 		if (!hook_thread(hmodSelf, target.tid, proc, hook)) {
 			// 线程可能已消失，重新找目标
 			::Sleep(1000);
@@ -652,11 +691,18 @@ found:
 			//   b) DLL 进了但 HookProc 没被调用 -> 钩子触发问题
 			// 枚举模块能直接区分这两者，比看事件可靠。
 			logf("检查目标进程模块列表，确认 DLL 是否已映射 ...");
-			if (const auto mapped{ module_loaded(target.pid, kDllName) }; mapped) {
+			switch (module_loaded(target.pid, kDllName)) {
+			case 1:
 				loge("发现 R3nzSkin.dll 已在游戏进程中 —— DLL 已映射，");
 				loge("但 HookProc 未被调用。这说明是钩子触发问题，不是注入问题。");
-			} else {
+				break;
+			case 0:
 				logf("目标进程中未发现 R3nzSkin.dll —— DLL 从未被映射。");
+				break;
+			default:
+				loge("无法判断 DLL 是否已映射（模块枚举被拒）。");
+				loge("这不等于'未映射'，不要据此认定注入失败。");
+				break;
 			}
 
 			// WH_GETMESSAGE 未触发。先别放弃：换成 WH_CALLWNDPROC 再试一次。
