@@ -1,0 +1,427 @@
+// R3nzSkin 注入器（纯 C++ 控制台版）
+//
+// 与上游 Injector 的区别：
+//   1. 注入原语：VirtualAllocEx + WriteProcessMemory + NtCreateThreadEx
+//      -> SetWindowsHookEx（线程级）
+//      依据：实测发现外部 ReadProcessMemory 被 ACE 内核拦截(0xC0000022)，
+//            而 SetWindowsHookEx 由系统把 DLL 映射进目标进程，无需跨进程读写。
+//   2. 目标线程：发 WM_NULL 验证应答后才挂钩，避免挂到不泵消息的线程
+//   3. DLL 路径：注册表 SOFTWARE\Tencent\LOL + WeGame 扫描兜底
+//   4. 提权：检测非管理员则 ShellExecuteW(runas) 自动重启
+//   5. 成功判据：等 DLL 侧握手事件，不以"挂钩返回成功"为准
+//
+// 用法：
+//   R3nzSkin_Injector.exe                       自动找游戏并注入
+//   R3nzSkin_Injector.exe --probe               只打印会选哪个目标，不注入
+//   R3nzSkin_Injector.exe --dll <path>          指定 DLL 路径
+//   R3nzSkin_Injector.exe --pid <n>             指定进程
+//   R3nzSkin_Injector.exe --no-elevate          不自动提权
+
+#include <Windows.h>
+#include <TlHelp32.h>
+#include <Psapi.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shell32.lib")
+
+// ---- 配置 ----
+static const wchar_t* kGameExe = L"League of Legends.exe";
+static const wchar_t* kDllName = L"R3nzSkin.dll";
+
+// DLL 侧导出的钩子回调名。DLL 必须导出该函数。
+static const char* kHookProcName = "R3nzSkinHookProc";
+
+// DLL 初始化完成后置位的命名事件（与 DLL 侧约定）
+static const wchar_t* kReadyEventName = L"R3nzSkin_Ready_v1";
+
+// 重试
+static constexpr int kMaxHookAttempts = 5;
+
+// ---- 日志 ----
+static void logf(const char* fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	std::printf("[inj] ");
+	std::vprintf(fmt, ap);
+	std::printf("\n");
+	std::fflush(stdout);
+	va_end(ap);
+}
+
+static void loge(const char* fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	std::printf("[inj] 错误: ");
+	std::vprintf(fmt, ap);
+	std::printf("\n");
+	std::fflush(stdout);
+	va_end(ap);
+}
+
+// ---- 提权 ----
+static bool is_admin()
+{
+	BOOL admin = FALSE;
+	PSID g = nullptr;
+	SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+	if (::AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID,
+		DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &g)) {
+		::CheckTokenMembership(nullptr, g, &admin);
+		::FreeSid(g);
+	}
+	return admin != FALSE;
+}
+
+static std::wstring exe_path()
+{
+	wchar_t buf[MAX_PATH * 2]{};
+	::GetModuleFileNameW(nullptr, buf, MAX_PATH * 2);
+	return buf;
+}
+
+static int relaunch_elevated()
+{
+	const auto exe{ exe_path() };
+	std::wstring args;
+	// 保留原参数，追加 --no-elevate 防止递归
+	for (int i = 1; i < __argc; ++i) {
+		args += L" ";
+		args += __wargv[i];
+	}
+	args += L" --no-elevate";
+
+	const auto rc{ reinterpret_cast<INT_PTR>(::ShellExecuteW(
+		nullptr, L"runas", exe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL)) };
+
+	if (rc > 32) {
+		logf("已请求管理员权限，请在弹出的新窗口查看结果。");
+		return 0;
+	}
+	loge("提权失败 (ShellExecuteW=%lld)。请手动右键 -> 以管理员身份运行。", (long long)rc);
+	return 6;
+}
+
+// ---- 进程/窗口 ----
+struct Target {
+	DWORD pid{ 0 };
+	DWORD tid{ 0 };
+	HWND hwnd{ nullptr };
+	std::wstring title;
+};
+
+static std::vector<DWORD> pids_of(const wchar_t* exe)
+{
+	std::vector<DWORD> out;
+	const auto snap{ ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+	if (snap == INVALID_HANDLE_VALUE)
+		return out;
+
+	PROCESSENTRY32W pe{};
+	pe.dwSize = sizeof(pe);
+	if (::Process32FirstW(snap, &pe)) {
+		do {
+			if (_wcsicmp(pe.szExeFile, exe) == 0)
+				out.push_back(pe.th32ProcessID);
+		} while (::Process32NextW(snap, &pe));
+	}
+	::CloseHandle(snap);
+	return out;
+}
+
+struct WindowSearch {
+	DWORD pid{ 0 };
+	int bestScore{ -1 };
+	HWND bestHwnd{ nullptr };
+	DWORD bestTid{ 0 };
+	std::wstring bestTitle;
+};
+
+static BOOL CALLBACK enum_windows_proc(HWND hwnd, LPARAM lparam)
+{
+	auto* s{ reinterpret_cast<WindowSearch*>(lparam) };
+
+	DWORD pid{ 0 };
+	const auto tid{ ::GetWindowThreadProcessId(hwnd, &pid) };
+	if (tid == 0 || pid != s->pid)
+		return TRUE;
+
+	const int len{ ::GetWindowTextLengthW(hwnd) };
+	if (len <= 0)
+		return TRUE;
+
+	std::wstring title(static_cast<size_t>(len) + 1, L'\0');
+	const auto written{ ::GetWindowTextW(hwnd, title.data(), len + 1) };
+	title.resize(written > 0 ? static_cast<size_t>(written) : 0);
+
+	const bool visible{ ::IsWindowVisible(hwnd) != FALSE };
+
+	// 标题小写后判断是否含 "league of legends"
+	std::wstring lower{ title };
+	::CharLowerBuffW(lower.data(), static_cast<DWORD>(lower.size()));
+	const bool named{ lower.find(L"league of legends") != std::wstring::npos };
+
+	const int score{ (visible ? 1 : 0) + (named ? 2 : 0) };
+	if (score > s->bestScore) {
+		s->bestScore = score;
+		s->bestHwnd = hwnd;
+		s->bestTid = tid;
+		s->bestTitle = title;
+	}
+	return TRUE;
+}
+
+// 该窗口所在线程是否在泵消息
+static bool window_answers(HWND hwnd)
+{
+	DWORD_PTR result{ 0 };
+	const auto ok{ ::SendMessageTimeoutW(
+		hwnd, WM_NULL, 0, 0,
+		SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &result) };
+	return ok != 0;
+}
+
+static bool find_target(DWORD pid, Target& out)
+{
+	WindowSearch s{};
+	s.pid = pid;
+	::EnumWindows(enum_windows_proc, reinterpret_cast<LPARAM>(&s));
+
+	if (!s.bestHwnd)
+		return false;
+
+	if (!window_answers(s.bestHwnd))
+		return false;
+
+	out.pid = pid;
+	out.tid = s.bestTid;
+	out.hwnd = s.bestHwnd;
+	out.title = s.bestTitle;
+	return true;
+}
+
+// ---- DLL 路径解析 ----
+static std::wstring read_reg_string(HKEY root, const wchar_t* sub, const wchar_t* value)
+{
+	HKEY key{};
+	if (::RegOpenKeyExW(root, sub, 0, KEY_READ, &key) != ERROR_SUCCESS)
+		return {};
+	wchar_t buf[1024]{};
+	DWORD size{ sizeof(buf) };
+	DWORD type{ 0 };
+	const auto rc{ ::RegQueryValueExW(key, value, nullptr, &type,
+		reinterpret_cast<LPBYTE>(buf), &size) };
+	::RegCloseKey(key);
+	if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ))
+		return {};
+	return buf;
+}
+
+static std::wstring self_dir()
+{
+	auto p{ exe_path() };
+	const auto pos{ p.find_last_of(L"\\/") };
+	return pos == std::wstring::npos ? L"." : p.substr(0, pos);
+}
+
+// 依次尝试：显式指定 -> 注入器同目录 -> 注册表国服路径 -> 当前目录
+static std::wstring resolve_dll(const std::wstring& explicitPath)
+{
+	if (!explicitPath.empty())
+		return explicitPath;
+
+	std::vector<std::wstring> candidates;
+
+	candidates.push_back(self_dir() + L"\\" + kDllName);
+	candidates.push_back(std::wstring(L".") + L"\\" + kDllName);
+
+	// 注册表：HKCU 优先，其次 HKLM
+	for (HKEY root : { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE }) {
+		for (const wchar_t* value : { L"InstallPath", L"InstallLocation" }) {
+			auto root_path{ read_reg_string(root, L"SOFTWARE\\Tencent\\LOL", value) };
+			if (root_path.empty())
+				continue;
+			// 末尾是 Game 则上跳一级
+			if (root_path.size() >= 5
+				&& _wcsicmp(root_path.c_str() + root_path.size() - 4, L"Game") == 0)
+				root_path = root_path.substr(0, root_path.size() - 4);
+			candidates.push_back(root_path + L"\\Game\\" + kDllName);
+			candidates.push_back(root_path + L"\\" + kDllName);
+		}
+	}
+
+	for (const auto& c : candidates) {
+		const auto attr{ ::GetFileAttributesW(c.c_str()) };
+		if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
+			return c;
+	}
+	return {};
+}
+
+// ---- 注入 ----
+// 关键：hmod 传注入器自己 LoadLibrary 得到的模块句柄。
+// 当 dwThreadId 指向另一个进程的线程时，系统会把这个 DLL 映射进目标进程。
+static bool hook_thread(HMODULE hmodSelf, DWORD tid, HOOKPROC proc, HHOOK& outHook)
+{
+	outHook = ::SetWindowsHookExW(WH_GETMESSAGE, proc, hmodSelf, tid);
+	if (!outHook) {
+		loge("SetWindowsHookExW 失败, Win32=%lu", ::GetLastError());
+		return false;
+	}
+	return true;
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+	bool probe{ false };
+	bool allowElevate{ true };
+	std::wstring dllArg;
+	DWORD pidArg{ 0 };
+
+	for (int i = 1; i < argc; ++i) {
+		const std::wstring a{ argv[i] };
+		if (a == L"--probe") probe = true;
+		else if (a == L"--no-elevate") allowElevate = false;
+		else if (a == L"--dll" && i + 1 < argc) dllArg = argv[++i];
+		else if (a == L"--pid" && i + 1 < argc) pidArg = static_cast<DWORD>(_wtoi(argv[++i]));
+		else if (a == L"--help" || a == L"-h") {
+			std::printf(
+				"R3nzSkin 注入器\n"
+				"  --probe            只打印目标选择结果，不注入\n"
+				"  --dll <path>       指定 R3nzSkin.dll 路径\n"
+				"  --pid <n>          指定进程 PID\n"
+				"  --no-elevate       不自动请求管理员权限\n");
+			return 0;
+		}
+	}
+
+	logf("R3nzSkin 注入器 v0.1");
+	const bool admin{ is_admin() };
+	logf("管理员权限: %s", admin ? "是" : "否");
+
+	if (!admin) {
+		if (allowElevate) {
+			logf("需要管理员权限（目标进程完整性为 High），正在请求提权……");
+			return relaunch_elevated();
+		}
+		loge("非管理员运行。目标进程为 High 完整性，注入会失败(Win32=5)。");
+		loge("请右键 -> 以管理员身份运行，或去掉 --no-elevate。");
+		return 6;
+	}
+
+	const auto dllPath{ resolve_dll(dllArg) };
+	if (dllPath.empty()) {
+		loge("找不到 %ls。请把 DLL 放在注入器同目录，或用 --dll 指定。", kDllName);
+		return 4;
+	}
+	logf("DLL 路径: %ls", dllPath.c_str());
+
+	// 查找目标
+	Target target{};
+	if (pidArg) {
+		logf("使用指定 PID: %lu", pidArg);
+		if (!find_target(pidArg, target)) {
+			loge("PID %lu 没有可响应的游戏窗口。", pidArg);
+			return 5;
+		}
+	} else {
+		logf("正在等待 %ls ...（先启动本程序，再启动游戏）", kGameExe);
+		for (int round = 0; round < 30 * 60; ++round) {   // 最多等 30 分钟
+			for (auto pid : pids_of(kGameExe)) {
+				if (find_target(pid, target))
+					goto found;
+			}
+			::Sleep(1000);
+		}
+		loge("等待超时（30 分钟），未发现可注入的游戏窗口。");
+		return 5;
+	}
+
+found:
+	logf("发现游戏 pid=%lu tid=%lu", target.pid, target.tid);
+	logf("目标窗口: %ls", target.title.c_str());
+
+	if (probe) {
+		logf("--probe 模式：不实际注入。");
+		logf("会注入: pid=%lu tid=%lu dll=%ls", target.pid, target.tid, dllPath.c_str());
+		return 0;
+	}
+
+	// 加载 DLL 到自身，取得 hmod
+	const auto hmodSelf{ ::LoadLibraryW(dllPath.c_str()) };
+	if (!hmodSelf) {
+		loge("LoadLibraryW 失败, Win32=%lu", ::GetLastError());
+		return 7;
+	}
+
+	const auto proc{ reinterpret_cast<HOOKPROC>(
+		::GetProcAddress(hmodSelf, kHookProcName)) };
+	if (!proc) {
+		loge("DLL 未导出 %s。请确认 DLL 是本项目构建的版本。", kHookProcName);
+		::FreeLibrary(hmodSelf);
+		return 7;
+	}
+
+	HHOOK hook{ nullptr };
+	for (int attempt = 1; attempt <= kMaxHookAttempts; ++attempt) {
+		logf("挂钩尝试 %d/%d ...", attempt, kMaxHookAttempts);
+
+		if (!hook_thread(hmodSelf, target.tid, proc, hook)) {
+			// 线程可能已消失，重新找目标
+			::Sleep(1000);
+			if (!find_target(target.pid, target)) {
+				loge("目标窗口消失，放弃。");
+				break;
+			}
+			continue;
+		}
+
+		logf("挂钩成功，等待 DLL 初始化握手 ...");
+
+		// 等 DLL 侧置位事件
+		const auto ev{ ::CreateEventW(nullptr, TRUE, FALSE, kReadyEventName) };
+		if (!ev) {
+			loge("CreateEventW 失败, Win32=%lu", ::GetLastError());
+			::UnhookWindowsHookEx(hook);
+			break;
+		}
+
+		const auto wait{ ::WaitForSingleObject(ev, 15000) };
+		::CloseHandle(ev);
+
+		if (wait == WAIT_OBJECT_0) {
+			logf("DLL 初始化完成（收到握手事件）。");
+			logf("注入成功。日志见 %%TEMP%%\\r3nz_sig.log");
+			logf("按 Ctrl+C 退出（DLL 会随游戏进程退出而卸载）。");
+			// 跟随进程存活
+			while (true) {
+				const auto h{ ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
+					FALSE, target.pid) };
+				if (!h) break;
+				DWORD code{ 0 };
+				::GetExitCodeProcess(h, &code);
+				::CloseHandle(h);
+				if (code != STILL_ACTIVE) break;
+				::Sleep(1000);
+			}
+			logf("游戏已退出。");
+			::UnhookWindowsHookEx(hook);
+			return 0;
+		}
+
+		loge("等待握手超时（15 秒）。DLL 可能已映射但初始化失败。");
+		loge("请查看 %%TEMP%%\\r3nz_sig.log 是否生成，以及游戏内表现。");
+		::UnhookWindowsHookEx(hook);
+		return 8;
+	}
+
+	::FreeLibrary(hmodSelf);
+	return 9;
+}
