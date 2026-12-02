@@ -76,6 +76,14 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 	::ExitProcess(0u);
 }
 
+// 本 DLL 被加载时处于哪种场景：
+//   1) 注入器为了拿到 hmod 而 LoadLibrary 到它自己进程 —— 只取句柄，不能初始化
+//   2) 被 SetWindowsHookEx 映射进游戏进程，由 R3nzSkinHookProc 首次调用触发
+//
+// 若在场景 1 也启动 DllAttach，那个线程会在注入器进程里跑 Search()，
+// 找不到 game_state 就无限重试，最后 ExitProcess 把注入器自己杀掉。
+// 因此 DllMain 不再启动任何线程，初始化只由 R3nzSkinStartWorker 发起。
+
 // 供 hook_entry.cpp 调用：由 SetWindowsHookEx 回调首次触发时起工作线程。
 // 必须是 C 链接且导出，否则 GetProcAddress 找不到。
 extern "C" __declspec(dllexport) void __cdecl R3nzSkinStartWorker()
@@ -94,7 +102,8 @@ __declspec(safebuffers) BOOL APIENTRY DllMain(const HMODULE hModule, const DWORD
 	HideThread(hModule);
 	std::setlocale(LC_ALL, ".utf8");
 
-	::_beginthreadex(nullptr, 0u, reinterpret_cast<_beginthreadex_proc_type>(DllAttach), nullptr, 0u, nullptr);
+	// 不在此处启动 DllAttach —— 见文件顶部的说明。
+	// 初始化由 R3nzSkinHookProc 首次被调用时经 R3nzSkinStartWorker 发起。
 	::CloseHandle(hModule);
 	return TRUE;
 }
