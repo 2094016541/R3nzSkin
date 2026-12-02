@@ -1,3 +1,5 @@
+<div align="center">
+
 # R3nzSkin
 
 **英雄联盟 · 国服换肤工具**<br>
@@ -7,6 +9,8 @@
 ![x64](https://img.shields.io/badge/Arch-x64-red)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d7)
 ![License](https://img.shields.io/badge/License-MIT-blue)
+
+</div>
 
 ---
 
@@ -66,6 +70,9 @@ build.bat
 
 它会自动完成：找 Visual Studio → 校验 v145 工具集 → 编 DLL → 编注入器 → 校验产物。
 产物统一输出到 `artifacts\`。
+
+> `artifacts/` 是**本地输出目录**，已加入 `.gitignore`。仓库里不包含它，
+> clone 下来后该目录不存在，首次构建时自动创建。
 
 | 命令 | 作用 |
 |---|---|

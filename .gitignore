@@ -61,9 +61,7 @@ BenchmarkDotNet.Artifacts/
 # .NET Core
 project.lock.json
 project.fragment.lock.json
-# NOTE: upstream ignores `artifacts/` (NuGet legacy). This project uses that path
-# for stage reports (markdown) which ARE tracked, so the blanket rule is removed
-# and binaries are excluded individually at the bottom of this file.
+# (`artifacts/` is ignored at the bottom of this file, per this project's layout.)
 
 # StyleCop
 StyleCopReport.xml
@@ -379,16 +377,11 @@ tools/dump_module/*.bin
 *.dump
 *.DMP
 
-# Build artifacts are regenerated, not committed.
-# We keep the markdown records under artifacts/ (stage reports), so un-ignore them.
-!artifacts/**/*.md
-artifacts/**/*.dll
-artifacts/**/*.exe
-artifacts/**/*.lib
-artifacts/**/*.exp
-artifacts/**/*.pdb
-artifacts/**/*.obj
-artifacts/p1-tools/corpus/
+# ===== artifacts/ is a local-only output directory =====
+# Everything under it stays on the local machine and is never committed:
+# build products (dll/exe/lib/exp/pdb/obj), stage reports and notes.
+# `build.bat` writes its output here.
+/artifacts/
 
 # Local editor / OS noise
 .vs/
