@@ -396,3 +396,8 @@ artifacts/p1-tools/corpus/
 *.swp
 Thumbs.db
 desktop.ini
+
+# ===== Per requirement (2026-12-02): keep docs/ out of the repository =====
+# The development documentation set stays on the local machine only.
+# Note: README no longer links into docs/, so nothing here is a broken link.
+/docs/

@@ -57,14 +57,40 @@
 │
 ├── tools/
 │   ├── injector/             ★ 实际使用的注入器（纯 C++ 控制台）
+│   ├── diagnostics/          只读诊断面板（不注入，见下）
 │   ├── sigcheck/             离线特征码校验（C++ + Python 双实现）
 │   ├── pe_probe/             PE 结构/导入表/manifest/内嵌PE 分析
 │   └── dump_module/          进程保护诊断（不含 dump 功能）
 │
-├── docs/                     完整开发文档（从 01 开始读）
-├── artifacts/                构建产物与阶段记录（二进制不入库）
+├── artifacts/                构建产物（二进制不入库）
 └── R3nzSkin.sln              VS 解决方案
 ```
+
+---
+
+## 诊断工具
+
+`tools/diagnostics/r3nz_diag.py` 是一个**只读**诊断面板：不注入、不挂钩、不写任何进程内存。
+
+```powershell
+python tools\diagnostics\r3nz_diag.py          # 终端输出
+python tools\diagnostics\r3nz_diag.py --gui    # 图形界面
+python tools\diagnostics\r3nz_diag.py --save   # 另存为文本
+```
+
+它检查七项：
+
+| 检查项 | 用途 |
+|---|---|
+| 当前会话是否管理员 | 游戏是 High 完整性，非管理员无法注入 |
+| 游戏进程 | 是否在跑、几个实例 |
+| 游戏完整性级别 | 判断注入器要不要提权 |
+| 外部读内存 | 验证 ACE 是否拦截（本项目结论：被拒） |
+| 注入器 / DLL | 是否存在、架构是否正确 |
+| 注册表 `Tencent\LOL` | 注入器用它兜底解析 DLL 路径 |
+| 扫描日志 | `%TEMP%\r3nz_sig.log` 是否存在、摘要 |
+
+**它不会帮你注入。** 注入仍需运行 `R3nzSkin_Injector.exe`。
 
 ---
 
@@ -87,7 +113,7 @@ ntdll!NtReadVirtualMemory    → NTSTATUS=0xC0000022 (STATUS_ACCESS_DENIED)
 
 ## 参考的项目
 
-本项目的架构与国服适配方案参考了以下两个开源项目。**未复制它们的代码**，具体参考点与对应提交哈希记录在 [docs/外部参考资料索引.md](docs/外部参考资料索引.md)。
+本项目的架构与国服适配方案参考了以下两个开源项目。**未复制它们的代码**。
 
 | 项目 | 许可证 | 参考了什么 |
 |:-:|:-:|:-:|
