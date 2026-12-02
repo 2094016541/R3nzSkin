@@ -1,4 +1,4 @@
-// R3nzSkin 注入器（纯 C++ 控制台版）
+﻿// R3nzSkin 注入器（纯 C++ 控制台版）
 //
 // 与上游 Injector 的区别：
 //   1. 注入原语：VirtualAllocEx + WriteProcessMemory + NtCreateThreadEx
@@ -23,6 +23,7 @@
 #include <Psapi.h>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -369,6 +370,39 @@ static bool hook_thread_callwndproc(HMODULE hmodSelf, DWORD tid, HOOKPROC proc, 
 	return true;
 }
 
+// 检查指定模块是否已加载进目标进程。
+// 这是判断"DLL 有没有被映射"的直接证据，不依赖任何事件或握手。
+static bool module_loaded(DWORD pid, const wchar_t* moduleName)
+{
+	const auto h{ ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid) };
+	if (!h) {
+		loge("OpenProcess 失败 (Win32=%lu)，无法枚举模块", ::GetLastError());
+		return false;
+	}
+
+	bool found{ false };
+	auto mods{ std::make_unique<HMODULE[]>(2048) };
+	DWORD needed{ 0 };
+	if (::K32EnumProcessModulesEx(h, mods.get(), 2048 * sizeof(HMODULE),
+		&needed, LIST_MODULES_ALL)) {
+		const auto count{ needed / sizeof(HMODULE) };
+		for (DWORD i = 0; i < count; ++i) {
+			wchar_t buf[MAX_PATH]{};
+			if (::K32GetModuleBaseNameW(h, mods[i], buf, MAX_PATH)) {
+				if (_wcsicmp(buf, moduleName) == 0) {
+					found = true;
+					break;
+				}
+			}
+		}
+	} else {
+		loge("EnumProcessModulesEx 失败 (Win32=%lu)", ::GetLastError());
+	}
+
+	::CloseHandle(h);
+	return found;
+}
+
 static int real_main(int argc, wchar_t** argv)
 {
 	// 控制台输出是 UTF-8 文本（源码经 /utf-8 编译，字面量即 UTF-8 字节）。
@@ -612,6 +646,19 @@ found:
 
 		const auto waitHooked{ ::WaitForSingleObject(evHooked, 20000) };
 		if (waitHooked != WAIT_OBJECT_0) {
+			// 在降级之前先做一件更根本的检查：DLL 到底有没有被映射进游戏进程。
+			// HookProc 事件不来，有两种完全不同的原因：
+			//   a) DLL 根本没进进程 -> 钩子链路问题
+			//   b) DLL 进了但 HookProc 没被调用 -> 钩子触发问题
+			// 枚举模块能直接区分这两者，比看事件可靠。
+			logf("检查目标进程模块列表，确认 DLL 是否已映射 ...");
+			if (const auto mapped{ module_loaded(target.pid, kDllName) }; mapped) {
+				loge("发现 R3nzSkin.dll 已在游戏进程中 —— DLL 已映射，");
+				loge("但 HookProc 未被调用。这说明是钩子触发问题，不是注入问题。");
+			} else {
+				logf("目标进程中未发现 R3nzSkin.dll —— DLL 从未被映射。");
+			}
+
 			// WH_GETMESSAGE 未触发。先别放弃：换成 WH_CALLWNDPROC 再试一次。
 			// 后者在"消息发送到窗口过程"时触发，不依赖 GetMessage。
 			loge("WH_GETMESSAGE 20 秒内未触发，改用 WH_CALLWNDPROC 重试 ...");
