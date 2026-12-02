@@ -94,8 +94,16 @@ class Ctx:
         self.rows = []
 
 
+# EnumWindows 的回调通过 C 函数指针调用，ctypes 的 py_object 传参在
+# Windows 上会崩（LPARAM 无法安全承载 PyObject*）。改用模块级变量传上下文。
+_CUR: Ctx | None = None
+
+
 def enum_cb(hwnd, lparam):
-    s = ctypes.cast(lparam, ctypes.POINTER(ctypes.py_object)).contents.value
+    s = _CUR
+    if s is None:
+        return True
+
     pid = wt.DWORD(0)
     tid = u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     if pid.value != s.pid:
@@ -171,12 +179,13 @@ def main() -> int:
         log(f"[3] pid={pid} 的顶层窗口")
 
         ctx = Ctx(pid)
-        holder = ctypes.py_object(ctx)
+        global _CUR
+        _CUR = ctx
 
         # EnumWindows 需要一个真正的函数指针
         CALLBACK = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
         cb = CALLBACK(enum_cb)
-        u32.EnumWindows(cb, ctypes.cast(ctypes.pointer(holder), wt.LPARAM))
+        u32.EnumWindows(cb, 0)
 
         if not ctx.rows:
             log("    没有顶层窗口")
