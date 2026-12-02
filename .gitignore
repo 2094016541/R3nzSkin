@@ -401,3 +401,7 @@ desktop.ini
 # The development documentation set stays on the local machine only.
 # Note: README no longer links into docs/, so nothing here is a broken link.
 /docs/
+
+# Resource compiler intermediates (tools/injector)
+*.res
+tools/injector/RCa*

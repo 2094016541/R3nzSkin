@@ -1,6 +1,6 @@
 # R3nzSkin
 
-**英雄联盟 · 国服换肤工具（本地显示）**<br>
+**英雄联盟 · 国服换肤工具**<br>
 基于 [R3nzTheCodeGOD/R3nzSkin](https://github.com/R3nzTheCodeGOD/R3nzSkin) 的二次开发
 
 ![C++](https://img.shields.io/badge/Language-C%2B%2B-f34b7d)
@@ -22,6 +22,7 @@
 - 支持英雄、小兵、防御塔、饰品、野怪（⬜ 待验证）
 
 **做不到**：
+
 - 让其他玩家看到你的皮肤（只改本机显示）
 - 解锁或拥有皮肤（服务端不受影响）
 
@@ -42,7 +43,7 @@
 
 ## 运行步骤
 
-> 顺序很重要：**先启动注入器，再启动游戏**。反了本局无效，需退出游戏重来。
+> 顺序很重要：**先启动注入器，再启动游戏**。反了本局无效，	需退出游戏重来。
 
 无论二进制来自源码构建还是 release 包，操作都是这四步：
 
@@ -94,7 +95,7 @@ build.bat
 
 1. 克隆仓库并进入目录。
    ```bash
-   git clone <（待补充：仓库地址）> R3nzSkin
+   git clone https://github.com/2094016541/R3nzSkin.git
    cd R3nzSkin
    ```
    预期：得到本仓库全部源码（约 82 个跟踪文件）。
@@ -226,6 +227,34 @@ python tools\diagnostics\r3nz_diag.py
 
 所以即便把两个文件挪到别处，只要**彼此同目录**就能工作。
 
+
+---
+
+## 图标
+
+注入器的 exe 图标由 `tools/injector/res/app.ico` 提供，在构建时通过 `injector.rc` 编入。
+
+| 文件 | 作用 |
+|---|---|
+| `tools/injector/injector.rc` | 资源脚本，引用图标 |
+| `tools/injector/res/resource.h` | 资源 ID（`IDI_APPICON = 101`） |
+| `tools/injector/res/app.ico` | 多尺寸图标（16/24/32/48/64/128/256），372 KB |
+| `tools/make-icon.ps1` | 由任意方形图片生成上述 ICO |
+
+### 更换图标
+
+用你自己的方形图（≥256×256，PNG/JPG）重新生成：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-icon.ps1 `
+    -Source "C:\path\to\your-icon.png" `
+    -Output "tools\injector\res\app.ico"
+build.bat
+```
+
+> 源图必须是**正方形**。非正方形会被拉伸，脚本会给警告但不阻断。
+
+> `R3nzSkin.dll` 目前**没有**图标资源（`R3nzSkin.rc` 只有 `VS_VERSION_INFO`）。DLL 不直接双击运行，图标影响面很小，需要时可另行加入。
 
 ---
 

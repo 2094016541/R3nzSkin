@@ -102,10 +102,18 @@ if not exist "%VCVARS%" (
 call "%VCVARS%" >nul 2>&1
 pushd "%ROOT%\tools\injector"
 REM /utf-8 必需：源码含中文注释，默认 GBK 解析会报语法错误
-cl /nologo /utf-8 /std:c++17 /O2 /EHsc /Fe:"%OUTDIR%\R3nzSkin_Injector.exe" injector.cpp
+REM rc.exe 先把图标编成 .res，再与 .cpp 一起链接
+set "RCED="
+for /d %%d in ("%VSPATH%\..\..\..\Windows Kits\10\bin\*") do if exist "%%d\x64\rc.exe" set "RCED=%%d\x64\rc.exe"
+if "%RCED%"=="" for /d %%d in ("C:\Program Files (x86)\Windows Kits\10\bin\*") do if exist "%%d\x64\rc.exe" set "RCED=%%d\x64\rc.exe"
+if "%RCED%"=="" for /d %%d in ("D:\Windows Kits\10\bin\*") do if exist "%%d\x64\rc.exe" set "RCED=%%d\x64\rc.exe"
+if not "%RCED%"=="" ( "%RCED%" /nologo /I res /fo injector.res injector.rc )
+cl /nologo /utf-8 /std:c++17 /O2 /EHsc /Fe:"%OUTDIR%\R3nzSkin_Injector.exe" injector.cpp injector.res
 set "CLERR=%ERRORLEVEL%"
 popd
 del /q "%ROOT%\tools\injector\*.obj" >nul 2>&1
+del /q "%ROOT%\tools\injector\*.res" >nul 2>&1
+del /q "%ROOT%\tools\injector\RCa*" >nul 2>&1
 
 if not "%CLERR%"=="0" (
     echo.
@@ -173,6 +181,8 @@ echo 清理构建产物...
 if exist "%ROOT%\R3nzSkin\x64" rmdir /s /q "%ROOT%\R3nzSkin\x64"
 if exist "%ROOT%\R3nzSkin\Win32" rmdir /s /q "%ROOT%\R3nzSkin\Win32"
 del /q "%ROOT%\tools\injector\*.obj" >nul 2>&1
+del /q "%ROOT%\tools\injector\*.res" >nul 2>&1
+del /q "%ROOT%\tools\injector\RCa*" >nul 2>&1
 del /q "%ROOT%\artifacts\p3-injector\R3nzSkin.dll" >nul 2>&1
 del /q "%ROOT%\artifacts\p3-injector\R3nzSkin_Injector.exe" >nul 2>&1
 del /q "%ROOT%\artifacts\p3-injector\R3nzSkin_Injector_new.exe" >nul 2>&1
