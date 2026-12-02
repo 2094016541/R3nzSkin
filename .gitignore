@@ -355,10 +355,8 @@ MigrationBackup/
 
 # ===== R3nzSkin CN fork: project-specific =====
 # MSVC intermediate output dirs created by MSBuild (per-project)
-R3nzSkin/R3nzSkin/x64/
-R3nzSkin/R3nzSkin/Win32/
-R3nzSkin_Injector/*/x64/
-R3nzSkin_Injector/*/Win32/
+R3nzSkin/x64/
+R3nzSkin/Win32/
 *.obj
 *.exp
 *.iobj
