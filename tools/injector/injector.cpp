@@ -18,6 +18,7 @@
 //   R3nzSkin_Injector.exe --no-elevate          不自动提权
 
 #include <Windows.h>
+#include <conio.h>
 #include <TlHelp32.h>
 #include <Psapi.h>
 #include <cstdio>
@@ -226,9 +227,15 @@ static BOOL CALLBACK enum_windows_proc(HWND hwnd, LPARAM lparam)
 
 	const bool visible{ ::IsWindowVisible(hwnd) != FALSE };
 
-	// 标题小写后判断是否含 "league of legends"
+	// 标题小写后判断是否含 "league of legends"。
+	// 不用 CharLowerBuffW：它对 std::wstring::data() 的原地改写在不同
+	// MSVC 版本上行为不一致（C++17 前 data() 返回 const）。
+	// 手写逐字符转换，行为确定。
 	std::wstring lower{ title };
-	::CharLowerBuffW(lower.data(), static_cast<DWORD>(lower.size()));
+	for (auto& ch : lower) {
+		if (ch >= L'A' && ch <= L'Z')
+			ch = static_cast<wchar_t>(ch - L'A' + L'a');
+	}
 	const bool named{ lower.find(L"league of legends") != std::wstring::npos };
 
 	const int score{ (visible ? 1 : 0) + (named ? 2 : 0) };
@@ -373,7 +380,7 @@ static int real_main(int argc, wchar_t** argv)
 		}
 	}
 
-	logf("R3nzSkin 注入器 v0.1");
+	logf("R3nzSkin 注入器 v0.2 (build %s %s)", __DATE__, __TIME__);
 	const bool admin{ is_admin() };
 	logf("管理员权限: %s", admin ? "是" : "否");
 
@@ -405,7 +412,28 @@ static int real_main(int argc, wchar_t** argv)
 	} else {
 		logf("正在等待 %ls ...（先启动本程序，再启动游戏）", kGameExe);
 		for (int round = 0; round < 30 * 60; ++round) {   // 最多等 30 分钟
-			for (auto pid : pids_of(kGameExe)) {
+			const auto pids{ pids_of(kGameExe) };
+
+			// 每 10 秒记录一次探测详情，便于判断是"没进程"还是"有进程但选不到窗口"
+			if (round % 10 == 0) {
+				if (pids.empty()) {
+					logf("[probe %d] 未找到 %ls 进程", round, kGameExe);
+				} else {
+					for (auto pid : pids) {
+						Target t{};
+						const bool ok{ find_target(pid, t) };
+						if (ok) {
+							logf("[probe %d] pid=%lu -> 命中 tid=%lu 标题=%ls",
+								round, pid, t.tid, t.title.c_str());
+						} else {
+							logf("[probe %d] pid=%lu -> 未选出窗口（无顶层窗口，或不应答 WM_NULL）",
+								round, pid);
+						}
+					}
+				}
+			}
+
+			for (auto pid : pids) {
 				if (find_target(pid, target))
 					goto found;
 			}
@@ -522,10 +550,11 @@ int wmain(int argc, wchar_t** argv)
 
 	if (launched_from_explorer()) {
 		std::printf("\n按任意键关闭窗口……\n");
+		std::fflush(stdout);
+		// 用 _getch：ReadConsoleW 走行缓冲，必须回车才返回，
+		// 与"按任意键"的语义不符。
 		::FlushConsoleInputBuffer(::GetStdHandle(STD_INPUT_HANDLE));
-		wchar_t ch{};
-		DWORD read{ 0 };
-		::ReadConsoleW(::GetStdHandle(STD_INPUT_HANDLE), &ch, 1, &read, nullptr);
+		_getch();
 	}
 	return rc;
 }
