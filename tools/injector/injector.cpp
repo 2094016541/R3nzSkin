@@ -39,6 +39,7 @@ static const wchar_t* kDllName = L"R3nzSkin.dll";
 static const char* kHookProcName = "R3nzSkinHookProc";
 
 // DLL 初始化完成后置位的命名事件（与 DLL 侧约定）
+static const wchar_t* kHookedEventName = L"R3nzSkin_Hooked_v2";
 static const wchar_t* kReadyEventName = L"R3nzSkin_Ready_v1";
 
 // 重试
@@ -482,21 +483,45 @@ found:
 			continue;
 		}
 
-		logf("挂钩成功，等待 DLL 初始化握手 ...");
+		logf("挂钩成功，等待 DLL 进入游戏进程 ...");
 
-		// 等 DLL 侧置位事件
-		const auto ev{ ::CreateEventW(nullptr, TRUE, FALSE, kReadyEventName) };
-		if (!ev) {
+		// 两级等待，用于区分失败原因：
+		//   Hooked_v2 —— HookProc 首次被调用，说明 DLL 确实已映射进游戏
+		//   Ready_v1  —— 初始化全部完成
+		// SetWindowsHookEx 返回非空只说明钩子注册成功，不代表 DLL 已注入。
+		const auto evHooked{ ::CreateEventW(nullptr, TRUE, FALSE, kHookedEventName) };
+		const auto evReady{ ::CreateEventW(nullptr, TRUE, FALSE, kReadyEventName) };
+		if (!evHooked || !evReady) {
 			loge("CreateEventW 失败, Win32=%lu", ::GetLastError());
+			if (evHooked) ::CloseHandle(evHooked);
+			if (evReady) ::CloseHandle(evReady);
 			::UnhookWindowsHookEx(hook);
 			break;
 		}
 
-		const auto wait{ ::WaitForSingleObject(ev, 15000) };
-		::CloseHandle(ev);
+		const auto waitHooked{ ::WaitForSingleObject(evHooked, 20000) };
+		if (waitHooked != WAIT_OBJECT_0) {
+			::CloseHandle(evHooked);
+			::CloseHandle(evReady);
+			::UnhookWindowsHookEx(hook);
 
-		if (wait == WAIT_OBJECT_0) {
-			logf("DLL 初始化完成（收到握手事件）。");
+			loge("20 秒内 HookProc 未被调用 —— DLL 没有真正进入游戏进程。");
+			loge("可能原因：");
+			loge("  1. 目标线程不处理 WM_GETMESSAGE 类消息（钩子不触发）");
+			loge("  2. 游戏为全屏独占，该线程不走常规消息循环");
+			loge("  3. ACE 拦截了全局/线程钩子");
+			logf("排查见 %%TEMP%%\\r3nz_inj.log");
+			return 8;
+		}
+
+		logf("DLL 已进入游戏进程（收到 Hooked 事件），等待初始化完成 ...");
+
+		const auto waitReady{ ::WaitForSingleObject(evReady, 30000) };
+		::CloseHandle(evHooked);
+		::CloseHandle(evReady);
+
+		if (waitReady == WAIT_OBJECT_0) {
+			logf("DLL 初始化完成（收到 Ready 事件）。");
 			logf("注入成功。日志见 %%TEMP%%\\r3nz_sig.log");
 			logf("按 Ctrl+C 退出（DLL 会随游戏进程退出而卸载）。");
 			// 跟随进程存活
@@ -515,8 +540,11 @@ found:
 			return 0;
 		}
 
-		loge("等待握手超时（15 秒）。DLL 可能已映射但初始化失败。");
-		loge("请查看 %%TEMP%%\\r3nz_sig.log 是否生成，以及游戏内表现。");
+		loge("DLL 已进入进程，但 30 秒内初始化未完成。");
+		loge("说明：钩子生效、DLL 被调用，但 DllAttach 里的扫描/挂钩没跑完。");
+		loge("请检查 %%TEMP%%\\r3nz_sig.log 是否存在：");
+		loge("  · 存在  -> 看里面的 hits 与 resolved，多半是特征码没命中");
+		loge("  · 不存在-> DllAttach 卡在等待 game_state，或更早就退出了");
 		::UnhookWindowsHookEx(hook);
 		return 8;
 	}

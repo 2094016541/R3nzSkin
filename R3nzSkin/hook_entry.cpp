@@ -11,7 +11,13 @@
 #include <Windows.h>
 #include <atomic>
 
-// 与注入器约定
+// 与注入器约定的两个事件：
+//   Hooked_v2 —— HookProc 首次被调用，证明 DLL 确实已进入游戏进程
+//   Ready_v1  —— 初始化全部完成（含特征码扫描、挂钩安装）
+//
+// 分开的原因：注入器原来只等 Ready，如果 DLL 进了进程但初始化卡住
+// （例如等不到 game_state），就无从判断是"没映射进来"还是"映射了但没跑完"。
+static const wchar_t* kHookedEventName = L"R3nzSkin_Hooked_v2";
 static const wchar_t* kReadyEventName = L"R3nzSkin_Ready_v1";
 
 namespace {
@@ -23,14 +29,19 @@ namespace {
 // 由 R3nzSkin.cpp 提供。必须与定义一致使用 C 链接，否则链接器找不到。
 extern "C" __declspec(dllexport) void __cdecl R3nzSkinStartWorker();
 
-// 置位"初始化完成"事件
-void R3nzSkinSignalReady()
+static void signal_event(const wchar_t* name)
 {
-	const auto ev{ ::CreateEventW(nullptr, TRUE, FALSE, kReadyEventName) };
+	const auto ev{ ::CreateEventW(nullptr, TRUE, FALSE, name) };
 	if (ev) {
 		::SetEvent(ev);
 		::CloseHandle(ev);
 	}
+}
+
+// 置位"初始化完成"事件
+void R3nzSkinSignalReady()
+{
+	signal_event(kReadyEventName);
 }
 
 extern "C" __declspec(dllexport) LRESULT CALLBACK
@@ -42,6 +53,9 @@ R3nzSkinHookProc(int nCode, WPARAM wParam, LPARAM lParam)
 	{
 		bool expected{ false };
 		if (g_started.compare_exchange_strong(expected, true)) {
+			// 先告诉注入器"DLL 已经进进程了"，再起线程。
+			// 这样即使后续初始化失败，注入器也能区分两种情况。
+			signal_event(kHookedEventName);
 			R3nzSkinStartWorker();
 		}
 	}
