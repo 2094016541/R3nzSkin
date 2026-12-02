@@ -93,7 +93,6 @@ ntdll!NtReadVirtualMemory    → NTSTATUS=0xC0000022 (STATUS_ACCESS_DENIED)
 |:-:|:-:|:-:|
 | [R3nzTheCodeGOD/R3nzSkin](https://github.com/R3nzTheCodeGOD/R3nzSkin) | MIT | **本项目的母体**，代码基础 |
 | [hydy100/R3nzSkin](https://github.com/hydy100/R3nzSkin) | MIT | 国服/外服特征码差异、结构体布局随版本变动 |
-| [Vinnnnnci/VinciSkin](https://github.com/Vinnnnnci/VinciSkin) | GPL-3.0 | 注入宿主选线程判据、国服注册表发现安装路径。**未使用其代码，未引入其闭源 DLL** |
 
 ---
 
