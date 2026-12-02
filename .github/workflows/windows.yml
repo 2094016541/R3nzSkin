@@ -8,10 +8,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # VS2026 on windows-2025 image ships the v145 toolset, which the
-        # project requires (VS2026 dropped v143). windows-2022 has only v143
-        # and would fail with MSB8020.
-        os: [windows-2025]
+        # The project targets v145 (VS2026 dropped v143).
+        # Verified against actions/runner-images (image 20261123.321.1):
+        #   windows-2022        -> Visual Studio Enterprise 2022  (v143 only)
+        #   windows-2025        -> Visual Studio Enterprise 2022  (v143 only)  <-- NOT vs2026
+        #   windows-2025-vs2026 -> Visual Studio Enterprise 2026  (v145)
+        # So the plain windows-2025 label fails with MSB8020.
+        os: [windows-2025-vs2026]
         configuration: [RiotGamesServers, ChinaServer]
     steps:
     - uses: actions/checkout@v4
