@@ -5,8 +5,8 @@ REM ============================================================
 REM  R3nzSkin 通用构建器
 REM
 REM  一条命令产出全部交付物：
-REM    artifacts\p3-injector\R3nzSkin.dll
-REM    artifacts\p3-injector\R3nzSkin_Injector.exe
+REM    artifacts\R3nzSkin.dll
+REM    artifacts\R3nzSkin_Injector.exe
 REM
 REM  用法：
 REM    build.bat                    构建，默认 ChinaServer x64
@@ -24,7 +24,7 @@ if /i "%CONFIG%"=="check" goto :check
 
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
-set "OUTDIR=%ROOT%\artifacts\p3-injector"
+set "OUTDIR=%ROOT%\artifacts"
 
 echo.
 echo ============================================================
@@ -183,10 +183,10 @@ if exist "%ROOT%\R3nzSkin\Win32" rmdir /s /q "%ROOT%\R3nzSkin\Win32"
 del /q "%ROOT%\tools\injector\*.obj" >nul 2>&1
 del /q "%ROOT%\tools\injector\*.res" >nul 2>&1
 del /q "%ROOT%\tools\injector\RCa*" >nul 2>&1
-del /q "%ROOT%\artifacts\p3-injector\R3nzSkin.dll" >nul 2>&1
-del /q "%ROOT%\artifacts\p3-injector\R3nzSkin_Injector.exe" >nul 2>&1
-del /q "%ROOT%\artifacts\p3-injector\R3nzSkin_Injector_new.exe" >nul 2>&1
-del /q "%ROOT%\artifacts\p3-injector\R3nzSkin.exp" >nul 2>&1
-del /q "%ROOT%\artifacts\p3-injector\R3nzSkin.lib" >nul 2>&1
+del /q "%ROOT%\artifacts\R3nzSkin.dll" >nul 2>&1
+del /q "%ROOT%\artifacts\R3nzSkin_Injector.exe" >nul 2>&1
+del /q "%ROOT%\artifacts\R3nzSkin_Injector_new.exe" >nul 2>&1
+del /q "%ROOT%\artifacts\R3nzSkin.exp" >nul 2>&1
+del /q "%ROOT%\artifacts\R3nzSkin.lib" >nul 2>&1
 echo 完成。
 exit /b 0

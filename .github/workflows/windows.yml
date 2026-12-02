@@ -33,9 +33,8 @@ jobs:
     - name: Verify artifacts
       shell: pwsh
       run: |
-        $dir = "artifacts/p3-injector"
-        $dll = Join-Path $dir "R3nzSkin.dll"
-        $exe = Join-Path $dir "R3nzSkin_Injector.exe"
+        $dll = "artifacts/R3nzSkin.dll"
+        $exe = "artifacts/R3nzSkin_Injector.exe"
         foreach ($f in @($dll, $exe)) {
             if (-not (Test-Path $f)) { throw "missing $f" }
             Write-Host ("{0}  {1} bytes" -f $f, (Get-Item $f).Length)

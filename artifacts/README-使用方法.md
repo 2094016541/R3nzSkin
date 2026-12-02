@@ -1,4 +1,4 @@
-# P3 注入器：使用说明
+﻿# P3 注入器：使用说明
 
 > 这一版已经**编译完成**并做了离线验证。运行时验证需要你在游戏中实测。
 > 不需要你手动注入 DLL——运行一个 exe 即可。
@@ -7,7 +7,7 @@
 
 ## 一、产物
 
-目录：`C:\Users\wang\Desktop\R3nzSkin\artifacts\p3-injector\`
+目录：`C:\Users\wang\Desktop\R3nzSkin\artifacts\`
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
@@ -31,7 +31,7 @@
 ```
 [inj] R3nzSkin 注入器 v0.1
 [inj] 管理员权限: 是
-[inj] DLL 路径: C:\...\p3-injector\R3nzSkin.dll
+[inj] DLL 路径: C:\...\artifacts\R3nzSkin.dll
 [inj] 正在等待 League of Legends.exe ...（先启动本程序，再启动游戏）
 ```
 

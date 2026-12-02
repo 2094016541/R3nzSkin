@@ -1,10 +1,41 @@
-// 注入器资源脚本：仅嵌入应用图标。
+// 注入器资源脚本：图标 + 版本信息
 //
-// 说明：
-//   - 图标 ID 用 101（避免与系统预定义 1-99 冲突）
-//   - 不写 VERSIONINFO：注入器的版本信息当前未定义，见项目 README 待补充项
-//   - 最小编号尺寸会作为任务栏/资源管理器默认显示，256 用于大图标视图
+// 注意：
+//   - 本文件必须为 UTF-8（无 BOM），rc.exe 能正确解析
+//   - 版本信息用标准 VERSIONINFO 语法，Block 名 "040904b0" 与
+//     VarFileInfo 的 Translation (0x0409, 1200) 必须对应
+//   - 不写 CompanyName 等公司信息（按项目决定）
 
 #include "resource.h"
 
-IDI_APPICON ICON "res\\app.ico"
+// ---- 应用图标 ----
+IDI_APPICON             ICON                    "res\\app.ico"
+
+// ---- 版本信息 ----
+1 VERSIONINFO
+FILEVERSION     1,0,0,0
+PRODUCTVERSION  1,0,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription",  "R3nzSkin Injector"
+            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "InternalName",     "R3nzSkin_Injector.exe"
+            VALUE "LegalCopyright",   "Copyright (c) 2021-2023 R3nzTheCodeGOD"
+            VALUE "OriginalFilename", "R3nzSkin_Injector.exe"
+            VALUE "ProductName",      "R3nzSkin Injector"
+            VALUE "ProductVersion",   "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
