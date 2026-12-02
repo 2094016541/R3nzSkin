@@ -1,16 +1,12 @@
 # R3nzSkin
 
-<div align="center">
-**英雄联盟 · 国服换肤工具（本地显示）**
-<br>
+**英雄联盟 · 国服换肤工具（本地显示）**<br>
 基于 [R3nzTheCodeGOD/R3nzSkin](https://github.com/R3nzTheCodeGOD/R3nzSkin) 的二次开发
 
-[![C++](https://img.shields.io/badge/Language-C%2B%2B-f34b7d)]()
-[![x64](https://img.shields.io/badge/Arch-x64-red)]()
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d7)]()
-[![License](https://img.shields.io/badge/License-MIT-blue)]()
-
-</div>
+![C++](https://img.shields.io/badge/Language-C%2B%2B-f34b7d)
+![x64](https://img.shields.io/badge/Arch-x64-red)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d7)
+![License](https://img.shields.io/badge/License-MIT-blue)
 
 ---
 
@@ -66,6 +62,34 @@
 
 仓库**不含** `R3nzSkin.dll` 与 `R3nzSkin_Injector.exe`，需要自己编译。
 
+### 快速方式：一条命令
+
+```cmd
+build.bat
+```
+
+它会自动完成：找 Visual Studio → 校验 v145 工具集 → 编 DLL → 编注入器 → 校验产物。
+产物统一输出到 `artifacts\p3-injector\`。
+
+| 命令 | 作用 |
+|---|---|
+| `build.bat` | 构建，默认 `ChinaServer` + x64 |
+| `build.bat RiotGamesServers` | 构建外服配置 |
+| `build.bat check` | 只做环境检查，不构建 |
+| `build.bat clean` | 清理产物与中间文件 |
+
+**后续改动只需重跑 `build.bat`。**
+
+> 预期输出末段：
+> ```
+> [5/5] 校验产物 ...
+>       R3nzSkin.dll  484352 字节
+>       R3nzSkin_Injector.exe  185856 字节
+>   构建成功
+> ```
+
+### 手动方式（了解细节时用）
+
 ### 步骤
 
 1. 克隆仓库并进入目录。
@@ -84,10 +108,12 @@
    $root = (Get-Location).Path
    & "$v\MSBuild\Current\Bin\MSBuild.exe" `
        /nologo /p:Platform=x64 /p:Configuration=ChinaServer /m /v:m `
-       /p:OutDir="$root\artifacts\p3-injector\" `
+       /p:OutDir="$root\artifacts\p3-injector" `
        "$root\R3nzSkin\R3nzSkin.vcxproj"
    ```
    预期：末行输出 `R3nzSkin.vcxproj -> ...\R3nzSkin.dll`，产物约 484 KB。
+
+   > ⚠️ `OutDir` **不能带末尾反斜杠**。写 `...\p3-injector\"` 会让引号被转义，MSBuild 报 `MSB4184: 路径中具有非法字符`。
 
 4. 编译注入器。
    ```powershell
@@ -98,6 +124,8 @@
            cl /nologo /utf-8 /std:c++17 /O2 /EHsc /Fe:`"$root\artifacts\p3-injector\R3nzSkin_Injector.exe`" injector.cpp"
    ```
    预期：产物 `R3nzSkin_Injector.exe` 约 186 KB。
+
+   > 若报 `LNK1104: 无法打开文件`，说明上一次的 exe 还在运行，先关掉它。
 
 5. 确认两个文件在同一目录。
    ```powershell
@@ -129,9 +157,7 @@ python tools\diagnostics\r3nz_diag.py
 |---|---|
 | 发布平台 | （待补充：发布平台） |
 | 下载地址 | （待补充：下载链接） |
-| 版本号 | （待补充：版本号） |
 | 包内文件清单 | （待补充：release 包内容） |
-| 是否随包附校验值 | （待补充：校验方式） |
 
 ### 拿到包之后的操作（按预期设计）
 
@@ -243,17 +269,6 @@ ntdll!NtReadVirtualMemory    → NTSTATUS=0xC0000022 (STATUS_ACCESS_DENIED)
 因此本项目改用 **`SetWindowsHookEx`**：让系统把 DLL 映射进游戏进程，**在进程内部**读自己的内存。
 
 这也解释了为什么本项目**不需要**先抓 dump 再提特征码 —— 那是行不通的路线，已废弃。
-
----
-
-## 参考的项目
-
-本项目的架构与国服适配方案参考了以下两个开源项目。**未复制它们的代码**。
-
-| 项目 | 许可证 | 参考了什么 |
-|:-:|:-:|:-:|
-| [R3nzTheCodeGOD/R3nzSkin](https://github.com/R3nzTheCodeGOD/R3nzSkin) | MIT | **本项目的母体**，代码基础 |
-| [hydy100/R3nzSkin](https://github.com/hydy100/R3nzSkin) | MIT | 国服/外服特征码差异、结构体布局随版本变动 |
 
 ---
 

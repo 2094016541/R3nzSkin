@@ -9,26 +9,40 @@ jobs:
       fail-fast: false
       matrix:
         # The project targets v145 (VS2026 dropped v143).
-        # Verified against actions/runner-images (image 20261123.321.1):
+        # Verified against actions/runner-images:
         #   windows-2022        -> Visual Studio Enterprise 2022  (v143 only)
-        #   windows-2025        -> Visual Studio Enterprise 2022  (v143 only)  <-- NOT vs2026
+        #   windows-2025        -> Visual Studio Enterprise 2026  (v145)
         #   windows-2025-vs2026 -> Visual Studio Enterprise 2026  (v145)
-        # So the plain windows-2025 label fails with MSB8020.
-        os: [windows-2025-vs2026]
-        configuration: [RiotGamesServers, ChinaServer]
+        # windows-2025 and windows-2025-vs2026 are aliases of the same image.
+        os: [windows-2025]
+        configuration: [ChinaServer, RiotGamesServers]
     steps:
     - uses: actions/checkout@v4
 
     - name: Add msbuild to PATH
       uses: microsoft/setup-msbuild@v2
 
+    # Build via the repository's own build.bat so CI and local builds agree.
+    # Passing OutDir explicitly matters: the vcxproj uses $(SolutionDir),
+    # which is empty when a single .vcxproj is built directly and would make
+    # the output path relative to an undefined directory.
     - name: Build
       shell: cmd
-      run: msbuild R3nzSkin/R3nzSkin.vcxproj /p:Platform=x64 /p:Configuration=${{ matrix.configuration }} /m /v:m
+      run: build.bat ${{ matrix.configuration }}
 
-    - name: Verify output is x64 DLL
+    - name: Verify artifacts
       shell: pwsh
       run: |
-        $dll = "Release/${{ matrix.configuration }}/R3nzSkin.dll"
-        if (-not (Test-Path $dll)) { throw "missing $dll" }
-        python -c "import sys; d=open(sys.argv[1],'rb').read(); import struct; e=struct.unpack_from('<I',d,0x3C)[0]; m=struct.unpack_from('<H',d,e+4)[0]; print('machine=0x%04X' % m); sys.exit(0 if m==0x8664 else 1)" $dll
+        $dir = "artifacts/p3-injector"
+        $dll = Join-Path $dir "R3nzSkin.dll"
+        $exe = Join-Path $dir "R3nzSkin_Injector.exe"
+        foreach ($f in @($dll, $exe)) {
+            if (-not (Test-Path $f)) { throw "missing $f" }
+            Write-Host ("{0}  {1} bytes" -f $f, (Get-Item $f).Length)
+        }
+        # PE machine must be x64 (0x8664)
+        $b = [IO.File]::ReadAllBytes($dll)
+        $e = [BitConverter]::ToUInt32($b, 0x3C)
+        $m = [BitConverter]::ToUInt16($b, $e + 4)
+        if ($m -ne 0x8664) { throw ("R3nzSkin.dll is not x64 (machine=0x{0:X4})" -f $m) }
+        Write-Host "R3nzSkin.dll machine=0x8664 OK"

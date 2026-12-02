@@ -2,3 +2,12 @@
 *.hpp linguist-language=C++
 *.c linguist-language=C
 *.cpp linguist-language=C++
+
+# Everything else: normalise to LF in the repository.
+* text=auto eol=lf
+
+# build.bat must keep CRLF and is stored as GBK on disk, because cmd.exe
+# reads batch files using the system ANSI code page. A UTF-8 build.bat with
+# Chinese comments gets misparsed as garbage commands.
+# Rule order matters: this must come after the `* text=auto` line to win.
+*.bat -text

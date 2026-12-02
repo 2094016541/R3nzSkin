@@ -280,6 +280,12 @@ static bool hook_thread(HMODULE hmodSelf, DWORD tid, HOOKPROC proc, HHOOK& outHo
 
 int wmain(int argc, wchar_t** argv)
 {
+	// 控制台输出是 UTF-8 文本（源码经 /utf-8 编译，字面量即 UTF-8 字节）。
+	// 默认代码页是 GBK(936)，不切换就会显示成"鑻遍泟"这类乱码。
+	// 输入同样切到 UTF-8，避免 --dll 传入中文路径时读错。
+	::SetConsoleOutputCP(CP_UTF8);
+	::SetConsoleCP(CP_UTF8);
+
 	bool probe{ false };
 	bool allowElevate{ true };
 	std::wstring dllArg;
