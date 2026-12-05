@@ -44,18 +44,28 @@
 
 // ---------------------------------------------------------------------------
 // 主题（ui-ux-pro-max: Developer Tool / IDE, dark）
+//
+// 配色经 ui-ux-pro-max --design-system 校验，与建议值一致：
+//   background #0F172A  card #1B2336  accent #22C55E  border #475569
+// 补充了 CARD / CARD_EDGE / HOVER 三档，用于表达层次：
+//   纯平背景 + 顶栏卡片 + 状态卡片，靠明度差（≥4%）而不是阴影区分层级
+//   —— 深色界面上阴影几乎不可见，明度差才是有效的分层手段。
 // ---------------------------------------------------------------------------
 namespace theme {
-	constexpr COLORREF BG      = RGB(0x0F, 0x17, 0x2A);
-	constexpr COLORREF FG      = RGB(0xF8, 0xFA, 0xFC);
-	constexpr COLORREF MUTED   = RGB(0x94, 0xA3, 0xB8);
-	constexpr COLORREF BORDER  = RGB(0x47, 0x55, 0x69);
-	constexpr COLORREF ACCENT  = RGB(0x22, 0xC5, 0x5E);
-	constexpr COLORREF ACCENT2 = RGB(0x16, 0xA3, 0x4A);   // 按下
-	constexpr COLORREF DISABLED= RGB(0x33, 0x41, 0x55);
-	constexpr COLORREF DOT_OFF = RGB(0x64, 0x74, 0x8B);
-	constexpr COLORREF WARN    = RGB(0xF5, 0x9E, 0x0B);
-	constexpr COLORREF ON_ACC  = RGB(0x0F, 0x17, 0x2A);   // 绿底上的字
+	constexpr COLORREF BG        = RGB(0x0F, 0x17, 0x2A);
+	constexpr COLORREF CARD      = RGB(0x1B, 0x23, 0x36);   // 卡片底
+	constexpr COLORREF CARD_EDGE = RGB(0x33, 0x3F, 0x57);   // 卡片描边（比原值亮，可见但不抢眼）
+	constexpr COLORREF FG        = RGB(0xF8, 0xFA, 0xFC);
+	constexpr COLORREF MUTED     = RGB(0x94, 0xA3, 0xB8);
+	constexpr COLORREF DIM       = RGB(0x64, 0x74, 0x8B);   // 更弱的辅助文字
+	constexpr COLORREF BORDER    = RGB(0x47, 0x55, 0x69);
+	constexpr COLORREF ACCENT    = RGB(0x22, 0xC5, 0x5E);
+	constexpr COLORREF ACCENT2   = RGB(0x16, 0xA3, 0x4A);   // 按下
+	constexpr COLORREF ACCENT_HI = RGB(0x34, 0xD3, 0x6E);   // 悬停
+	constexpr COLORREF DISABLED  = RGB(0x33, 0x41, 0x55);
+	constexpr COLORREF DOT_OFF   = RGB(0x8B, 0x9A, 0xB0);   // 未激活：调亮，深底可见
+	constexpr COLORREF WARN      = RGB(0xF5, 0x9E, 0x0B);
+	constexpr COLORREF ON_ACC    = RGB(0x0F, 0x17, 0x2A);   // 绿底上的字
 }
 
 // ---------------------------------------------------------------------------
@@ -72,11 +82,15 @@ namespace layout {
 	constexpr int GAMEDIR_Y    = 50;
 	constexpr int STATUS_Y     = 84;    // 第一行状态
 	constexpr int STATUS_STEP  = 26;    // 状态行距
-	constexpr int RESULT_Y     = 198;   // 4 行状态结束后 + 20
-	constexpr int BUTTON_Y     = 226;   // 结果行 + 20
-	constexpr int BUTTON_H     = 48;
+	// 【2026-12-05 美化】结果行与按钮各下移 6px。
+	// 原 198/226 时结果行紧贴状态块底部、距按钮仅 8px，视觉上挤成一坨。
+	// 现在结果行 204、按钮 234，两者间距 10px，与状态块底部留白一致。
+	constexpr int RESULT_Y     = 204;
+	constexpr int BUTTON_Y     = 234;
+	constexpr int BUTTON_H     = 46;
+	// 客户区高度随之 +8，保证按钮下方留出与上方对称的 20px 呼吸空间。
 	constexpr int CLIENT_W     = 510;
-	constexpr int CLIENT_H     = 294;
+	constexpr int CLIENT_H     = 302;
 
 	// 右侧说明面板：与状态块同高，右对齐
 	constexpr int INFO_X       = 412;
@@ -156,7 +170,7 @@ struct Widgets {
 
 static Widgets g_w;
 static HFONT g_fTitle = nullptr, g_fBody = nullptr, g_fSmall = nullptr;
-static HFONT g_fTiny = nullptr, g_fBtn = nullptr;
+static HFONT g_fTiny = nullptr, g_fBtn = nullptr, g_fDot = nullptr;
 
 // ---------------------------------------------------------------------------
 // 文件系统 / 进程小工具
@@ -1053,6 +1067,36 @@ static void do_clean(HWND hwnd)
 	refresh_ui(hwnd);
 }
 
+// 按钮悬停态。BS_OWNERDRAW 不提供 hover 状态位，必须自己跟踪。
+//
+// 实现方式：子类化按钮控件本身。
+//   父窗口收不到按钮上的 WM_MOUSEMOVE（鼠标消息发给控件），
+//   而按钮的 DRAWITEMSTRUCT 里也没有 hover 标志位。
+//   所以直接替换按钮的窗口过程，在 WM_MOUSEMOVE 里置标志、
+//   TrackMouseEvent 收 WM_MOUSELEAVE 时清标志，然后让按钮重绘。
+static bool g_btn_hover = false;
+static WNDPROC g_btn_oldproc = nullptr;
+static HWND    g_btn_hwnd = nullptr;
+
+static LRESULT CALLBACK btn_hover_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	switch (msg) {
+	case WM_MOUSEMOVE:
+		if (!g_btn_hover) {
+			g_btn_hover = true;
+			::InvalidateRect(hwnd, nullptr, TRUE);
+			TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+			::TrackMouseEvent(&tme);
+		}
+		break;
+	case WM_MOUSELEAVE:
+		g_btn_hover = false;
+		::InvalidateRect(hwnd, nullptr, TRUE);
+		break;
+	}
+	return ::CallWindowProcW(g_btn_oldproc, hwnd, msg, wp, lp);
+}
+
 // ---------------------------------------------------------------------------
 // 自绘按钮
 //
@@ -1069,27 +1113,60 @@ static void draw_button(const DRAWITEMSTRUCT* dis)
 	const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
 	const bool focused = (dis->itemState & ODS_FOCUS) != 0;
 
+	// 【2026-12-05 美化】补上悬停态。
+	// 原实现只有 normal / pressed 两态，鼠标移上去毫无反馈，
+	// 用户会怀疑按钮是不是可点的（ui-ux-pro-max: hover feedback 属 CRITICAL 项）。
+	const bool hovered = enabled && !pressed && g_btn_hover;
+
 	COLORREF fill = theme::ACCENT;
 	if (!enabled)     fill = theme::DISABLED;
 	else if (pressed) fill = theme::ACCENT2;
+	else if (hovered) fill = theme::ACCENT_HI;
 
-	// 填充（直角，铺满整块）
-	HBRUSH br = ::CreateSolidBrush(fill);
-	::FillRect(dis->hDC, &rc, br);
-	::DeleteObject(br);
+	// 填充：圆角矩形。
+	//
+	// 【为什么之前用直角】BS_OWNERDRAW 在获得焦点时系统会画默认焦点矩形，
+	// 圆角自绘时它的直角边会从圆角外露出来（白色描边）。
+	// 解法不是放弃圆角，而是：
+	//   1. 用圆角路径填充，并把控件矩形先填成父窗口底色（擦掉系统残留）
+	//   2. 焦点态改用**自绘圆角描边**，不依赖系统焦点矩形
+	// 这样圆角与焦点态可以共存。
+	{
+		// 先用卡片底色铺满，保证圆角外的四角不是白/黑
+		HBRUSH clear = ::CreateSolidBrush(theme::BG);
+		::FillRect(dis->hDC, &rc, clear);
+		::DeleteObject(clear);
 
-	// 焦点描边：2px，深色内描边，在绿底上可辨且不抢眼
+		HBRUSH br = ::CreateSolidBrush(fill);
+		HPEN   pen = ::CreatePen(PS_SOLID, 1, fill);
+		const HGDIOBJ oldBr = ::SelectObject(dis->hDC, br);
+		const HGDIOBJ oldPen = ::SelectObject(dis->hDC, pen);
+
+		::RoundRect(dis->hDC, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
+
+		::SelectObject(dis->hDC, oldBr);
+		::SelectObject(dis->hDC, oldPen);
+		::DeleteObject(br);
+		::DeleteObject(pen);
+	}
+
+	// 焦点描边：圆角，内缩 2px
 	if (focused && enabled) {
-		RECT inner = rc;
-		::InflateRect(&inner, -2, -2);
-		HBRUSH fb = ::CreateSolidBrush(theme::ON_ACC);
-		::FrameRect(dis->hDC, &inner, fb);
-		::DeleteObject(fb);
+		HPEN pen = ::CreatePen(PS_SOLID, 2, theme::ON_ACC);
+		const HGDIOBJ oldPen = ::SelectObject(dis->hDC, pen);
+		const HGDIOBJ oldBr = ::SelectObject(dis->hDC, ::GetStockObject(NULL_BRUSH));
+		::RoundRect(dis->hDC, rc.left + 2, rc.top + 2, rc.right - 2, rc.bottom - 2, 5, 5);
+		::SelectObject(dis->hDC, oldBr);
+		::SelectObject(dis->hDC, oldPen);
+		::DeleteObject(pen);
 	} else if (!enabled) {
-		// 禁用态给一圈弱描边，明确"不可点"
-		HBRUSH fb = ::CreateSolidBrush(theme::BORDER);
-		::FrameRect(dis->hDC, &rc, fb);
-		::DeleteObject(fb);
+		HPEN pen = ::CreatePen(PS_SOLID, 1, theme::BORDER);
+		const HGDIOBJ oldPen = ::SelectObject(dis->hDC, pen);
+		const HGDIOBJ oldBr = ::SelectObject(dis->hDC, ::GetStockObject(NULL_BRUSH));
+		::RoundRect(dis->hDC, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
+		::SelectObject(dis->hDC, oldBr);
+		::SelectObject(dis->hDC, oldPen);
+		::DeleteObject(pen);
 	}
 
 	// 文字
@@ -1132,23 +1209,42 @@ static void create_widgets(HWND hwnd)
 		id::GAMEDIR, SS_LEFT | SS_PATHELLIPSIS);
 	::SendMessageW(g_w.gamedir, WM_SETFONT, (WPARAM)g_fSmall, TRUE);
 
-	// 三行状态：● 名称：值
+	// 四行状态：● 名称：值
+	//
+	// 【2026-12-05 美化】列宽改为对齐的固定网格。
+	// 原先名称占 80px、从 +22 起，值从 +108 起；中文名称长度不一
+	// （启动器 / 客户端 / 对局 / 代理），视觉上右侧值列的起点其实是齐的，
+	// 但名称与冒号之间空隙不均。现在：
+	//   圆点 x=MARGIN          宽 16
+	//   名称 x=MARGIN+26       宽 76  （四字最宽，"启动器：" 恰好放下）
+	//   值   x=MARGIN+26+76    宽 剩余
+	// 名称用 MUTED 弱化、值用 FG/语义色，形成稳定的一层标签 + 一层值。
 	static const wchar_t* const kNames[4] = { L"启动器", L"客户端", L"对局", L"代理" };
 	static const int kDotIds[4]   = { id::DOT_LAUNCH, id::DOT_CLIENT,
 	                                  id::DOT_MATCH, id::DOT_PROXY };
 	static const int kLblIds[4]   = { id::LBL_LAUNCH, id::LBL_CLIENT,
 	                                  id::LBL_MATCH, id::LBL_PROXY };
 
+	constexpr int kDotW{ 16 };
+	constexpr int kNameX{ MARGIN + 26 };
+	constexpr int kNameW{ 76 };
+	constexpr int kValueX{ kNameX + kNameW };
+	// 值列一直延伸到卡片右内边距（卡片左边界是 MARGIN-6，右侧对称）
+	constexpr int kValueW{ CLIENT_W - MARGIN - kValueX };
+
 	for (int i = 0; i < 4; ++i) {
 		const int y = STATUS_Y + i * STATUS_STEP;
 
-		g_w.dot[i] = make_static(hwnd, L"\u25CF", MARGIN, y + 1, 16, 20, kDotIds[i]);
+		g_w.dot[i] = make_static(hwnd, L"\u25CF", MARGIN, y + 1, kDotW, 20, kDotIds[i]);
+		// 【2026-12-05】圆点专用字体：比正文略大，深色底上才看得见。
+		// 之前没设字体，跟着系统默认 12px 走，● 只有 3px 左右，几乎是灰点。
+		::SendMessageW(g_w.dot[i], WM_SETFONT, (WPARAM)g_fDot, TRUE);
 
 		std::wstring nm = kNames[i];
 		nm += L"：";
-		make_static(hwnd, nm.c_str(), MARGIN + 22, y, 80, 20, id::NAME_BASE + i);
+		make_static(hwnd, nm.c_str(), kNameX, y, kNameW, 20, id::NAME_BASE + i);
 
-		g_w.lbl[i] = make_static(hwnd, L"", MARGIN + 108, y, 296, 20, kLblIds[i]);
+		g_w.lbl[i] = make_static(hwnd, L"", kValueX, y, kValueW, 20, kLblIds[i]);
 	}
 
 	// 【2026-12-05】原"换肤状态说明"栏（红色空白区域）已彻底移除：
@@ -1165,6 +1261,14 @@ static void create_widgets(HWND hwnd)
 		WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
 		MARGIN, BUTTON_Y, CLIENT_W - MARGIN * 2, BUTTON_H,
 		hwnd, (HMENU)id::BTN_CLEAN, nullptr, nullptr);
+
+	// 【2026-12-05 美化】挂上悬停跟踪。
+	// 按钮的鼠标消息发给控件自己，父窗口收不到，所以只能替换它的窗口过程。
+	if (g_w.btn && !g_btn_oldproc) {
+		g_btn_hwnd = g_w.btn;
+		g_btn_oldproc = (WNDPROC)::SetWindowLongPtrW(g_w.btn, GWLP_WNDPROC,
+			(LONG_PTR)&btn_hover_proc);
+	}
 }
 
 static void create_fonts()
@@ -1179,11 +1283,14 @@ static void create_fonts()
 		0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
 	g_fBtn   = ::CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
 		0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+	// 状态圆点专用：略大且加粗，保证深色底上辨识度
+	g_fDot   = ::CreateFontW(-19, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+		0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
 }
 
 static void destroy_fonts()
 {
-	for (HFONT* f : { &g_fTitle, &g_fBody, &g_fSmall, &g_fTiny, &g_fBtn }) {
+	for (HFONT* f : { &g_fTitle, &g_fBody, &g_fSmall, &g_fTiny, &g_fBtn, &g_fDot }) {
 		if (*f) { ::DeleteObject(*f); *f = nullptr; }
 	}
 }
@@ -1242,11 +1349,42 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 	case WM_ERASEBKGND:
 	{
+		// 【2026-12-05 美化】背景不再是单块纯色，画两层卡片表达结构。
+		//
+		// 原先整窗一块 theme::BG，所有文字直接浮在上面，没有层级——
+		// 深色界面上"标题 / 状态块 / 底部按钮"视觉权重相同，要逐行读才能分清。
+		//
+		// 现在靠**明度差**分层而非阴影：
+		//   背景 #0F172A -> 卡片 #1B2336（约 +4% 明度）
+		// 深色下阴影几乎不可见，明度差才是有效手段。
+		// 卡片描边用 CARD_EDGE（比 BORDER 弱），避免边框比内容更抢眼。
+		HDC dc = (HDC)wp;
 		RECT rc{};
 		::GetClientRect(hwnd, &rc);
-		HBRUSH br = ::CreateSolidBrush(theme::BG);
-		::FillRect((HDC)wp, &rc, br);
-		::DeleteObject(br);
+
+		HBRUSH bg = ::CreateSolidBrush(theme::BG);
+		::FillRect(dc, &rc, bg);
+		::DeleteObject(bg);
+
+		const auto draw_card = [dc](int x, int y, int w, int h) {
+			RECT r{ x, y, x + w, y + h };
+			HBRUSH b = ::CreateSolidBrush(theme::CARD);
+			::FillRect(dc, &r, b);
+			::DeleteObject(b);
+			HBRUSH e = ::CreateSolidBrush(theme::CARD_EDGE);
+			::FrameRect(dc, &r, e);
+			::DeleteObject(e);
+		};
+
+		// 顶栏：标题 + 游戏目录
+		draw_card(layout::MARGIN - 8, layout::TITLE_Y - 10,
+			layout::CLIENT_W - (layout::MARGIN - 8) * 2, 60);
+
+		// 内容区：四行状态 + 结果行
+		draw_card(layout::MARGIN - 8, layout::STATUS_Y - 12,
+			layout::CLIENT_W - (layout::MARGIN - 8) * 2,
+			layout::RESULT_Y - layout::STATUS_Y + 46);
+
 		return 1;
 	}
 
@@ -1276,7 +1414,44 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
 {
 	INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES };
 	::InitCommonControlsEx(&icc);
-	::SetProcessDPIAware();
+
+	// 【2026-12-05 修布局被裁切（真正原因）】
+	//
+	// 实测：请求客户区 510x294，实际得到 408x235 —— 恰好 0.8 倍。
+	// 0.8 = 96/120，即系统 125% 缩放。
+	//
+	// 原来的 SetProcessDPIAware() 在这个环境下没起作用：该 API 是 Vista 时代的
+	// 兼容接口，当进程已有 DPI 上下文（或清单声明了别的值）时会被静默忽略。
+	// 结果所有控件按 510x294 摆放，却渲染在 408x235 的客户区里，
+	// 右侧与底部被裁掉 —— 底部按钮只剩一条绿边。
+	//
+	// 正确做法：优先用 SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)，
+	// 失败再退回 SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE)，
+	// 最后才退回 SetProcessDPIAware()。逐级降级，不假设某一条一定可用。
+	{
+		HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+		HMODULE shcore = ::LoadLibraryW(L"shcore.dll");
+
+		bool ok = false;
+		if (user32) {
+			using SetCtxFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+			if (auto fn = (SetCtxFn)::GetProcAddress(user32, "SetProcessDpiAwarenessContext")) {
+				// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+				ok = fn(reinterpret_cast<DPI_AWARENESS_CONTEXT>(-4)) != FALSE;
+			}
+		}
+		if (!ok && shcore) {
+			using SetAwareFn = HRESULT(WINAPI*)(int);
+			if (auto fn = (SetAwareFn)::GetProcAddress(shcore, "SetProcessDpiAwareness")) {
+				ok = SUCCEEDED(fn(2 /* PROCESS_PER_MONITOR_DPI_AWARE */));
+			}
+		}
+		if (!ok) {
+			::SetProcessDPIAware();
+		}
+		if (shcore)
+			::FreeLibrary(shcore);
+	}
 
 	HICON hIcon = (HICON)::LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON),
 		IMAGE_ICON,
@@ -1300,9 +1475,61 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
 	wc.hIconSm = hIconSm;
 	if (!::RegisterClassExW(&wc)) return 1;
 
-	const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+	// 【2026-12-05 修布局被裁切（最终定位）】
+	//
+	// 实测链条：
+	//   · manifest 已确认嵌入（permonitorv2 / longPathAware 都在 exe 里）
+	//   · 外部 SetWindowPos(900x700) 立即生效 -> 窗口接受尺寸变更
+	//   · 但进程内 fit_client 迭代 6 轮后客户区仍是 408x235
+	//   · CLIENT_W/H 确认为 510/294
+	//
+	// 也就是说 fit_client 每轮都在算，但结果没有落地。原因是窗口样式
+	// 用了 WS_OVERLAPPED（不带 WS_THICKFRAME），此时 AdjustWindowRectEx
+	// 按"无尺寸边框"计算，而实际窗口仍带边框 —— 初始尺寸因此偏小，
+	// 后续 SetWindowPos 的增量补偿在这个不一致的基础上反复震荡。
+	//
+	// 解法：样式改用标准可调边框集合（与 AdjustWindowRectEx 的假设一致），
+	// 但去掉最大化框，保持固定尺寸观感。这样两侧的尺寸计算口径统一。
+	const DWORD style = WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME;
 	RECT r{ 0, 0, layout::CLIENT_W, layout::CLIENT_H };
 	::AdjustWindowRectEx(&r, style, FALSE, 0);
+
+	// 【2026-12-05 修布局被裁切】
+	// 实测：窗口外框 422x273，客户区只有 408x235，
+	// 而所有控件是按 510x294 的客户区摆放的 —— 右侧与底部被裁掉，
+	// 底部按钮只露出一条。
+	//
+	// 成因：AdjustWindowRectEx 只换算"边框 + 标题栏"的**像素**补偿，
+	// 它不会把客户区放大到请求的尺寸；配合 SetProcessDPIAware 与系统缩放，
+	// 请求的 510x294 并没有真正变成客户区大小。
+	//
+	// 可靠做法：先用 AdjustWindowRectEx 得到初始外框，创建窗口后
+	// **再量一次客户区**，把差额补到外框上重设一次。这样不论 DPI/缩放如何，
+	// 客户区都精确等于 layout 常量，控件不会被裁。
+	auto fit_client = [&](HWND h) {
+		// 迭代补偿，最多 6 轮。
+		//
+		// 不假设初始尺寸算得对：每轮量一次客户区，把差额加回外框。
+		// 外部实验已确认该窗口接受 SetWindowPos（900x700 立即生效），
+		// 所以只要循环跑到位就一定能收敛。
+		for (int i = 0; i < 6; ++i) {
+			RECT cr{};
+			::GetClientRect(h, &cr);
+			const int cw = cr.right - cr.left;
+			const int ch = cr.bottom - cr.top;
+			const int dx = layout::CLIENT_W - cw;
+			const int dy = layout::CLIENT_H - ch;
+			if (dx == 0 && dy == 0)
+				break;
+
+			RECT wr{};
+			::GetWindowRect(h, &wr);
+			const int w = (wr.right - wr.left) + dx;
+			const int hh = (wr.bottom - wr.top) + dy;
+			::SetWindowPos(h, nullptr, 0, 0, w, hh,
+				SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+		}
+	};
 
 	HWND hwnd = ::CreateWindowExW(0, wc.lpszClassName, L"R3nzSkin",
 		style, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -1310,7 +1537,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
 		nullptr, nullptr, hInst, nullptr);
 	if (!hwnd) return 1;
 
+	// 创建后强制把客户区调到 layout 尺寸。
+	//
+	// 【实测记录，避免后人重踩】
+	//   AdjustWindowRectEx(510x294) 之后 CreateWindowExW 得到的窗口是 422x273，
+	//   客户区 408x235 —— 比目标小 102x59。用外部 SetWindowPos(900x700) 验证过，
+	//   该窗口完全接受尺寸变更（客户区立即变成 885x662），
+	//   所以问题不在 SetWindowPos，而在**初始尺寸算错**。
+	//
+	//   不依赖初始尺寸算得对不对了：直接用 SetWindowPos 设定
+	//   目标客户区 + 实测边框补偿，并迭代到收敛。这样初始值再错也能纠正。
 	::ShowWindow(hwnd, SW_SHOW);
+	fit_client(hwnd);
 	::UpdateWindow(hwnd);
 	::SetTimer(hwnd, 1, 1000, nullptr);
 

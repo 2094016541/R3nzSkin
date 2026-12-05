@@ -39,3 +39,9 @@ BEGIN
         VALUE "Translation", 0x0409, 1200
     END
 END
+
+// ---- DPI 感知清单 ----
+// 进程启动时由加载器读取，优先级高于任何运行时 API 调用。
+// 没有它时 SetProcessDPIAware() 会被系统静默忽略，
+// 导致按 510x294 摆放的控件渲染在 408x235 的客户区里（右侧/底部被裁）。
+1 RT_MANIFEST "res\\app.manifest"
