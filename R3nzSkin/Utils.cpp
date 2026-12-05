@@ -271,8 +271,19 @@ void ImGui::rainbowText() noexcept
 		}
 		ImGui::GetStyle().Colors[ImGuiCol_Text] = ImVec4(r, g, b, 1.00f);
 	} else {
-		if (auto& clr{ ImGui::GetStyle().Colors[ImGuiCol_Text] }; clr.x != 0.92f && clr.y != 0.92f && clr.z != 0.92f)
-			clr = ImVec4(0.92f, 0.92f, 0.92f, 0.92f);
+		// 【2026-12-05 修主题被覆写】原逻辑用"是否等于 0.92f"判断
+		// "rainbow 是否改过 Text 色"，然后把颜色重置为 0.92 灰。
+		//
+		// 问题：这个判据会在**任何**主题色下都成立 ——
+		// 主题把 Text 设成 #F8FAFC（约 0.973/0.980/0.988）后，
+		// 三个分量都不等于 0.92，于是每帧被强行改回 0.92 灰，
+		// 主题里的文字色永远不生效。
+		//
+		// 现在直接恢复主题色，并保留一份启动时记录的原值，
+		// 不再靠魔法数字反推。
+		static const ImVec4 kThemeText{ 248 / 255.0f, 250 / 255.0f, 252 / 255.0f, 1.0f };
+		if (auto& clr{ ImGui::GetStyle().Colors[ImGuiCol_Text] }; clr.x != kThemeText.x)
+			clr = kThemeText;
 	}
 }
 

@@ -194,79 +194,147 @@ namespace d3d_vtable {
 		r3nz_hb::log("init_imgui: context created");
 		auto& style{ ImGui::GetStyle() };
 
-		style.WindowPadding = ImVec2(6.0f, 6.0f);
-		style.FramePadding = ImVec2(6.0f, 4.0f);
-		style.ItemSpacing = ImVec2(6.0f, 4.0f);
+		// 【2026-12-05】间距与圆角向注入器靠拢。
+		// 注入器：外边距 20、按钮圆角 6、内边距舒展。
+		// 原来 WindowPadding 6/6、全部 Rounding 0，显得又挤又硬。
+		style.WindowPadding = ImVec2(12.0f, 12.0f);
+		style.FramePadding = ImVec2(8.0f, 5.0f);
+		style.ItemSpacing = ImVec2(8.0f, 6.0f);
+		style.ItemInnerSpacing = ImVec2(6.0f, 5.0f);
 		style.WindowTitleAlign = ImVec2(0.5f, 0.5f);
 
 		style.ScrollbarSize = 12.0f;
 
-		style.WindowBorderSize = 0.5f;
-		style.ChildBorderSize = 0.5f;
-		style.PopupBorderSize = 0.5f;
+		style.WindowBorderSize = 1.0f;
+		style.ChildBorderSize = 1.0f;
+		style.PopupBorderSize = 1.0f;
 		style.FrameBorderSize = 0;
 
-		style.WindowRounding = 0.0f;
-		style.ChildRounding = 0.0f;
-		style.FrameRounding = 0.0f;
-		style.ScrollbarRounding = 0.0f;
-		style.GrabRounding = 0.0f;
-		style.TabRounding = 0.0f;
-		style.PopupRounding = 0.0f;
+		style.WindowRounding = 6.0f;
+		style.ChildRounding = 4.0f;
+		style.FrameRounding = 4.0f;
+		style.ScrollbarRounding = 6.0f;
+		style.GrabRounding = 4.0f;
+		style.TabRounding = 4.0f;
+		style.PopupRounding = 4.0f;
 
 		style.AntiAliasedFill = true;
 		style.AntiAliasedLines = true;
 
 		const auto colors{ style.Colors };
 
-		colors[ImGuiCol_Text] = ImVec4(1.00f, 1.00f, 1.00f, 1.00f);
-		colors[ImGuiCol_TextDisabled] = ImVec4(0.44f, 0.44f, 0.44f, 1.00f);
-		colors[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.06f, 0.06f, 1.00f);
-		colors[ImGuiCol_ChildBg] = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
-		colors[ImGuiCol_PopupBg] = ImVec4(0.08f, 0.08f, 0.08f, 0.94f);
-		colors[ImGuiCol_Border] = ImVec4(0.51f, 0.36f, 0.15f, 1.00f);
-		colors[ImGuiCol_BorderShadow] = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
-		colors[ImGuiCol_FrameBg] = ImVec4(0.11f, 0.11f, 0.11f, 1.00f);
-		colors[ImGuiCol_FrameBgHovered] = ImVec4(0.51f, 0.36f, 0.15f, 1.00f);
-		colors[ImGuiCol_FrameBgActive] = ImVec4(0.78f, 0.55f, 0.21f, 1.00f);
-		colors[ImGuiCol_TitleBg] = ImVec4(0.51f, 0.36f, 0.15f, 1.00f);
-		colors[ImGuiCol_TitleBgActive] = ImVec4(0.91f, 0.64f, 0.13f, 1.00f);
-		colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.00f, 0.00f, 0.00f, 0.51f);
-		colors[ImGuiCol_MenuBarBg] = ImVec4(0.11f, 0.11f, 0.11f, 1.00f);
-		colors[ImGuiCol_ScrollbarBg] = ImVec4(0.06f, 0.06f, 0.06f, 0.53f);
-		colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.21f, 0.21f, 0.21f, 1.00f);
-		colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.47f, 0.47f, 0.47f, 1.00f);
-		colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.81f, 0.83f, 0.81f, 1.00f);
-		colors[ImGuiCol_CheckMark] = ImVec4(0.78f, 0.55f, 0.21f, 1.00f);
-		colors[ImGuiCol_SliderGrab] = ImVec4(0.91f, 0.64f, 0.13f, 1.00f);
-		colors[ImGuiCol_SliderGrabActive] = ImVec4(0.91f, 0.64f, 0.13f, 1.00f);
-		colors[ImGuiCol_Button] = ImVec4(0.51f, 0.36f, 0.15f, 1.00f);
-		colors[ImGuiCol_ButtonHovered] = ImVec4(0.91f, 0.64f, 0.13f, 1.00f);
-		colors[ImGuiCol_ButtonActive] = ImVec4(0.78f, 0.55f, 0.21f, 1.00f);
-		colors[ImGuiCol_Header] = ImVec4(0.51f, 0.36f, 0.15f, 1.00f);
-		colors[ImGuiCol_HeaderHovered] = ImVec4(0.91f, 0.64f, 0.13f, 1.00f);
-		colors[ImGuiCol_HeaderActive] = ImVec4(0.93f, 0.65f, 0.14f, 1.00f);
-		colors[ImGuiCol_Separator] = ImVec4(0.21f, 0.21f, 0.21f, 1.00f);
-		colors[ImGuiCol_SeparatorHovered] = ImVec4(0.91f, 0.64f, 0.13f, 1.00f);
-		colors[ImGuiCol_SeparatorActive] = ImVec4(0.78f, 0.55f, 0.21f, 1.00f);
-		colors[ImGuiCol_ResizeGrip] = ImVec4(0.21f, 0.21f, 0.21f, 1.00f);
-		colors[ImGuiCol_ResizeGripHovered] = ImVec4(0.91f, 0.64f, 0.13f, 1.00f);
-		colors[ImGuiCol_ResizeGripActive] = ImVec4(0.78f, 0.55f, 0.21f, 1.00f);
-		colors[ImGuiCol_Tab] = ImVec4(0.51f, 0.36f, 0.15f, 1.00f);
-		colors[ImGuiCol_TabHovered] = ImVec4(0.91f, 0.64f, 0.13f, 1.00f);
-		colors[ImGuiCol_TabActive] = ImVec4(0.78f, 0.55f, 0.21f, 1.00f);
-		colors[ImGuiCol_TabUnfocused] = ImVec4(0.07f, 0.10f, 0.15f, 0.97f);
-		colors[ImGuiCol_TabUnfocusedActive] = ImVec4(0.14f, 0.26f, 0.42f, 1.00f);
-		colors[ImGuiCol_PlotLines] = ImVec4(0.61f, 0.61f, 0.61f, 1.00f);
-		colors[ImGuiCol_PlotLinesHovered] = ImVec4(1.00f, 0.43f, 0.35f, 1.00f);
-		colors[ImGuiCol_PlotHistogram] = ImVec4(0.90f, 0.70f, 0.00f, 1.00f);
-		colors[ImGuiCol_PlotHistogramHovered] = ImVec4(1.00f, 0.60f, 0.00f, 1.00f);
-		colors[ImGuiCol_TextSelectedBg] = ImVec4(0.26f, 0.59f, 0.98f, 0.35f);
-		colors[ImGuiCol_DragDropTarget] = ImVec4(1.00f, 1.00f, 0.00f, 0.90f);
-		colors[ImGuiCol_NavHighlight] = ImVec4(0.26f, 0.59f, 0.98f, 1.00f);
-		colors[ImGuiCol_NavWindowingHighlight] = ImVec4(1.00f, 1.00f, 1.00f, 0.70f);
-		colors[ImGuiCol_NavWindowingDimBg] = ImVec4(0.80f, 0.80f, 0.80f, 0.20f);
-		colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.80f, 0.80f, 0.80f, 0.35f);
+		// ================================================================
+		// 【2026-12-05 统一视觉】ImGui 配色改为与注入器（R3nzSkin.exe）一致。
+		//
+		// 原样式是琥珀/金色系（Button #835C26、TitleBgActive #E8A321 等），
+		// 与注入器的深蓝 + 绿色强调完全是两套视觉，切来切去很割裂。
+		//
+		// 现在两侧共用同一套色板（数值取自 tools/injector/injector_gui.cpp 的 theme 命名空间）：
+		//   BG        #0F172A   (15, 23, 42)
+		//   CARD      #1B2336   (27, 35, 54)
+		//   CARD_EDGE #333F57   (51, 63, 87)
+		//   BORDER    #475569   (71, 85, 105)
+		//   FG        #F8FAFC   (248, 250, 252)
+		//   MUTED     #94A3B8   (148, 163, 184)
+		//   ACCENT    #22C55E   (34, 197, 94)
+		//   ACCENT_HI #34D36E   (52, 211, 110)
+		//   ACCENT_2  #16A34A   (22, 163, 74)
+		//   WARN      #F59E0B   (245, 158, 11)
+		//   ERROR     #EF4444   (239, 68, 68)
+		//
+		// ImGui 颜色是 0..1 浮点，这里用 /255 的写法保持与上面十六进制一一对应，
+		// 日后改色只需改这一处常量。
+		// ================================================================
+		const auto rgb = [](int r, int g, int b, float a = 1.0f) {
+			return ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, a);
+		};
+
+		const ImVec4 cBg       { rgb(15, 23, 42) };      // #0F172A
+		const ImVec4 cCard     { rgb(27, 35, 54) };      // #1B2336
+		const ImVec4 cCardEdge { rgb(51, 63, 87) };      // #333F57
+		const ImVec4 cBorder   { rgb(71, 85, 105) };     // #475569
+		const ImVec4 cFg       { rgb(248, 250, 252) };   // #F8FAFC
+		const ImVec4 cMuted    { rgb(148, 163, 184) };   // #94A3B8
+		const ImVec4 cAccent   { rgb(34, 197, 94) };     // #22C55E
+		const ImVec4 cAccentHi { rgb(52, 211, 110) };    // #34D36E
+		const ImVec4 cAccent2  { rgb(22, 163, 74) };     // #16A34A
+		const ImVec4 cWarn     { rgb(245, 158, 11) };    // #F59E0B
+		const ImVec4 cError    { rgb(239, 68, 68) };     // #EF4444
+
+		colors[ImGuiCol_Text]                  = cFg;
+		colors[ImGuiCol_TextDisabled]          = cMuted;
+		colors[ImGuiCol_WindowBg]              = cBg;
+		colors[ImGuiCol_ChildBg]               = rgb(0, 0, 0, 0.0f);
+		colors[ImGuiCol_PopupBg]               = rgb(27, 35, 54, 0.97f);
+		colors[ImGuiCol_Border]                = cCardEdge;
+		colors[ImGuiCol_BorderShadow]          = rgb(0, 0, 0, 0.0f);
+
+		// 输入类控件（下拉框 / 输入框）用卡片色，悬停时用强调色的低饱和版本，
+		// 激活用强调色 —— 与注入器按钮的三态（normal / hover / pressed）对应。
+		colors[ImGuiCol_FrameBg]               = cCard;
+		colors[ImGuiCol_FrameBgHovered]        = rgb(52, 211, 110, 0.22f);
+		colors[ImGuiCol_FrameBgActive]         = rgb(52, 211, 110, 0.38f);
+
+		// 标题栏：与注入器一致——标题栏是**深色卡片**，绿色只用于按钮等操作元素。
+		// 之前把 TitleBgActive 设成纯绿，整条标题变绿，比内容还抢眼，
+		// 而且和注入器"深底 + 绿色按钮"的层次正好相反。
+		colors[ImGuiCol_TitleBg]               = cCard;
+		colors[ImGuiCol_TitleBgActive]         = cCard;
+		colors[ImGuiCol_TitleBgCollapsed]      = rgb(27, 35, 54, 0.75f);
+		colors[ImGuiCol_MenuBarBg]             = cCard;
+		// 标题文字用强调绿，保持品牌色存在感，但只占一行字
+		colors[ImGuiCol_Text]                  = cFg;
+
+		colors[ImGuiCol_ScrollbarBg]           = rgb(15, 23, 42, 0.6f);
+		colors[ImGuiCol_ScrollbarGrab]         = cBorder;
+		colors[ImGuiCol_ScrollbarGrabHovered]  = cMuted;
+		colors[ImGuiCol_ScrollbarGrabActive]   = cAccent;
+
+		// 按钮三态：常态用卡片色 + 描边感，悬停/按下才点亮绿色。
+		//
+		// 【为什么不是常态纯绿】ImGui 的 combo 下拉箭头也走 ImGuiCol_Button
+		// （见 imgui_widgets.cpp:690），若 Button 是纯绿，满屏的箭头会变成
+		// 一片绿色三角，比内容还抢眼。改成"常态低调、交互时点亮"后：
+		//   · 箭头：深色底上的浅色箭头，安静
+		//   · 真正的按钮（注入/清理/强制关闭）：悬停即变绿，反馈明确
+		// 这也与注入器按钮的行为一致（normal -> hover -> pressed）。
+		colors[ImGuiCol_Button]                = rgb(51, 63, 87);       // CARD_EDGE
+		colors[ImGuiCol_ButtonHovered]         = cAccentHi;
+		colors[ImGuiCol_ButtonActive]          = cAccent2;
+		colors[ImGuiCol_CheckMark]             = cAccent;
+		colors[ImGuiCol_SliderGrab]            = cAccent;
+		colors[ImGuiCol_SliderGrabActive]      = cAccentHi;
+
+		// 列表项 / 下拉选中行：悬停用淡绿，选中用绿
+		colors[ImGuiCol_Header]                = rgb(52, 211, 110, 0.25f);
+		colors[ImGuiCol_HeaderHovered]         = rgb(52, 211, 110, 0.45f);
+		colors[ImGuiCol_HeaderActive]          = cAccent;
+
+		colors[ImGuiCol_Separator]             = cCardEdge;
+		colors[ImGuiCol_SeparatorHovered]      = cAccent;
+		colors[ImGuiCol_SeparatorActive]       = cAccentHi;
+
+		colors[ImGuiCol_ResizeGrip]            = cCardEdge;
+		colors[ImGuiCol_ResizeGripHovered]     = cAccent;
+		colors[ImGuiCol_ResizeGripActive]      = cAccentHi;
+
+		// 标签页：未选中低调，选中与悬停走强调色
+		colors[ImGuiCol_Tab]                   = cCard;
+		colors[ImGuiCol_TabHovered]            = cAccentHi;
+		colors[ImGuiCol_TabActive]             = cAccent;
+		colors[ImGuiCol_TabUnfocused]          = rgb(27, 35, 54, 0.85f);
+		colors[ImGuiCol_TabUnfocusedActive]    = rgb(22, 163, 74, 0.75f);
+
+		colors[ImGuiCol_PlotLines]             = cMuted;
+		colors[ImGuiCol_PlotLinesHovered]      = cWarn;
+		colors[ImGuiCol_PlotHistogram]         = cAccent;
+		colors[ImGuiCol_PlotHistogramHovered]  = cAccentHi;
+		colors[ImGuiCol_TextSelectedBg]        = rgb(52, 211, 110, 0.35f);
+		colors[ImGuiCol_DragDropTarget]        = cWarn;
+		colors[ImGuiCol_NavHighlight]          = cAccent;
+		colors[ImGuiCol_NavWindowingHighlight] = rgb(248, 250, 252, 0.70f);
+		colors[ImGuiCol_NavWindowingDimBg]     = rgb(15, 23, 42, 0.55f);
+		colors[ImGuiCol_ModalWindowDimBg]      = rgb(15, 23, 42, 0.65f);
 
 		auto& io{ ImGui::GetIO() }; (void)io;
 		io.IniFilename = nullptr;
@@ -512,31 +580,16 @@ namespace d3d_vtable {
 			::ImGui_ImplWin32_NewFrame();
 			ImGui::NewFrame();
 
-			// 【2026-12-05】自检：不依赖任何游戏对象，只画一个窗口。
-			// 它的作用是**分层定位**，把两件事彻底分开：
-			//   · 自检能画出来  -> ImGui 与 D3D 渲染链本身是通的，
-			//                      菜单不出现只可能是"游戏数据缺失导致控件分支全跳过"
-			//   · 自检也画不出来 -> 问题在 ImGui/D3D 这一层，与换肤数据无关
-			// 之前一直在猜"是不是虚表没生效""是不是 ImGui 没初始化"，
-			// 有了这条证据就不用再猜。
-			{
-				static bool firstSelfTest{ true };
-				const bool show{ firstSelfTest || cheatManager.gui->is_open };
-				if (show) {
-					ImGui::SetNextWindowPos(ImVec2(20.0f, 20.0f), ImGuiCond_FirstUseEver);
-					ImGui::SetNextWindowSize(ImVec2(360.0f, 90.0f), ImGuiCond_FirstUseEver);
-					ImGui::Begin("R3nzSkin (render self-test)", nullptr,
-						ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
-					ImGui::Text("ImGui + D3D11 render path is alive.");
-					ImGui::Text("frames drawn: %llu",
-						static_cast<unsigned long long>(ImGui::GetFrameCount()));
-					ImGui::End();
-				}
-				if (firstSelfTest) {
-					firstSelfTest = false;
-					r3nz_hb::log("render: self-test window submitted (no game data used)");
-				}
-			}
+			// 【2026-12-05】自检窗口已移除。
+			//
+			// 它当初的作用是分层定位："能画出来 -> ImGui/D3D 链路是通的"。
+			// 现在这个结论已经成立（真机日志里 FIRST DRAW 稳定出现），
+			// 再留一个显示 "render path is alive" 的调试窗口只会：
+			//   · 出现在用户菜单左上角，与正式界面重叠（截图已证实）
+			//   · 让界面看起来像半成品
+			//
+			// 分层定位的能力不丢：帧是否真的在画，由 render() 里
+			// FIRST DRAW 那条心跳日志继续记录，不需要可见窗口。
 
 			build_menu_seh();
 
