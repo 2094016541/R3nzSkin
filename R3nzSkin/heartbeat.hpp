@@ -167,9 +167,33 @@ namespace r3nz_hb {
 		append("\r\n");
 
 		const auto& p{ paths() };
-		if (p.hasTmp)    write_one(p.tmp, buf, len);
-		if (p.hasLocal)  write_one(p.local, buf, len);
-		if (p.hasBeside) write_one(p.beside, buf, len);
+
+		// 【2026-12-05】三个落点可能**指向同一个文件**，必须去重。
+		//
+		// 实测：本机 %TEMP% 与 %LOCALAPPDATA%\Temp 是同一个目录，
+		// 于是 p.tmp 与 p.local 完全相同，同一行被写了两次 ——
+		// 真机日志里 174 行 = 87 条唯一行 × 2，看起来像"重复初始化"，
+		// 实际只是重复写盘，会误导排查。
+		//
+		// 用指针相等做判重：同一目录拼出的路径字符串必然一致。
+		const wchar_t* written[3]{ nullptr, nullptr, nullptr };
+		int writtenCount{ 0 };
+
+		const auto emit = [&](const wchar_t* path, bool enabled) noexcept {
+			if (!enabled || !path || !path[0])
+				return;
+			for (int i{ 0 }; i < writtenCount; ++i) {
+				if (::lstrcmpW(written[i], path) == 0)
+					return;          // 已经写过这个文件
+			}
+			if (writtenCount < 3)
+				written[writtenCount++] = path;
+			write_one(path, buf, len);
+		};
+
+		emit(p.tmp, p.hasTmp);
+		emit(p.local, p.hasLocal);
+		emit(p.beside, p.hasBeside);
 	}
 
 	// 带十进制数值的打点，用于"第 N 轮""耗时 M 毫秒"这类进度证据。
