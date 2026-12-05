@@ -73,6 +73,62 @@ static bool probe_player_usable(void* playerRaw) noexcept
 	}
 }
 
+// 【2026-12-05 新增】对所有英雄统一下发皮肤。
+//
+// 为什么需要独立函数（而不是在 GUI 里内联循环）：
+//   __try 不能与需要栈展开的 C++ 对象共存于同一函数（C2712），
+//   而 GUI::render 里有 std::vector / std::string。
+//
+// 安全规则（每一条都来自真机事故）：
+//   · heroList 为空直接返回，并写一次日志说明原因，而不是静默
+//   · 每个 hero 指针判空
+//   · change_skin 内部已有 offset 校验与幂等短路
+static void apply_skin_to_all_heroes_impl(std::int32_t skin) noexcept
+{
+	const auto heroes{ cheatManager.memory->heroList };
+	if (!heroes || !heroes->list || heroes->length <= 0) {
+		r3nz_hb::log("apply_skin_to_all: heroList unavailable, request ignored");
+		return;
+	}
+
+	int touched{ 0 };
+	for (auto i{ 0u }; i < heroes->length; ++i) {
+		const auto hero{ heroes->list[i] };
+		if (!hero)
+			continue;
+		// 皮肤 id 0 表示"恢复默认"，此时同时把 model 还原成英雄自身模型名。
+		if (skin <= 0) {
+			const auto model{ hero->get_character_data_stack()->base_skin.model.str };
+			if (model)
+				hero->change_skin(model, 0);
+		} else {
+			// 用英雄自身的模型名 + 目标 skin id：change_skin 需要 model
+			// 与 skin 配对，传空 model 会被幂等短路误判。
+			const auto model{ hero->get_character_data_stack()->base_skin.model.str };
+			if (model)
+				hero->change_skin(model, skin);
+		}
+		++touched;
+	}
+
+	r3nz_hb::logv("apply_skin_to_all: heroes touched", "n", touched);
+	r3nz_hb::logv("apply_skin_to_all: skin requested", "v", skin);
+}
+
+// SEH 外壳：菜单绘制期间的任何踩空都只丢一次操作，不带崩游戏。
+static void apply_skin_to_all_heroes(std::int32_t skin) noexcept
+{
+	__try {
+		apply_skin_to_all_heroes_impl(skin);
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		r3nz_hb::logv("apply_skin_to_all: SEH caught", "code",
+			static_cast<long long>(::GetExceptionCode()));
+	}
+	// 让下一次 init() 重新下发，覆盖个别对象未及时刷新的情况
+	cheatManager.hooks->requestForceApply();
+}
+
 void GUI::render() noexcept
 {
 	// 崩溃护栏在这里**不做 SEH**：调用方 Hooks::render() 已把本函数夹在
@@ -197,7 +253,29 @@ void GUI::render() noexcept
 						auto& config_array{ is_enemy ? cheatManager.config->current_combo_enemy_skin_index : cheatManager.config->current_combo_ally_skin_index };
 						const auto [fst, snd] { config_array.insert({ champion_name_hash, 0 }) };
 
-						std::snprintf(this->str_buffer, sizeof(this->str_buffer), cheatManager.config->heroName ? "HeroName: [ %s ]##%X" : "PlayerName: [ %s ]##%X", cheatManager.config->heroName ? hero->get_character_data_stack()->base_skin.model.str : hero->get_name()->c_str(), reinterpret_cast<std::uintptr_t>(hero));
+						// 【2026-12-05 修 0xC0000005】原实现无条件调 get_name()->c_str()。
+						// get_name() 是 CLASS_GETTER_P，返回 const std::string*，
+						// 内部读 offsets::GameObject::Name 这个偏移。国服该偏移
+						// 未经验证，返回的可能不是有效 std::string —— 直接 ->c_str()
+						// 就是访问冲突。真机 17:12:00 记录的 code=0xC0000005 正是此处。
+						//
+						// 现在优先用 model.str（来自 CharacterDataStack，已验证可用），
+						// 只有在用户明确选择"按玩家名显示"且 get_name() 非空时才用玩家名。
+						const char* display_name{ nullptr };
+						if (cheatManager.config->heroName) {
+							display_name = hero->get_character_data_stack()->base_skin.model.str;
+						} else {
+							const auto name_obj{ hero->get_name() };
+							display_name = (name_obj && !name_obj->empty())
+								? name_obj->c_str()
+								: hero->get_character_data_stack()->base_skin.model.str;
+						}
+						if (!display_name)
+							display_name = "?";
+
+						std::snprintf(this->str_buffer, sizeof(this->str_buffer),
+							cheatManager.config->heroName ? "HeroName: [ %s ]##%X" : "PlayerName: [ %s ]##%X",
+							display_name, reinterpret_cast<std::uintptr_t>(hero));
 
 						auto& values{ cheatManager.database->champions_skins[champion_name_hash] };
 						if (ImGui::Combo(str_buffer, &fst->second, vector_getter_skin, static_cast<void*>(&values), values.size() + 1))
@@ -211,6 +289,51 @@ void GUI::render() noexcept
 
 			if (ImGui::BeginTabItem("全局皮肤")) {
 				ImGui::Text("全局皮肤设置:");
+
+				// ========================================================
+				// 【2026-12-05 新增·用户要求】把"给所有英雄换皮"提到全局页
+				//
+				// 原先"改英雄皮肤"只存在于「其他英雄」标签页，且那个页面依赖
+				// heroList + get_team()，在国服特征码未齐时整段不显示 ——
+				// 于是用户看不到任何"改英雄皮肤"的入口。
+				//
+				// 这里提供不依赖逐个英雄选择的一键入口：
+				//   · "所有英雄统一皮肤"  —— 对每个英雄下发同一个皮肤 id
+				//   · "恢复全部默认"      —— 把所有英雄（含本人）皮肤归零
+				// 两者都走 change_skin，且每一步都判空 + SEH 保护。
+				// ========================================================
+				ImGui::Separator();
+				ImGui::Text("所有英雄皮肤:");
+
+				static int apply_to_all_skin{ 0 };
+				{
+					// 皮肤候选取自内置兜底表（不依赖 championManager）。
+					// 用"皮肤 id 0..15"这个稳定区间，避免依赖中文皮肤名。
+					static const char* kAllSkinLabels[]{
+						"默认", "皮肤 1", "皮肤 2", "皮肤 3", "皮肤 4",
+						"皮肤 5", "皮肤 6", "皮肤 7", "皮肤 8", "皮肤 9",
+						"皮肤 10", "皮肤 11", "皮肤 12", "皮肤 13", "皮肤 14", "皮肤 15"
+					};
+					if (ImGui::Combo("所有英雄统一皮肤", &apply_to_all_skin,
+						kAllSkinLabels, IM_ARRAYSIZE(kAllSkinLabels))) {
+						// 用户改变选择时只记录，实际下发交给下面的按钮，
+						// 避免拖拽下拉框过程中反复写游戏内存。
+					}
+
+					ImGui::SameLine();
+					if (ImGui::Button("应用到所有英雄")) {
+						apply_skin_to_all_heroes(apply_to_all_skin - 1);
+					}
+					ImGui::SameLine();
+					if (ImGui::Button("恢复全部默认")) {
+						apply_skin_to_all_heroes(0);
+					}
+					ImGui::hoverInfo(
+						"对所有英雄（含本人）统一下发同一皮肤 id。"
+						"需要英雄列表可用；不可用时会提示而不是崩溃。");
+				}
+
+				ImGui::Separator();
 				if (ImGui::Combo("小兵皮肤", &cheatManager.config->current_combo_minion_index, vector_getter_default, static_cast<void*>(&cheatManager.database->minions_skins), cheatManager.database->minions_skins.size() + 1))
 					cheatManager.config->current_minion_skin_index = cheatManager.config->current_combo_minion_index - 1;
 				ImGui::Separator();

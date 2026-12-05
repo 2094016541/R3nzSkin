@@ -86,12 +86,38 @@ private:
 	// A1: 每条记录可挂多条码：外服码在前、国服码在后，命中即 break。
 	// A5: optional=true 表示该条缺失时只降级、不阻塞其它条目。
 	//     国服码位置一律写 [SIG_*_CN] 占位，值必须从运行时 dump 提取，禁止臆造。
+	//
+	// ========================================================================
+	// 【2026-12-05】国服码来源：参考工具 LOL动态特效换肤16.23.exe
+	//
+	// 该工具在同一国服客户端（16.23.843.7614）上能成功换肤，其镜像
+	// 0x197F03..0x197FD8 处内嵌了一张**恰好 5 条**的 ASCII 特征码表
+	// （NUL 分隔、4 字节对齐、之后紧跟 "League of Legends.exe"/"dxgi.dll"
+	// 等模块名与 HidD_* 导出名，可确认是表尾）：
+	//
+	//   0x197F03  48 8B 3D ? ? ? ? 48 85 FF 74 15 48 81 C7
+	//   0x197F33  48 8D 8D ? ? 00 00 44 8B 8C 24 ? ? 00 00
+	//   0x197F63  88 54 24 10 55 53 56 57 41 54 41 55 41 56 41
+	//   0x197F90  E8 ? ? ? ? 8B ? 34 45 33 C9
+	//   0x197FB3  48 8D BB ? ? ? ? C6 83 ? ? ? ? ? 0F 84
+	//
+	// 逐条对照我们自己的库（tools/sigcheck/verify_ref_sigs.py 输出）：
+	//   第 2 条 与 SIG_CHARDATASTACK 逐字节相同       -> 我们 hits=1
+	//   第 5 条 与 SIG_SWAPCHAIN    逐字节相同       -> 我们 hits=1
+	//   第 3 条 与 SIG_DATASTACK_UPDATE 仅差 push 顺序（55 53 vs 53 55）-> 我们 hits=1
+	//   第 1 条 与 SIG_PLAYER 同前导但后段不同       -> 我们 hits=0 ★根因
+	//   第 4 条 是全新码，无对应条目
+	//
+	// 结论：该表与我们的库同源，第 1 条就是 SIG_PLAYER 的国服形态。
+	// 我们原来写的后段 `48 3B CF` 在国服不存在，这解释了 hits=0。
+	// ========================================================================
 	std::vector<offset_signature> gameClientSig
 	{
 		{
 			{
 				"48 8B 05 ? ? ? ? 4C 8B FA 83 78 0C 02"
-				// [SIG_GAMECLIENT_CN] 待补充（Q1/Q2）
+				// [SIG_GAMECLIENT_CN] 待补充：参考工具的 5 条表里没有对应项，
+				// 说明它也不依赖 GameClient。保持占位。
 			}, true, false, true, 0, &offsets::global::GameClient, false
 		}
 	};
@@ -100,8 +126,12 @@ private:
 	{
 		{
 			{
+				// 【国服优先】参考工具 0x197F03 的同形态码。
+				// mov rdi,[rip+disp] ; test rdi,rdi ; je +15h ; add rdi,imm32
+				// 语义：读一个全局对象指针，判空后取其内部字段偏移 —— 正是玩家对象。
+				"48 8B 3D ? ? ? ? 48 85 FF 74 15 48 81 C7",
+				// 外服旧码保留在后：若国服版本回退仍能命中
 				"48 8B 3D ? ? ? ? 48 3B CF"
-				// [SIG_PLAYER_CN] 待补充（Q1/Q2）
 			}, true, false, true, 0, &offsets::global::Player, false
 		},
 		{
@@ -160,8 +190,12 @@ private:
 		},
 		{
 			{
+				// 【国服优先】参考工具 0x197F63：多一个 55 (push rbp)，
+				// 即 `88 54 24 10 55 53 56 ...`，而我们原来写的是 53 55。
+				// 两条都能在国服命中，但按"国服优先"原则把参考版放前面。
+				"88 54 24 10 55 53 56 57 41 54 41 55 41 56 41",
 				"88 54 24 10 53 55 56 57 41 54 41 55 41 56 41"
-				// [SIG_DATASTACK_UPDATE_CN] 待补充（Q1/Q2）
+				// [SIG_DATASTACK_UPDATE_CN] 已由参考工具确认
 			}, true, false, false, 0, &offsets::functions::CharacterDataStack__Update, false
 		},
 		{

@@ -805,28 +805,17 @@ static void refresh_ui(HWND hwnd)
 	}
 	::SetWindowTextW(g_w.result, res);
 
-	// 右侧说明：只陈述事实，不写不存在的操作步骤
-	// 窄栏（78px ≈ 7 个 11px 汉字），逐行控制在 6 字以内避免截断。
+	// 【2026-12-05】右侧说明栏已按需求移除。
 	//
-	// 【2026-12-04】换肤主体已并入代理（docs/10 §6.2 已实施）。
-	// 原先这里写"换肤不可用"，在代码合并后已不符合事实，改为按状态说明。
-	// 注意：「已加载 ✓」只证明 DLL 进去了、转发正常，不证明换肤已生效——
-	// 生效与否要看游戏内是否出现菜单，以及 r3nz_sig.log 的特征码命中情况。
-	if (g_app.proxy == ProxyState::Loaded)
-		::SetWindowTextW(g_w.info,
-			L"代理已加载\n"
-			L"换肤已接入\n"
-			L"看游戏内菜单");
-	else if (g_app.proxy == ProxyState::Deployed)
-		::SetWindowTextW(g_w.info,
-			L"代理已部署\n"
-			L"启动游戏后\n"
-			L"自动加载");
-	else
-		::SetWindowTextW(g_w.info,
-			L"代理未部署\n"
-			L"点清理可移除\n"
-			L"看 docs/10");
+	// 原先这里根据代理状态显示三行提示（"代理已部署 / 启动游戏后 / 自动加载" 等）。
+	// 它带来的信息量为零：左侧状态圆点已经同样表达了 已启动/已部署，
+	// 而"启动游戏后自动加载"是一句无法验证的承诺 —— 真机上换肤能否生效
+	// 取决于特征码命中，不取决于这句话。留着只会让人误以为功能已就绪。
+	//
+	// 若将来需要放回，请改为显示**可观测的状态**（例如 r3nz_sig.log 的
+	// 命中条数），而不是静态说明文字。
+	if (g_w.info)
+		::ShowWindow(g_w.info, SW_HIDE);
 
 	// 按钮闸门
 	const bool busy = (g_app.gamePid != 0) || (g_app.match == St::Active);
@@ -1162,11 +1151,10 @@ static void create_widgets(HWND hwnd)
 		g_w.lbl[i] = make_static(hwnd, L"", MARGIN + 108, y, 296, 20, kLblIds[i]);
 	}
 
-	// 换肤状态说明（原红色空白区域）
-	// 内容只写已测结论与当前真实处境，不编造操作步骤。
-	g_w.info = make_static(hwnd, L"",
-		INFO_X, INFO_Y, INFO_W, INFO_H, id::INFO, SS_LEFT);
-	::SendMessageW(g_w.info, WM_SETFONT, (WPARAM)g_fTiny, TRUE);
+	// 【2026-12-05】原"换肤状态说明"栏（红色空白区域）已彻底移除：
+	// 不再创建控件，也就不需要刷状态文本。
+	// 移除理由见 update_status() 里的注释 —— 该栏只重复左侧已有的状态，
+	// 且写着无法验证的承诺（"启动游戏后自动加载"）。
 
 	g_w.result = make_static(hwnd, L"",
 		MARGIN, RESULT_Y, CLIENT_W - MARGIN * 2, 20, id::RESULT);
