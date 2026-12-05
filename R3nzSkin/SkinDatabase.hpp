@@ -16,6 +16,13 @@ public:
 		const char* model_name;
 		std::string skin_name;
 		std::int32_t skin_id;
+
+		// 【2026-12-05】炫彩支持。
+		// 每个皮肤可以带若干炫彩；chroma_name 为空表示该皮肤没有炫彩数据。
+		// 数据来自 LCU（tools/datamine/lcu_fetch_skins.py），未采集时为空。
+		std::vector<std::string> chroma_names;
+
+		[[nodiscard]] bool has_chromas() const noexcept { return !this->chroma_names.empty(); }
 	};
 
 	class jungle_mob_skin_info {

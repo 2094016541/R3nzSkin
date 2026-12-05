@@ -1,4 +1,4 @@
-﻿#include <algorithm>
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -129,6 +129,16 @@ void GUI::render() noexcept
 		const auto& vector{ *static_cast<std::vector<const char*>*>(vec) };
 		if (idx < 0 || idx > static_cast<std::int32_t>(vector.size())) return false;
 		*out_text = idx == 0 ? "默认" : vector.at(idx - 1);
+		return true;
+	};
+
+	// 【2026-12-05 新增】炫彩名下拉框取值器。
+	// vec 指向 skin_info::chroma_names（std::vector<std::string>）。
+	// idx == 0 固定为"无炫彩"，表示不使用任何炫彩。
+	static auto vector_getter_chroma = [](void* vec, const std::int32_t idx, const char** out_text) noexcept {
+		const auto& vector{ *static_cast<std::vector<std::string>*>(vec) };
+		if (idx < 0 || idx > static_cast<std::int32_t>(vector.size())) return false;
+		*out_text = idx == 0 ? "无炫彩" : vector.at(idx - 1).c_str();
 		return true;
 	};
 
@@ -289,6 +299,42 @@ void GUI::render() noexcept
 								const auto model{ player->get_character_data_stack()->base_skin.model.str };
 								if (model)
 									player->change_skin(model, 0);
+							}
+						}
+
+						// ================================================
+						// 【2026-12-05 新增】炫彩选择
+						//
+						// 游戏里"炫彩"不是独立的 skin id，而是同一个皮肤下的
+						// gear 序号（CharacterDataStack::base_skin.gear）。
+						// 所以选炫彩 = 在当前皮肤上改 gear 并触发 update。
+						//
+						// chroma_names 由 LCU 采集（tools/datamine/lcu_fetch_skins.py）
+						// 提供；未采集时该列表为空，控件显示"（该皮肤无炫彩数据）"。
+						// ================================================
+						const auto selIdx{ cheatManager.config->current_combo_skin_index };
+						if (selIdx > 0 && static_cast<std::size_t>(selIdx) <= values.size()) {
+							auto& pick{ values[selIdx - 1] };
+							if (pick.has_chromas()) {
+								ImGui::Text("炫彩（%zu 款）:", pick.chroma_names.size());
+								if (ImGui::Combo("##my_chroma",
+									&cheatManager.config->current_combo_chroma_index,
+									vector_getter_chroma,
+									static_cast<void*>(&pick.chroma_names),
+									static_cast<int>(pick.chroma_names.size()) + 1)) {
+									const auto cIdx{ cheatManager.config->current_combo_chroma_index };
+									// gear = -1 表示不使用炫彩；否则 gear = 序号-1
+									const auto gear{
+										cIdx <= 0 ? static_cast<std::int8_t>(-1)
+										          : static_cast<std::int8_t>(cIdx - 1) };
+									const auto stack{ player->get_character_data_stack() };
+									stack->base_skin.gear = gear;
+									r3nz_hb::logv("global tab: applying chroma gear", "v", gear);
+									stack->update(true);
+									cheatManager.config->save();
+								}
+							} else {
+								ImGui::TextDisabled("（该皮肤无炫彩数据）");
 							}
 						}
 					}

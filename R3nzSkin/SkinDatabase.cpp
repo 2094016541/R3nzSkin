@@ -41,25 +41,43 @@ void SkinDatabase::load_generated_table() noexcept
 	this->champions_skins.clear();
 
 	int entries{ 0 };
+	int chromaEntries{ 0 };
+
+	// 表是"皮肤行 + 紧随其后的若干炫彩行"这种顺序，
+	// 所以用一个指针记住最近加入的那个 skin_info，
+	// 后续 chroma_index >= 0 的行追加到它身上。
+	skin_info* lastInfo{ nullptr };
 
 	for (int i{ 0 }; i < skin_table::kSkinEntryCount; ++i) {
 		const auto& e{ skin_table::kSkinTable[i] };
 
-		// 炫彩行暂不进入下拉框（当前无炫彩数据），但仍计数以便将来启用
-		if (e.chroma_index >= 0)
+		if (e.chroma_index < 0) {
+			const auto hash{ fnv::hash_runtime(e.champion_key) };
+
+			skin_info info{};
+			info.model_name = e.champion_key;
+			info.skin_name = e.skin_name;
+			info.skin_id = e.skin_id;
+
+			auto& bucket{ this->champions_skins[hash] };
+			bucket.push_back(std::move(info));
+			lastInfo = &bucket.back();
+			++entries;
 			continue;
+		}
 
-		const auto hash{ fnv::hash_runtime(e.champion_key) };
-
-		skin_info info{};
-		info.model_name = e.champion_key;
-		info.skin_name = e.skin_name;
-		info.skin_id = e.skin_id;
-		this->champions_skins[hash].push_back(std::move(info));
-		++entries;
+		// 炫彩行：挂到最近那个皮肤上。
+		// 若表顺序被破坏（前一行不是皮肤），丢弃而不是挂错地方。
+		if (!lastInfo)
+			continue;
+		if (e.chroma_name && e.chroma_name[0]) {
+			lastInfo->chroma_names.emplace_back(e.chroma_name);
+			++chromaEntries;
+		}
 	}
 
 	r3nz_hb::logv("SkinDatabase::load_generated_table entries", "n", entries);
+	r3nz_hb::logv("SkinDatabase::load_generated_table chromas", "n", chromaEntries);
 	r3nz_hb::logv("SkinDatabase::load_generated_table champions", "n",
 		static_cast<long long>(this->champions_skins.size()));
 }

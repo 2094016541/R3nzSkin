@@ -27,6 +27,10 @@ public:
 	// player
 	std::int32_t current_combo_skin_index{ 0 };
 
+	// 【2026-12-05】炫彩选择（0 = 无炫彩，>0 = chroma_names 的下标 + 1）。
+	// 对应游戏里的 CharacterDataStack::base_skin.gear。
+	std::int32_t current_combo_chroma_index{ 0 };
+
 	// minion
 	std::int32_t current_combo_minion_index{ 0 };
 	std::int32_t current_minion_skin_index{ -1 };
