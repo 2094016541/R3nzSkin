@@ -15,6 +15,8 @@
 
 #include <Windows.h>
 
+#include "heartbeat.hpp"
+
 // 与注入器约定的两个事件：
 //   Hooked_v2 —— HookProc 首次被调用，证明 DLL 确实已进入游戏进程
 //   Ready_v1  —— 初始化全部完成（含特征码扫描、挂钩安装）
@@ -42,17 +44,18 @@ static void signal_event(const wchar_t* name)
 // 置位"初始化完成"事件
 extern "C" __declspec(dllexport) void __cdecl R3nzSkinSignalReady()
 {
+	r3nz_hb::log("SignalReady");
 	signal_event(kReadyEventName);
 }
 
 extern "C" __declspec(dllexport) LRESULT CALLBACK
 R3nzSkinHookProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
-	// 首次调用：置 Hooked 标志、通知注入器、起工作线程。只做一次。
-	//
-	// 用 InterlockedCompareExchange 而不是 std::atomic：
-	// 前者是 kernel32 导出的内联函数，不依赖 CRT 的线程支持库。
+	// 【2026-12-04】心跳：证明 HookProc 确实被系统调用了。
+	// 这是区分"钩子没回调"与"DLL 没映射"的唯一进程内证据。
+	// 只在首次调用时写，避免钩子高频调用把磁盘写满。
 	if (::InterlockedCompareExchange(&g_started, 1, 0) == 0) {
+		r3nz_hb::log("HookProc first call");
 		// 顺序很重要：先通知，再起线程。
 		// 若起线程失败，注入器至少知道"DLL 进来了"。
 		signal_event(kHookedEventName);

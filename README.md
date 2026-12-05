@@ -2,6 +2,10 @@
 
 # R3nzSkin
 
+> **【强制规则】任何程序变更，必须在同一次变更中同步修改相关文档。**
+> 详见 [`docs/11-变更与文档联动规范.md`](docs/11-变更与文档联动规范.md)。
+> 文档滞后即视为该次变更未完成。
+
 **英雄联盟 · 国服换肤工具**<br>
 基于 [R3nzTheCodeGOD/R3nzSkin](https://github.com/R3nzTheCodeGOD/R3nzSkin) 的二次开发
 
@@ -14,8 +18,6 @@
 
 ---
 
-
-
 **风险自负**：本项目通过把非官方 DLL 映射进游戏进程来实现换肤。这在腾讯 ACE 的检测范围内，**无法保证不被封号**。建议只用小号测试，并且在你能够承受损失的账号与机器上使用。
 
 ---
@@ -23,12 +25,47 @@
 ## 这个项目能做什么
 
 - 在自己屏幕上显示客户端已拥有但你没有的皮肤
-- 支持英雄、小兵、防御塔、饰品、野怪（⬜ 待验证）
+- 支持英雄、小兵、防御塔、饰品、野怪
 
 **做不到**：
 
 - 让其他玩家看到你的皮肤（只改本机显示）
 - 解锁或拥有皮肤（服务端不受影响）
+
+> **国服适配状态**：注入链路已打通（注入器能观测到 DLL 进入游戏进程），
+> 但国服特征码尚未补齐，`Ready` 握手仍会超时。
+> 也就是说：**DLL 进得去，但还不能可靠换肤**。
+> 详见 `docs/06-注入链路排查实录.md` 中「P0-国服特征码-静态分析与结论」一节。
+
+---
+
+## 真机复测（开发者用）
+
+`artifacts\_probe\` 下有两个文件用于一键复测：
+
+| 文件 | 作用 |
+|---|---|
+| `run_retest.cmd` | **入口**。以管理员身份运行，自动带 `-ExecutionPolicy Bypass` 启动下面的 ps1 |
+| `retest_realgame.ps1` | 复测主体：清日志 → 启动注入器 → 提示你进对局 → 收集结果到 `retest_result.txt` |
+
+```cmd
+:: 右键 run_retest.cmd -> 以管理员身份运行
+:: 或在管理员 cmd 里：
+artifacts\_probe\run_retest.cmd
+```
+
+> **为什么必须走 `.cmd` 而不是直接运行 `.ps1`**：
+> 本机 PowerShell 执行策略是 `RemoteSigned`，未签名脚本会被拒绝加载，
+> 报错 `未对文件 … 进行数字签名`（`SecurityError` / `UnauthorizedAccess`）。
+> 这个检查发生在**脚本代码执行之前**，所以把 `Set-ExecutionPolicy` 写在 ps1 里是无效的。
+> `.cmd` 的做法是在启动参数里给 `-ExecutionPolicy Bypass`——
+> **只对那一个 powershell 进程生效，不写注册表、不改系统设置、退出即失效**。
+
+手工执行等价命令：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "artifacts\_probe\retest_realgame.ps1"
+```
 
 ---
 
@@ -54,7 +91,42 @@
 1. 以管理员身份启动 `R3nzSkin_Injector.exe`（双击后 UAC 点「是」）。
 2. 正常启动英雄联盟，进入任意对局。
 3. 等待注入器打印 `DLL 初始化完成` 与 `注入成功`。
-4. 游戏内按 `Insert` 打开菜单，在 `Local Player` → `Current Skin` 选皮肤。
+4. 游戏内按 `Insert` 打开菜单，在「本人」→「当前皮肤」选皮肤。
+
+### 菜单结构（界面为中文）
+
+| 标签页 | 内容 |
+|---|---|
+| **本人** | 当前皮肤、当前形态（部分英雄有）、当前饰品皮肤 |
+| **其他英雄** | 按「敌方英雄 / 友方英雄」分组，逐个英雄选皮肤。仅队友数量 > 1 时出现 |
+| **全局皮肤** | 小兵皮肤、蓝色方/红色方防御塔皮肤、各类野怪皮肤 |
+| **日志** | 运行日志（字体、挂钩、偏移解析结果）。排查问题时先看这里 |
+| **其它设置** | 菜单按键、按英雄名/玩家名显示、彩虹文字、快捷换肤及其按键、除本人外恢复默认、随机皮肤、字体缩放、强制关闭、帧率 |
+
+> 「当前皮肤」下拉的第一项是「默认」，表示不换肤。
+
+### 换肤生效的判定
+
+选完皮肤后**立刻**看角色模型，不需要重开对局：
+
+| 操作 | 期望 | 若没生效 |
+|---|---|---|
+| 「本人」→「当前皮肤」换一个明显不同的皮肤 | 角色模型当场变化 | 看「日志」标签有无 `所有偏移已解析!` |
+| 「其他英雄」给队友换皮肤 | 队友模型当场变化 | 该功能依赖 `Hooks::init()` 重下发（2026-12-04 已修） |
+| 「全局皮肤」换小兵/防御塔/野怪 | 下一批刷出的单位使用新皮肤 | 野怪/小兵走 minion 分支，需等单位刷新 |
+| 勾选「快捷换肤」后用 `PageUp`/`PageDown` | 不用开菜单即可循环换肤 | 先在 GUI 里勾上开关（默认关闭） |
+
+> **界面语言**：菜单内所有文字已中文化（2026-12-04）。窗口标题 `R3nzSkin`、
+> 页脚版权行、以及 ImGui 内部标识符保留英文，属有意为之。
+> 字体链会自动加载 `msyh.ttc`（微软雅黑）渲染中文，无需手动装字体。
+> 若某处显示成方块，说明该字不在字体图集里，请提 issue 并附上截图。
+
+> **2026-12-04 修复**：「其他英雄」、饰品、小兵、野怪、快捷换肤这几个入口此前**改了不生效**——
+> 因为 `Hooks::init()` 里的下发逻辑被 `std::call_once` 限制成"全进程只做一次"，
+> 而 `Hooks::requestForceApply()` 写了却没有任何调用点。
+> 现在已改为由 `forceApply` 显式驱动，并在 GUI 的每个选择点与快捷换肤键上都补了调用。
+> 只有「本人」→「当前皮肤」一直是好的（它直接调 `change_skin`，绕过了那条路径），
+> 所以这个缺陷之前不容易被发现。详见 `docs/05-问题与修复记录.md` 的 #14 条目。
 
 ---
 
@@ -71,17 +143,12 @@ build.bat
 它会自动完成：找 Visual Studio → 校验 v145 工具集 → 编 DLL → 编注入器 → 校验产物。
 产物统一输出到 `artifacts\`。
 
-> `artifacts/` 是**本地输出目录**，已加入 `.gitignore`。仓库里不包含它，
-> clone 下来后该目录不存在，首次构建时自动创建。
-
 | 命令 | 作用 |
 |---|---|
 | `build.bat` | 构建，默认 `ChinaServer` + x64 |
 | `build.bat RiotGamesServers` | 构建外服配置 |
 | `build.bat check` | 只做环境检查，不构建 |
 | `build.bat clean` | 清理产物与中间文件 |
-
-**后续改动只需重跑 `build.bat`。**
 
 ### 手动方式
 
@@ -103,7 +170,9 @@ build.bat
        "$root\R3nzSkin\R3nzSkin.vcxproj"
    ```
    > ⚠️ `OutDir` **不能带末尾反斜杠**。写 `...\artifacts\"` 会让引号被转义，MSBuild 报 `MSB4184: 路径中具有非法字符`。
-
+   >
+   > `C:\Program Files\Microsoft Visual Studio\18\Community` 换成你自己的目录
+   
 4. 编译注入器。
    ```powershell
    $v = "C:\Program Files\Microsoft Visual Studio\18\Community"
@@ -116,7 +185,9 @@ build.bat
    > `rc` 那一步不能省，否则 exe 没有图标和版本信息。
    > 若报 `RC1015: cannot open include file 'resource.h'`，说明漏了 `/I res`。
    > 若报 `LNK1104: 无法打开文件`，说明上一次的 exe 还在运行，先关掉它。
-
+   >
+   > `C:\Program Files\Microsoft Visual Studio\18\Community` 换成你自己的目录
+   
 5. 确认两个文件在同一目录。
    ```powershell
    Get-ChildItem artifacts\R3nzSkin*.dll, artifacts\R3nzSkin_Injector.exe
@@ -138,13 +209,6 @@ python tools\diagnostics\r3nz_diag.py
 
 ## 二、使用 release 包
 
-| 项 | 状态 |
-|---|---|
-| 发布平台 | 只有GitHub Releases |
-| 下载地址 | （待补充：下载链接） |
-
-### 拿到包之后的操作
-
 1. 解压到任意目录（**不要**解压进游戏安装目录）。
 2. 确认这两个文件**在同一目录**。
 3. 以管理员身份运行 `R3nzSkin_Injector.exe`。
@@ -165,7 +229,7 @@ python tools\diagnostics\r3nz_diag.py --save   # 另存为文本
 它检查七项：
 
 | 检查项 | 用途 |
-|---|---|
+|:-:|:-:|
 | 当前会话是否管理员 | 游戏是 High 完整性，非管理员无法注入 |
 | 游戏进程 | 是否在跑、几个实例 |
 | 游戏完整性级别 | 判断注入器要不要提权 |
@@ -175,23 +239,6 @@ python tools\diagnostics\r3nz_diag.py --save   # 另存为文本
 | 扫描日志 | `%TEMP%\r3nz_sig.log` 是否存在、摘要 |
 
 **它不会帮你注入。** 注入仍需运行 `R3nzSkin_Injector.exe`。
-
----
-
-## 技术路线为什么是这样
-
-普通的内存读取方案在国服走不通 —— 实测表明 ACE 会拦掉跨进程读内存：
-
-```
-OpenProcess(ALL_ACCESS)      → 成功
-ProtectionLevel              → None（不是 PPL）
-kernel32!ReadProcessMemory   → Win32=5
-ntdll!NtReadVirtualMemory    → NTSTATUS=0xC0000022 (STATUS_ACCESS_DENIED)
-```
-
-因此本项目改用 **`SetWindowsHookEx`**：让系统把 DLL 映射进游戏进程，**在进程内部**读自己的内存。
-
-这也解释了为什么本项目**不需要**先抓 dump 再提特征码 —— 那是行不通的路线，已废弃。
 
 ---
 

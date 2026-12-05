@@ -7,6 +7,7 @@
 #include "../encryption.hpp"
 #include "../fnv_hash.hpp"
 #include "../offsets.hpp"
+#include "../heartbeat.hpp"
 
 #include "../CheatManager.hpp"
 
@@ -36,6 +37,9 @@ bool AIBaseCommon::checkSpecialSkins(const char* model, const std::int32_t skin)
 
 void AIBaseCommon::change_skin(const char* model, const std::int32_t skin) noexcept
 {
+	if (skin == -1)
+		return;
+
 	const auto stack{ this->get_character_data_stack() };
 
 	// M4: 幂等短路。调用方（Hooks::init）可能因列表长度变化而重复走到这里，
@@ -45,7 +49,22 @@ void AIBaseCommon::change_skin(const char* model, const std::int32_t skin) noexc
 		return;
 	}
 
-	reinterpret_cast<xor_value<std::int32_t>*>(std::uintptr_t(this) + offsets::AIBaseCommon::SkinId)->encrypt(skin);
+	// 【2026-12-05】SkinId 与 CharacterDataStack 都是必须解析成功的偏移。
+	// 国服上若任一条仍是 0，下面的写入会落到**对象自己的头部**
+	// （this + 0），把 vtable 指针改掉 —— 下一次虚调用立刻崩游戏。
+	// 所以这里必须硬性守卫：拿不到偏移就整段放弃，宁可换肤不生效也不能崩。
+	const auto skinIdOff{ offsets::AIBaseCommon::SkinId };
+	const auto stackOff{ offsets::AIBaseCommon::CharacterDataStack };
+	if (skinIdOff == 0 || skinIdOff >= 0x1000ull || stackOff == 0 || stackOff >= 0x1000ull) {
+		static bool once{ false };
+		if (!once) {
+			once = true;
+			r3nz_hb::logv("change_skin SKIPPED: offsets unresolved", "skinId", static_cast<long long>(skinIdOff));
+		}
+		return;
+	}
+
+	reinterpret_cast<xor_value<std::int32_t>*>(std::uintptr_t(this) + skinIdOff)->encrypt(skin);
 	stack->base_skin.skin = skin;
 
 	if (!this->checkSpecialSkins(model, skin))

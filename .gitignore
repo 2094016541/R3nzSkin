@@ -398,3 +398,12 @@ desktop.ini
 # Resource compiler intermediates (tools/injector)
 *.res
 tools/injector/RCa*
+
+# ===== DSH session artifacts (handoffs + transcripts) =====
+# These are local working notes for the agent session, not project sources.
+# Handoffs contain full conversation transcripts (150KB+ each) and would
+# bloat history; the durable knowledge lives in docs/ instead.
+.dsh/
+
+# Session handoff notes (same class as .dsh/handoffs: local working notes)
+HANDOFF.md

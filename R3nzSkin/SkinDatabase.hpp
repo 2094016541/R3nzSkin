@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <map>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -33,8 +35,15 @@ public:
 
 	void load() noexcept;
 
+	// 不依赖任何特征码的内置皮肤表（championManager / translateString 缺失时使用）。
+	void load_builtin_fallback() noexcept;
+
 	std::map<std::uint64_t, std::vector<skin_info>> champions_skins;
 	std::vector<std::pair<std::uint32_t, const char*>> wards_skins;
+
+	// wards_skins 第二项是 const char*，需要一块比它活得久的存储。
+	// 用 deque 而不是 vector：push_back 不会让已有元素的地址失效。
+	std::deque<std::string> ward_name_pool;
 	
 	std::vector<const char*> minions_skins{
 		"Minion", "Summer Minion",

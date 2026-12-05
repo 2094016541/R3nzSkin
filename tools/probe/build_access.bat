@@ -1,0 +1,50 @@
+@echo off
+REM Build the process-handle access probe (mask-cut vs syscall-hook).
+REM ASCII only on purpose. Output goes to artifacts\_probe\.
+
+setlocal
+set "ROOT=%~dp0..\.."
+for %%i in ("%ROOT%") do set "ROOT=%%~fi"
+set "OUT=%ROOT%\artifacts\_probe"
+if not exist "%OUT%" mkdir "%OUT%"
+
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%VSWHERE%" (
+    echo [FAIL] vswhere.exe not found
+    exit /b 1
+)
+set "VSPATH="
+for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%i"
+if "%VSPATH%"=="" (
+    echo [FAIL] Visual Studio with C++ tools not found
+    exit /b 1
+)
+
+call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
+if errorlevel 1 (
+    echo [FAIL] vcvars64.bat failed
+    exit /b 1
+)
+
+pushd "%~dp0"
+
+echo [1/1] access_probe.exe  (handle mask + per-operation NTSTATUS)
+cl /nologo /utf-8 /MT /O2 /EHsc /W3 /Fe:"%OUT%\access_probe.exe" access_probe.cpp user32.lib advapi32.lib
+if errorlevel 1 goto fail
+
+popd
+del /q *.obj >nul 2>&1
+del /q *.exp *.lib >nul 2>&1
+
+echo.
+echo BUILD OK -^> %OUT%
+for %%f in ("%OUT%\access_probe.exe") do (
+    if exist "%%~f" for %%s in ("%%~f") do echo   %%~nxf  %%~zs bytes
+)
+exit /b 0
+
+:fail
+popd
+echo.
+echo BUILD FAILED
+exit /b 1

@@ -1,0 +1,470 @@
+// ============================================================================
+//  hid.dll 代理探针（最小可行验证，v1）
+// ============================================================================
+//
+// 【目的】只回答一个问题：**把一个代理 DLL 放进游戏目录，会不会被加载？**
+//
+//   不验证换肤、不碰 R3nzSkin、不做任何可疑行为。
+//   唯一动作：DllMain 里写一个心跳文件 + 置一个命名事件，然后立即转发。
+//
+// 【为什么选 hid.dll】
+//   1. 现代游戏用 DirectInput/HID 读输入，游戏目录里没有 hid.dll，
+//      且系统的 C:\Windows\System32\hid.dll 允许重定向（不在 KnownDLLs 里）
+//      —— 已在本机 `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs`
+//      实测：36 项里没有 hid.dll（见 artifacts\_probe\lolbase_imports.txt 同批取证）
+//   2. 本样本逆向发现商用软件用的正是这个思路（见 docs/06 第十六节 16.3）
+//   3. 导出面小（45 个 HidD_*/HidP_*），转发实现简单
+//
+// 【设计约束】
+//   · DllMain 里禁止做任何重活：只写心跳、置事件、起一个极轻的转发线程
+//   · 转发必须 100% 保真：任何转发失败都要退化成"直接 LoadLibrary 系统 DLL 再调"
+//   · 绝不改变返回值语义 —— 否则游戏输入会坏，一眼就能看出被劫持
+//   · 找不到系统 hid.dll 时绝不能返回假成功，宁可让游戏报错
+//
+// 【判据】%TEMP%\r3nz_proxy_attach_<pid>.log 是否出现。
+//   进程内文件证据，不受 ACE 模块枚举拦截（Win32=5）影响。
+//   这个方法论已在 docs/06 第十五节验证过。
+//
+// 【退出条件】若心跳不出现 → 代理路径也不可用 → 与 R3nzSkin 项目一起收尾归档。
+
+#define WIN32_LEAN_AND_MEAN
+#include <Windows.h>
+
+// ---------------------------------------------------------------------------
+// 心跳：只用 kernel32，可在 DllMain（加载器锁内）安全调用
+// 与 R3nzSkin/heartbeat.hpp 同一设计，但独立实现（本文件要能单独编译成代理 DLL）
+// ---------------------------------------------------------------------------
+static void hb(const char* tag, const char* detail = nullptr) noexcept
+{
+	wchar_t tmp[MAX_PATH]{};
+	if (::GetTempPathW(MAX_PATH, tmp) == 0)
+		return;
+
+	wchar_t path[MAX_PATH]{};
+	::lstrcpynW(path, tmp, MAX_PATH);
+	::lstrcatW(path, L"r3nz_proxy_attach_");
+
+	// 手写 DWORD->wchar 转换。
+	// 不用 ::wsprintfW：它在静态 CRT(/MT) 下是 CRT 提供的符号，
+	// 链接时需要 user32 的 __imp_wsprintfW，而 DllMain 阶段也不应依赖它。
+	{
+		wchar_t num[16]{};
+		int k = 0;
+		DWORD v = ::GetCurrentProcessId();
+		while (v) { num[k++] = (wchar_t)(L'0' + (v % 10)); v /= 10; }
+		if (k == 0) num[k++] = L'0';
+		wchar_t rev[16]{};
+		for (int i = 0; i < k; ++i) rev[i] = num[k - 1 - i];
+		rev[k] = L'\0';
+		::lstrcatW(path, rev);
+	}
+	::lstrcatW(path, L".log");
+
+	const HANDLE h = ::CreateFileW(path, FILE_APPEND_DATA,
+		FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+		FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (h == INVALID_HANDLE_VALUE)
+		return;
+
+	SYSTEMTIME st{};
+	::GetLocalTime(&st);
+
+	char buf[512]{};
+	int len = 0;
+	const auto app = [&](const char* s) noexcept {
+		if (!s) return;
+		while (*s && len < (int)sizeof(buf) - 1) buf[len++] = *s++;
+	};
+	auto appN = [&](unsigned v, int w) noexcept {
+		char t[16]{}; int k = 0;
+		if (!v) t[k++] = '0';
+		while (v) { t[k++] = (char)('0' + v % 10); v /= 10; }
+		for (int p = 0; p < w - k; ++p) app("0");
+		while (k > 0) buf[len++] = t[--k];
+	};
+	appN(st.wHour,2); app(":"); appN(st.wMinute,2); app(":"); appN(st.wSecond,2);
+	app("."); appN(st.wMilliseconds,3);
+	app("  pid="); appN(::GetCurrentProcessId(),1);
+	app("  tid="); appN(::GetCurrentThreadId(),1);
+	app("  "); app(tag);
+	if (detail) { app("  "); app(detail); }
+	app("\r\n");
+
+	DWORD wr = 0;
+	::WriteFile(h, buf, (DWORD)len, &wr, nullptr);
+	::CloseHandle(h);
+}
+
+// 命名事件作为第二路信号（文件系统万一不可写）
+// 事件名：Local\r3nz_proxyattach_<pid>
+// 同样手写 pid 转字符串，不依赖 wsprintfW（静态 CRT 下无此符号）。
+static void signal_event(const wchar_t* prefix)
+{
+	wchar_t name[128]{};
+	::lstrcpynW(name, L"Local\\", 128);
+	::lstrcatW(name, prefix);
+	::lstrcatW(name, L"_");
+
+	wchar_t num[16]{};
+	int k = 0;
+	DWORD v = ::GetCurrentProcessId();
+	while (v) { num[k++] = (wchar_t)(L'0' + (v % 10)); v /= 10; }
+	if (k == 0) num[k++] = L'0';
+	wchar_t rev[16]{};
+	for (int i = 0; i < k; ++i) rev[i] = num[k - 1 - i];
+	rev[k] = L'\0';
+	::lstrcatW(name, rev);
+
+	const HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, name);
+	if (ev) { ::SetEvent(ev); ::CloseHandle(ev); }
+}
+
+// ---------------------------------------------------------------------------
+// 转发目标：系统的真 hid.dll
+// ---------------------------------------------------------------------------
+static HMODULE g_real = nullptr;
+static HMODULE g_self_module = nullptr;   // 本 DLL 的句柄，用于取自身路径（自清理需要）
+
+// 用完整系统路径加载，避免再次命中我们自己的目录（经典的重入陷阱）
+static HMODULE load_real_hid() noexcept
+{
+	if (g_real)
+		return g_real;
+
+	wchar_t sys[MAX_PATH]{};
+	const UINT n = ::GetSystemDirectoryW(sys, MAX_PATH);
+	if (n == 0 || n >= MAX_PATH)
+		return nullptr;
+
+	::lstrcatW(sys, L"\\hid.dll");
+
+	// LOAD_WITH_ALTERED_SEARCH_PATH 不适用；这里给绝对路径，默认搜索顺序就不会
+	// 回到 exe 目录。用 LOAD_LIBRARY_SEARCH_SYSTEM32 更严格，但旧系统可能不支持。
+	g_real = ::LoadLibraryExW(sys, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	if (!g_real)
+		g_real = ::LoadLibraryW(sys);   // 退化路径
+
+	if (g_real)
+		hb("load_real_hid OK", "System32\\hid.dll");
+	else
+		hb("load_real_hid FAIL", "System32\\hid.dll");
+
+	return g_real;
+}
+
+// 解析出一个真 hid.dll 的导出。失败返回 nullptr（绝不用假的占位实现冒充）
+static void* real_proc(const char* name) noexcept
+{
+	const HMODULE m = load_real_hid();
+	if (!m)
+		return nullptr;
+	return (void*)::GetProcAddress(m, name);
+}
+
+// ---------------------------------------------------------------------------
+// 导出转发宏
+//
+// 注意：hid.dll 的导出调用约定是 __stdcall（HidD_*/HidP_* 均为 WINAPI）。
+// x64 下 __stdcall 与 __cdecl 无区别，但本 DLL 会同时编 x86/x64，写清楚更安全。
+// ---------------------------------------------------------------------------
+
+// 形式：返回 BOOLEAN (unsigned char / byte) 的 HidD_* 函数
+// 这类函数在真 DLL 中不存在时，返回 FALSE 是安全默认值（调用方会当失败处理）。
+// 【返回值语义，2026-12-04 实测修正】
+// 真 DLL 的 HidD_* 返回 BOOLEAN，且返回值是"非零即真"，具体数值不稳定
+// （实测 HidD_GetHidGuid 返回 0xC0/192；第一次转发时读到 0xD0/208）。
+//
+// 教训：**不要归一化成 1**。调用方只做 `if (!ret)` 判断，所以 1 和 192 功能等价，
+// 但"原样透传"才能保证任何依赖具体返回值的行为（含未来的边界检查）与真 DLL 一致。
+// 声明成 BOOLEAN 是为了与真 DLL 的 ABI 对齐（EAX 宽度），避免高字节残留被截断。
+#define FWD_BOOL(fn, args, callargs)                       \
+	extern "C" __declspec(dllexport) BOOLEAN __stdcall fn args \
+	{                                                      \
+		using Fn = BOOLEAN(__stdcall*)args;                \
+		static Fn s_fp = nullptr;                          \
+		if (!s_fp) s_fp = (Fn)real_proc(#fn);              \
+		if (!s_fp) return (BOOLEAN)0;                      \
+		return s_fp callargs;                              \
+	}
+
+// 形式：返回 NTSTATUS (LONG) 的 HidP_* 函数
+#define FWD_NT(fn, args, callargs)                          \
+	extern "C" __declspec(dllexport) LONG __stdcall fn args \
+	{                                                      \
+		using Fn = LONG(__stdcall*)args;                    \
+		static Fn s_fp = nullptr;                          \
+		if (!s_fp) s_fp = (Fn)real_proc(#fn);              \
+		if (!s_fp) return (LONG)0xC0000002L; /* NOT_IMPLEMENTED */ \
+		return s_fp callargs;                               \
+	}
+
+// 形式：返回 VOID
+#define FWD_VOID(fn, args, callargs)                        \
+	extern "C" __declspec(dllexport) void __stdcall fn args \
+	{                                                      \
+		using Fn = void(__stdcall*)args;                    \
+		static Fn p = nullptr;                             \
+		if (!p) p = (Fn)real_proc(#fn);                     \
+		if (!p) return;                                     \
+		p callargs;                                         \
+	}
+
+// 形式：返回 ULONG
+#define FWD_ULONG(fn, args, callargs)                       \
+	extern "C" __declspec(dllexport) unsigned long __stdcall fn args \
+	{                                                      \
+		using Fn = unsigned long(__stdcall*)args;           \
+		static Fn p = nullptr;                             \
+		if (!p) p = (Fn)real_proc(#fn);                     \
+		if (!p) return 0;                                   \
+		return p callargs;                                  \
+	}
+
+// ---------------------------------------------------------------------------
+// 完整导出表：与 C:\Windows\System32\hid.dll 对齐（45 个）
+// 签名取自 Windows SDK 的 hidsdi.h / hidpi.h
+// ---------------------------------------------------------------------------
+
+// --- HidD_*: 返回 BOOLEAN ---
+FWD_BOOL(HidD_FlushQueue, (HANDLE h), (h))
+FWD_BOOL(HidD_FreePreparsedData, (void* p), (p))
+FWD_BOOL(HidD_GetAttributes, (HANDLE h, void* a), (h, a))
+FWD_BOOL(HidD_GetConfiguration, (HANDLE h, void* c, unsigned long n), (h, c, n))
+FWD_BOOL(HidD_GetFeature, (HANDLE h, void* b, unsigned long n), (h, b, n))
+FWD_BOOL(HidD_GetHidGuid, (void* g), (g))
+FWD_BOOL(HidD_GetIndexedString, (HANDLE h, unsigned long i, void* b, unsigned long n), (h, i, b, n))
+FWD_BOOL(HidD_GetInputReport, (HANDLE h, void* b, unsigned long n), (h, b, n))
+FWD_BOOL(HidD_GetManufacturerString, (HANDLE h, void* b, unsigned long n), (h, b, n))
+FWD_BOOL(HidD_GetMsGenreDescriptor, (HANDLE h, void* b, unsigned long n), (h, b, n))
+FWD_BOOL(HidD_GetNumInputBuffers, (HANDLE h, unsigned long* n), (h, n))
+FWD_BOOL(HidD_GetPhysicalDescriptor, (HANDLE h, void* b, unsigned long n), (h, b, n))
+FWD_BOOL(HidD_GetPreparsedData, (HANDLE h, void** p), (h, p))
+FWD_BOOL(HidD_GetProductString, (HANDLE h, void* b, unsigned long n), (h, b, n))
+FWD_BOOL(HidD_GetSerialNumberString, (HANDLE h, void* b, unsigned long n), (h, b, n))
+FWD_BOOL(HidD_SetConfiguration, (HANDLE h, void* c, unsigned long n), (h, c, n))
+FWD_BOOL(HidD_SetFeature, (HANDLE h, void* b, unsigned long n), (h, b, n))
+FWD_BOOL(HidD_SetNumInputBuffers, (HANDLE h, unsigned long n), (h, n))
+FWD_BOOL(HidD_SetOutputReport, (HANDLE h, void* b, unsigned long n), (h, b, n))
+
+// HidD_Hello：Win10 之后才有，缺失时返回 FALSE 即可
+FWD_BOOL(HidD_Hello, (char* b, unsigned long n), (b, n))
+
+// --- HidP_*: 返回 NTSTATUS ---
+FWD_NT(HidP_GetButtonCaps, (int r, void* b, unsigned short* n, void* p), (r, b, n, p))
+FWD_NT(HidP_GetCaps, (void* p, void* c), (p, c))
+FWD_NT(HidP_GetData, (int r, void* l, unsigned short* n, void* p), (r, l, n, p))
+FWD_NT(HidP_GetExtendedAttributes, (int r, unsigned short i, void* p, void* a, unsigned long* n), (r, i, p, a, n))
+FWD_NT(HidP_GetLinkCollectionNodes, (void* n, unsigned long* l, void* p), (n, l, p))
+FWD_NT(HidP_GetScaledUsageValue, (int r, unsigned short c, unsigned short l, void* p, long* v), (r, c, l, p, v))
+FWD_NT(HidP_GetSpecificButtonCaps, (int r, unsigned short u, unsigned short l, void* p, void* b, unsigned short* n), (r, u, l, p, b, n))
+FWD_NT(HidP_GetSpecificValueCaps, (int r, unsigned short u, unsigned short l, void* p, void* b, unsigned short* n), (r, u, l, p, b, n))
+FWD_NT(HidP_GetUsageValue, (int r, unsigned short c, unsigned short l, void* p, unsigned long* v), (r, c, l, p, v))
+FWD_NT(HidP_GetUsageValueArray, (int r, unsigned short c, unsigned short l, void* p, char* b, unsigned long n, unsigned long* o), (r, c, l, p, b, n, o))
+FWD_NT(HidP_GetUsages, (int r, unsigned short c, unsigned short l, void* p, unsigned short* u, unsigned long* n, char* b, unsigned long bl), (r, c, l, p, u, n, b, bl))
+FWD_NT(HidP_GetUsagesEx, (int r, unsigned short l, void* b, unsigned short* n, void* p), (r, l, b, n, p))
+FWD_NT(HidP_GetValueCaps, (int r, void* b, unsigned short* n, void* p), (r, b, n, p))
+FWD_NT(HidP_InitializeReportForID, (int r, unsigned char i, void* p, char* b, unsigned long n), (r, i, p, b, n))
+FWD_NT(HidP_MaxDataListLength, (int r, void* p), (r, p))
+FWD_NT(HidP_MaxUsageListLength, (int r, unsigned short u, void* p), (r, u, p))
+FWD_NT(HidP_SetData, (int r, void* l, unsigned short* n, void* p), (r, l, n, p))
+FWD_NT(HidP_SetScaledUsageValue, (int r, unsigned short c, unsigned short l, void* p, long v), (r, c, l, p, v))
+FWD_NT(HidP_SetUsageValue, (int r, unsigned short c, unsigned short l, void* p, unsigned long v), (r, c, l, p, v))
+FWD_NT(HidP_SetUsageValueArray, (int r, unsigned short c, unsigned short l, void* p, char* b, unsigned short n), (r, c, l, p, b, n))
+FWD_NT(HidP_SetUsages, (int r, unsigned short c, unsigned short l, void* p, unsigned short* u, unsigned long* n, char* b, unsigned long bl), (r, c, l, p, u, n, b, bl))
+FWD_NT(HidP_TranslateUsagesToI8042ScanCodes, (unsigned short* u, unsigned long n, int m, void* p, int* k, unsigned long* c), (u, n, m, p, k, c))
+FWD_NT(HidP_UnsetUsages, (int r, unsigned short c, unsigned short l, void* p, unsigned short* u, unsigned long n, char* b, unsigned long bl), (r, c, l, p, u, n, b, bl))
+FWD_NT(HidP_UsageListDifference, (unsigned short* a, unsigned short* b, unsigned short* o1, unsigned short* o2, unsigned long n), (a, b, o1, o2, n))
+
+// HidProxyResolve：自有入口名（与商用样本对齐）。
+//
+// 【当前是空实现】返回 1 只是占位。名字暗示"解析/加载能力"，实际什么都没做。
+// 保留原因：导出面与商用样本一致，便于对照分析。
+// 将来若要挂载真实逻辑（例如按需加载 R3nzSkin 主体），入口在这里。
+extern "C" __declspec(dllexport) int __stdcall HidProxyResolve(void* ctx)
+{
+	(void)ctx;
+	return 1;
+}
+
+// ---------------------------------------------------------------------------
+// 自清理
+//
+// 【为什么必须这样做，而不是在 DllMain(DETACH) 里直接删】
+// 实测（tools/proxy/selfclean_probe.cpp，2026-12-04）：
+//   A. 文件未被加载时 DeleteFileW  -> 成功
+//   B. 文件已被加载时 DeleteFileW(self) -> 失败, Win32=5 (ACCESS_DENIED)
+//      Windows 加载器在 DLL 映射期间持有文件句柄，共享方式不含 FILE_SHARE_DELETE，
+//      所以"自己删自己"必然失败。
+//   C. MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT) -> Win32=183 (ERROR_ALREADY_EXISTS)
+//      该注册表项已被占用/冲突，且即使成功也要重启才生效 —— 不可用。
+//   D. 拉起一个 detached 进程，等本进程退出后再删 -> 成功
+//
+// 因此采用 D。
+//
+// 【重要说明：这是"事后清理"，不是"降低暴露面"】
+// 清理发生在进程退出之后，而反作弊检测发生在进程运行期间。
+// 它消除的是"事后痕迹"，不能让运行期间的暴露变小。
+// 详见 docs/10 第十一节的风险评估。
+// ---------------------------------------------------------------------------
+
+static void schedule_self_cleanup() noexcept
+{
+	// 只在需要时启用（见部署脚本：--cleanup 参数会写这个标记文件）
+	// 默认不启用，避免在正式使用时引入额外的"拉起子进程"行为特征。
+	{
+		wchar_t tmp[MAX_PATH]{};
+		if (::GetTempPathW(MAX_PATH, tmp) == 0) return;
+		wchar_t flag[MAX_PATH]{};
+		::lstrcpynW(flag, tmp, MAX_PATH);
+		::lstrcatW(flag, L"r3nz_proxy_cleanup.flag");
+		if (::GetFileAttributesW(flag) == INVALID_FILE_ATTRIBUTES) {
+			hb("self_cleanup  disabled (no flag file)");
+			return;
+		}
+	}
+
+	// 取自己的完整路径
+	wchar_t self[MAX_PATH]{};
+	if (::GetModuleFileNameW(g_self_module, self, MAX_PATH) == 0) {
+		hb("self_cleanup  GetModuleFileNameW FAIL");
+		return;
+	}
+
+	// 只清理"我们自己放进去的"文件：必须位于游戏目录且名字是 hid.dll。
+	// 这是一种保守检查，避免误删系统文件或用户其他文件。
+	{
+		const wchar_t* leaf = ::wcsrchr(self, L'\\');
+		leaf = leaf ? leaf + 1 : self;
+		if (::lstrcmpiW(leaf, L"hid.dll") != 0) {
+			hb("self_cleanup  skipped (not our file name)");
+			return;
+		}
+	}
+
+	// 构造：cmd /c ping -n 4 127.0.0.1 >nul & del /f /q "<self>"
+	// 用 ping 作延时而非 timeout：timeout 需要控制台 stdin，detached 下会失败。
+	wchar_t cmd[MAX_PATH + 128]{};
+	::lstrcpynW(cmd, L"cmd.exe /c ping -n 4 127.0.0.1 >nul & del /f /q \"", MAX_PATH + 128);
+	::lstrcatW(cmd, self);
+	::lstrcatW(cmd, L"\"");
+
+	STARTUPINFOW si{};
+	si.cb = sizeof(si);
+	si.dwFlags = STARTF_USESHOWWINDOW;
+	si.wShowWindow = SW_HIDE;
+
+	PROCESS_INFORMATION pi{};
+	if (::CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE,
+		CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+		hb("self_cleanup  scheduled (detached del after ~3s)");
+		::CloseHandle(pi.hThread);
+		::CloseHandle(pi.hProcess);
+	} else {
+		hb("self_cleanup  CreateProcessW FAIL");
+	}
+}
+
+// ============================================================================
+//  R3nzSkin 换肤主体入口
+//
+//  【2026-12-04 合并】本 DLL 不再只是"探针"，而是换肤本体。
+//  R3nzSkin 的全部模块（memory/Hooks/GUI/SkinDatabase/imgui）以
+//  R3NZSKIN_AS_PROXY 宏编进同一个模块，DllMain 由本文件提供。
+//  R3nzSkin.cpp 里的 DllMain 在该宏下让位（一个模块只能有一个 DllMain）。
+//
+//  【为什么在 payload_thread 里调，而不是 DllMain 里】
+//  DllMain 处于加载器锁内，只允许 CreateThread，不允许任何会触碰 CRT 的活。
+//  R3nzSkinStartWorker 内部是 CreateThread，但工作线程起来后立刻 setlocale、
+//  起 cheatManager —— 这些若在加载器锁内发生，会卡死宿主（历史事故见
+//  docs/06 §14.4）。放到 payload_thread（已脱离加载器锁）才安全。
+//
+//  【去重】R3nzSkinStartWorker 内部有 InterlockedCompareExchange CAS，
+//  钩子路径与代理路径谁先到谁启动（见 R3nzSkin/R3nzSkin.cpp）。
+//  这里再调一次是幂等的，重复调用直接返回。
+// ============================================================================
+
+// 只在完整构建（/DR3NZSKIN_AS_PROXY，见 build_proxy_full.bat）里引用换肤主体。
+// 探针构建（build_proxy.bat，不带该宏）必须保持"零外部依赖"——
+// 它要能单独编译成一个只做转发的 DLL，用于验证代理路径本身是否可用。
+#ifdef R3NZSKIN_AS_PROXY
+extern "C" __declspec(dllimport) void __cdecl R3nzSkinStartWorker();
+#endif
+
+// ---------------------------------------------------------------------------
+// DllMain
+// ---------------------------------------------------------------------------
+static void start_payload_thread() noexcept;
+
+__declspec(safebuffers) BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved)
+{
+	(void)reserved;
+
+	if (reason == DLL_PROCESS_ATTACH) {
+		g_self_module = hModule;
+		::DisableThreadLibraryCalls(hModule);
+
+		// 第一件事：证明我们进来了。这是整个方案唯一的判据。
+		hb("DllMain PROCESS_ATTACH  hid.dll proxy reached");
+		signal_event(L"R3nzProxyAttach");
+
+		// DllMain 在加载器锁内：只允许 CreateThread，不允许 LoadLibrary。
+		// 真 hid.dll 的加载推迟到工作线程（那里已脱离加载器锁）。
+		start_payload_thread();
+	}
+	else if (reason == DLL_PROCESS_DETACH) {
+		// 【2026-12-04 实测修正】原条件写成 `reserved == nullptr`，即只处理 FreeLibrary
+		// 触发的 DETACH。实际游戏进程退出走的是 **ProcessTerminate** 路径，
+		// 此时 reserved != nullptr，整个分支被跳过 —— 实测清理根本没执行。
+		// 现在无条件处理，并把 reserved 的值记下来，作为"退出方式"的证据。
+		hb(reserved == nullptr
+			? "DllMain PROCESS_DETACH (FreeLibrary)"
+			: "DllMain PROCESS_DETACH (ProcessTerminate)");
+
+		// 退出时安排自清理。必须在这里（而不是 DETACH 之后）——
+		// DETACH 返回后本 DLL 的代码段可能已被解除映射，无法再执行。
+		schedule_self_cleanup();
+		if (g_real) { ::FreeLibrary(g_real); g_real = nullptr; }
+	}
+	return TRUE;
+}
+
+static DWORD WINAPI payload_thread(LPVOID) noexcept
+{
+	hb("payload_thread enter");
+
+	// 脱离加载器锁后再加载真 DLL
+	const HMODULE m = load_real_hid();
+	if (m) {
+		hb("payload_thread  real hid.dll loaded");
+	} else {
+		hb("payload_thread  real hid.dll NOT loaded (forwarding will fail safely)");
+	}
+
+	// ------------------------------------------------------------------
+	// 起换肤主体。这一步才让"已加载 ✓"变成"能换肤"。
+	//
+	// 顺序：先转发就绪，再起换肤。转发必须先通 —— 若换肤初始化出问题，
+	// 游戏输入仍要完好，宿主不能因为换肤失败而坏掉。
+	//
+	// 探针构建没有换肤主体，这里整体跳过，行为与 v1 完全一致。
+	// ------------------------------------------------------------------
+#ifdef R3NZSKIN_AS_PROXY
+	hb("payload_thread  calling R3nzSkinStartWorker");
+	R3nzSkinStartWorker();
+	hb("payload_thread  R3nzSkinStartWorker returned");
+#else
+	hb("payload_thread  probe build, no skin payload");
+#endif
+
+	// 常驻，保持 DLL 存活直到宿主退出。绝不 ExitProcess。
+	for (;;)
+		::Sleep(60000);
+}
+
+static void start_payload_thread() noexcept
+{
+	const HANDLE th = ::CreateThread(nullptr, 0,
+		(DWORD(WINAPI*)(LPVOID))payload_thread, nullptr, 0, nullptr);
+	if (th)
+		::CloseHandle(th);
+}

@@ -62,6 +62,24 @@ public:
 	// 外部无法读取游戏内存（ACE 内核拦截 0xC0000022），
 	// 因此命中情况只能从进程内部导出，再离线分析。
 	void dumpSignatureReport() const noexcept;
+
+	// 【2026-12-04】轻量刷新 GameClient：只读已解析的槽位，不做任何特征码扫描。
+	//
+	// 为什么需要它：DllAttach 的等待循环原来靠重复调 Search(true) 来"再试一次"，
+	// 但单次 Search 是 8 轮全模块扫描 + 8×2s sleep，实测 17.7 秒。
+	// 60 秒等待窗口里有 3/4 的时间都花在扫描上，而不是在等对局加载。
+	//
+	// 本函数是 O(1)：一次槽位读取 + 一次指针判空。
+	// 用于"等 game_state 变 Running"这种高频轮询场景。
+	void refresh_client() noexcept;
+
+	// 【2026-12-05】GameClient 探针：把每个候选槽位的 +0C 值写成
+	// "%TEMP%\r3nz_gc_<label>.txt"，每行 "0xRVA <state>"。
+	//
+	// 用法：在加载界面和进入对局后各调一次，label 不同。
+	// 对比两份文件里同一个 RVA 的 state 变化：
+	// 只有 GameClient 会从 0 跳成 2。这是动态验证，比静态模式匹配可靠。
+	void dumpGameClientProbe(const char* label) noexcept;
 private:
 	void update(bool gameClient = true) noexcept;
 

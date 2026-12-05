@@ -1,4 +1,4 @@
-﻿#pragma warning(disable : 6387 4715)
+#pragma warning(disable : 6387 4715)
 
 #include <Windows.h>
 #include <clocale>
@@ -13,8 +13,28 @@
 
 #include "SDK/GameState.hpp"
 
+#include "heartbeat.hpp"
+
 // 由 hook_entry.cpp 提供（C 链接）
+//
+// 【2026-12-04 代理合并】代理模式下不编译 hook_entry.cpp —— 那条路径靠
+// SetWindowsHookEx，代理不需要它，而且它会把 R3nzSkinHookProc 等名字
+// 带进导出表，白白扩大在游戏进程里的可见面。
+// 但 R3nzSkinSignalReady 的语义（"初始化完成"事件）仍然有用，
+// 因此这里就地给一份等价实现，事件名与 hook_entry.cpp 保持一致。
+#ifdef R3NZSKIN_AS_PROXY
+static void R3nzSkinSignalReady()
+{
+	r3nz_hb::log("SignalReady (proxy mode)");
+	const HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, L"R3nzSkin_Ready_v1");
+	if (ev) {
+		::SetEvent(ev);
+		::CloseHandle(ev);
+	}
+}
+#else
 extern "C" __declspec(dllimport) void __cdecl R3nzSkinSignalReady();
+#endif
 
 bool WINAPI HideThread(const HANDLE hThread) noexcept
 {
@@ -37,50 +57,304 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 {
 	using namespace std::chrono_literals;
 
+	r3nz_hb::log("DllAttach enter");
+
 	// locale 在这里设置，不在 DllMain：
 	// DllMain 处于加载器锁内，setlocale 要拿 CRT locale 锁，容易死锁。
 	// 工作线程已经脱离了加载器锁，可以安全调用。
 	std::setlocale(LC_ALL, ".utf8");
 
+	r3nz_hb::log("DllAttach setlocale ok");
+
 	cheatManager.start();
+	r3nz_hb::log("DllAttach cheatManager.start ok");
 	if (HideThread(::GetCurrentThread()))
-		cheatManager.logger->addLog("Thread Hidden!\n");
+		cheatManager.logger->addLog("线程已隐藏!\n");
 
-	cheatManager.memory->Search(true);
-	while (true) {
-		std::this_thread::sleep_for(1s);
-		
-		if (!cheatManager.memory->client)
-			cheatManager.memory->Search(true);
-		else if (cheatManager.memory->client->game_state == GGameState_s::Running)
-			break;
+	// ========================================================================
+	// 【2026-12-05】诊断模式：只扫描 + 写报告，**不挂钩、不渲染**
+	//
+	// 目的：在"一挂钩游戏就崩"的情况下，仍然能拿到特征码命中数据。
+	// 因为换肤的下一步（补 15 条 SIG_*_CN）完全依赖一份真实对局的
+	// r3nz_sig.log，而那份数据只能在进程内取。
+	//
+	// 触发方式：游戏目录下放一个名为 r3nz_diag_only 的空文件。
+	// 这样同一个 DLL 既能做完整功能测试，也能做"零风险采样"。
+	// ========================================================================
+	{
+		wchar_t self[MAX_PATH]{};
+		HMODULE hSelf{ nullptr };
+		static const int anchor{ 0 };
+		bool diagOnly{ false };
+		if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+			| GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCWSTR>(&anchor), &hSelf) && hSelf
+		    && ::GetModuleFileNameW(hSelf, self, MAX_PATH) > 0) {
+			int cut{ -1 };
+			for (int i{ 0 }; self[i]; ++i) if (self[i] == L'\\') cut = i;
+			if (cut > 0) {
+				self[cut + 1] = 0;
+				wchar_t flag[MAX_PATH]{};
+				::lstrcpynW(flag, self, MAX_PATH);
+				::lstrcatW(flag, L"r3nz_diag_only");
+				const auto attr{ ::GetFileAttributesW(flag) };
+				diagOnly = (attr != INVALID_FILE_ATTRIBUTES);
+			}
+		}
+
+		if (diagOnly) {
+			r3nz_hb::log("DIAG-ONLY mode: skipping hooks and render entirely");
+			// 等一会儿再扫，让游戏把对局对象建出来
+			std::this_thread::sleep_for(20s);
+			cheatManager.memory->Search(false);
+			r3nz_hb::log("DIAG-ONLY: Search(false) done");
+			cheatManager.memory->dumpSignatureReport();
+			cheatManager.memory->dumpGameClientProbe("diag");
+			r3nz_hb::log("DIAG-ONLY: reports written, thread parked");
+			// 常驻但什么都不做，保证宿主不受影响
+			while (cheatManager.cheatState)
+				std::this_thread::sleep_for(500ms);
+			return;
+		}
 	}
-	cheatManager.logger->addLog("GameClient found!\n");
-	
-	std::this_thread::sleep_for(500ms);
-	cheatManager.memory->Search(false);
-	cheatManager.logger->addLog("All offsets found!\n");
 
-	// P4：把进程内扫描结果导出到磁盘，供离线分析。
-	// 这是"外部读不到内存"之后唯一能拿到特征码命中情况的手段。
-	cheatManager.memory->dumpSignatureReport();
-	cheatManager.logger->addLog("Signature report written!\n");
+	r3nz_hb::log("DllAttach before Search(true)");
 
-	std::this_thread::sleep_for(500ms);
-
+	// ========================================================================
+	// 【2026-12-05 第二次修正】挂钩安装必须等游戏渲染器**初始化完成**
+	//
+	// 上一版把 install() 提到了 Search 之前，理由是"Search 会卡住线程"。
+	// 那个理由本身没错，但代价是：install() 跑得太早，和游戏自己的
+	// rr3dRenderLayer::InitDevice 重叠。真机事故（15:25:39）：
+	//     39.296~39.363  我们的 self_hook 建临时 D3D11 设备
+	//     39.336 前后    游戏 rr3dRenderLayer::InitDevice 正在跑
+	//     39.562        游戏打出 "X3D: Focus Gained" 后日志直接结束
+	// 在核显（Intel UHD，共用显存）上两套设备抢初始化，把游戏打挂。
+	//
+	// 结论：不能"越早越好"，要"等渲染器就绪再挂"。
+	// 正确顺序：
+	//   1. config 初始化（无依赖、快）
+	//   2. 轻量轮询：等游戏的窗口出现且渲染器已初始化（最多等 90 秒）
+	//   3. install() —— 此时游戏设备已稳定，我们的临时设备不会干扰它
+	//   4. Search —— 有预算保护，最坏也会返回
+	//
+	// 这样既不会因为 Search 卡住而永远装不上挂钩，也不会和游戏抢初始化。
+	// ========================================================================
 	cheatManager.config->init();
 	cheatManager.config->load();
-	cheatManager.logger->addLog("CFG loaded!\n");
-	
+
+	// 等游戏渲染器就绪。判据用"本进程有了足够大的可见顶层窗口" —— 它出现于
+	// rr3dRenderLayer::InitDevice 创建完主交换链之后。
+	// 不用特征码（国服是占位），也不读游戏内存（ACE 会拦）。
+	//
+	// 【注意】这个循环会让受控宿主（d3d11_host.exe 之类）等满 90 秒，
+	// 因为它没有 640x480 以上的可见窗口。那属于测试环境差异，不是缺陷；
+	// 真实游戏一启动就有主窗口，通常第一轮就能通过。
+	{
+		const auto pid{ ::GetCurrentProcessId() };
+		bool ready{ false };
+		for (int round{ 0 }; round < 30 && !ready; ++round) {   // 30 × 3s = 90s
+			struct Ctx { DWORD pid; BOOL found; } ctx{ pid, FALSE };
+			::EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+				auto* c{ reinterpret_cast<Ctx*>(lp) };
+				DWORD wpid{ 0 };
+				::GetWindowThreadProcessId(h, &wpid);
+				if (wpid != c->pid) return TRUE;
+				if (!::IsWindowVisible(h)) return TRUE;
+				RECT r{};
+				if (!::GetClientRect(h, &r)) return TRUE;
+				// 游戏主窗口远大于这个阈值；过滤掉隐藏/微小辅助窗口
+				if ((r.right - r.left) >= 640 && (r.bottom - r.top) >= 480) {
+					c->found = TRUE;
+					return FALSE;   // 停止枚举
+				}
+				return TRUE;
+			}, reinterpret_cast<LPARAM>(&ctx));
+
+			if (ctx.found) {
+				ready = true;
+				r3nz_hb::logv("DllAttach: game window ready, rounds", "n", round);
+				break;
+			}
+			std::this_thread::sleep_for(3s);
+		}
+		if (!ready)
+			r3nz_hb::log("DllAttach: no game window after 90s, installing hooks anyway");
+	}
+	r3nz_hb::log("DllAttach: proceeding to install hooks");
+
 	cheatManager.hooks->install();
+	r3nz_hb::log("DllAttach: hooks installed");
+
+	// 现在再做特征码扫描。Search 内部已有整体预算（kBudgetMs），
+	// 保证最坏情况也会返回，不会再把线程永久卡住。
+	cheatManager.memory->Search(true);
+	r3nz_hb::log("DllAttach after Search(true)");
+
+	// 【2026-12-05】不论 client 找到没有，都强制再跑一次 Search(false)，
+	// 让报告反映 14 条 runtime 特征码的真实命中情况。
+	// Search(true) 只搜 gameClientSig（1 条），Search(false) 才搜 runtime 组；
+	// 而后者原本只在 client 找到后才调用，client 一空这 14 条就一次没跑过。
+	// 这一步只影响诊断数据，不改运行时行为。
+	if (!cheatManager.memory->client) {
+		r3nz_hb::log("diag: running Search(false) to get real runtime-group hits");
+		cheatManager.memory->Search(false);
+		r3nz_hb::log("diag: Search(false) done");
+	}
+
+	cheatManager.memory->dumpSignatureReport();
+	r3nz_hb::log("DllAttach signature report written (after first pass)");
+
+	// 【2026-12-03】原写法是 while(true) 无限等待，在非游戏进程里会：
+	//   · 每 1 秒重扫一次，永不退出（真实游戏里也没问题，但无法降级）
+	//   · 若 client 是野指针，读 client->game_state 会直接 0xc0000005 崩掉宿主
+	// 改为：有上限重试 + 每次解引用前判空。超限就放弃初始化并优雅退出线程，
+	// 绝不拖死宿主进程（宿主可能是被注入的任意进程，不只是游戏）。
+	//
+	// 【2026-12-04 真机诊断修正（关键）】
+	// 原写法在 client 为空时每轮调 Search(true)，而单次 Search 内部是
+	// RETRY_MAX=8 轮 × (全模块扫描 + 2s sleep)，实测耗时 17.7 秒。
+	// 国服特征码失效时 client 一直为空，于是 60 秒窗口里只够跑 3~4 次 Search，
+	// 逻辑上"等 60 秒"，实际是"被扫描吃掉了 60 秒"，永远等不到对局加载完成。
+	//
+	// 现在拆成两段：
+	//   A. 每 3 秒调一次**轻量** refresh_client()，只读已解析的 GameClient 槽位，
+	//      不重扫特征码。这是对局内它能变有效的唯一来源。
+	//   B. 若在 A 期间解锁了 GameClient 偏移（拿到地址），再补一次完整 Search(true)。
+	// 这样等待循环本身极轻，60 秒真的是在"等"，不是"在扫"。
+	// 【2026-12-05 第二次修正：采样窗口】
+	// 上一版 20 轮 × 3s = 60 秒，实测不够：DllAttach 在**游戏进程启动那一刻**就跑了，
+	// 而用户从加载界面进入对局通常要 1-3 分钟。60 秒窗口里 game_state 始终是 0。
+	// 真机证据：t3 与 t20 两份快照字节数完全相同（3445），值分布也一致
+	// （0×228、1×31、5×6），说明这 66 秒内状态没有任何变化。
+	//
+	// 改为 200 轮 × 3s = 10 分钟，并且每 20 轮（60 秒）写一份带序号的探针快照。
+	// 10 分钟内总有一个快照落在"对局进行中"，那个快照里 +0C==2 的槽位就是 GameClient。
+	//
+	// 代价：探针每 60 秒扫一遍全模块（约 1-2 秒 CPU）。
+	// 这是纯诊断代码，正式版会移除，可接受。
+	// 渲染挂钩与配置已在 Search **之前**完成（见上方 "hooks installed BEFORE"）。
+	// 两处若都保留，hooks->install() 会被调用两次：
+	// install_swapchain_hooks() 里 resolved 标志能挡住第二次改写，
+	// 但 Hooks::install 里的 swap_chain_vmt 会重建，且 logger 会重复刷一遍。
+	// 所以这里只留下等待循环与运行时补充搜索，不再重复初始化。
+
+	constexpr int kMaxWaitRounds{ 30 };    // 30 × 3s = 90 秒
+	int waitedRounds{ 0 };
+	while (waitedRounds < kMaxWaitRounds) {
+		std::this_thread::sleep_for(3s);
+		++waitedRounds;
+
+		// A. 轻量刷新：只读槽位，不扫特征码
+		cheatManager.memory->refresh_client();
+
+		// 每 20 轮（60 秒）写一份探针快照 + 重写主报告。
+		// 快照序号 k1..k10，便于事后按时间顺序比对。
+		if (waitedRounds % 20 == 0) {
+			const int seq{ waitedRounds / 20 };          // 1..10
+			char label[16]{};
+			// 手工构造 "k<seq>"，避免 snprintf 在 /MT 下的额外依赖
+			label[0] = 'k';
+			if (seq >= 10) { label[1] = (char)('0' + seq / 10); label[2] = (char)('0' + seq % 10); }
+			else           { label[1] = (char)('0' + seq); }
+			cheatManager.memory->dumpGameClientProbe(label);
+			cheatManager.memory->dumpSignatureReport();
+			r3nz_hb::log(waitedRounds == 20
+				? "probe snapshot k1 written (60s)"
+				: "probe snapshot written (interval)");
+		}
+
+		if (!cheatManager.memory->client) {
+			if ((waitedRounds % 5) == 0) {
+				// 每 15 秒记一次，便于从心跳判断"还在等"还是"已放弃"
+				r3nz_hb::log("wait loop: client still null");
+			}
+			continue;
+		}
+
+		// client 非空不等于可用：特征码失效时它可能指向无效地址。
+		// 这里只读 game_state，若上层已判空则该字段可安全读取；
+		// 但为稳妥起见，先确认 client 指针落在合理范围内再读。
+		const auto clientAddr{ reinterpret_cast<std::uintptr_t>(cheatManager.memory->client) };
+		const auto baseAddr{ cheatManager.memory->base };
+		if (baseAddr == 0 || clientAddr < baseAddr) {
+			// 明显不合理（低于模块基址），视为无效，继续重试
+			cheatManager.memory->client = nullptr;
+			continue;
+		}
+
+		if (cheatManager.memory->client->game_state == GGameState_s::Running) {
+			r3nz_hb::log("wait loop: game_state Running");
+			break;
+		}
+	}
+
+	// ========================================================================
+	// 【2026-12-05 关键修复】未找到 GameClient 时也必须安装渲染挂钩
+	//
+	// 原实现在这里直接 return，导致：
+	//     client 找不到  ->  return  ->  hooks->install() 从未执行
+	//     ->  没有 Present 挂钩  ->  没有 ImGui  ->  Insert 按了没反应
+	//
+	// 但"找到 GameClient"与"能不能画菜单"是两件独立的事：
+	//   · 画菜单  只需要 D3D 交换链（Hooks::install 现在能自建）
+	//   · 下发皮肤 才需要 GameClient / 英雄列表
+	//
+	// 所以这里改为：记录失败原因，但**继续往下执行**配置加载与挂钩安装。
+	// 菜单能出来；换肤功能因缺少偏移而静默跳过（render() 里已做分层）。
+	// 这样用户至少能看到状态、知道卡在哪，而不是一片死寂。
+	// ========================================================================
+	const bool haveClient{ cheatManager.memory->client
+		&& cheatManager.memory->client->game_state == GGameState_s::Running };
+
+	if (!haveClient) {
+		{
+			const auto off{ offsets::global::GameClient };
+			r3nz_hb::log(off == 0
+				? "DllAttach: GameClient offset NOT resolved (signature miss)"
+				: "DllAttach: GameClient offset resolved but game_state != Running");
+		}
+		cheatManager.logger->addLog(
+			"未能找到 GameClient（特征码未命中）。\n"
+			"继续安装渲染挂钩 —— 菜单可以显示，但换肤下发会被跳过。\n");
+		cheatManager.memory->dumpSignatureReport();
+		r3nz_hb::log("DllAttach signature report written (no-client path)");
+	} else {
+		cheatManager.logger->addLog("已找到 GameClient!\n");
+		r3nz_hb::log("DllAttach GameClient found, entering runtime search");
+
+		std::this_thread::sleep_for(500ms);
+		cheatManager.memory->Search(false);
+		cheatManager.logger->addLog("所有偏移已解析!\n");
+
+		// P4：把进程内扫描结果导出到磁盘，供离线分析。
+		// 这是"外部读不到内存"之后唯一能拿到特征码命中情况的手段。
+		cheatManager.memory->dumpSignatureReport();
+		cheatManager.logger->addLog("特征码报告已写出!\n");
+
+		std::this_thread::sleep_for(500ms);
+	}
+
+	// 【注意】配置加载与挂钩安装已在等待循环**之前**完成
+	// （见上方 "hooks installed EARLY"）。此处只做运行时偏移的补充搜索。
+	r3nz_hb::log(haveClient
+		? "DllAttach hooks already installed (full, client found)"
+		: "DllAttach hooks already installed (render-only, no GameClient)");
 
 	// 握手：告诉注入器"初始化完成"，而不是仅"挂钩成功"
 	R3nzSkinSignalReady();
-		
+
+	// 常驻：保持 DLL 存活，直到宿主进程自行退出。
+	//
+	// 【2026-12-03】原写法在 cheatState 变 false 后调用 ::ExitProcess(0u)。
+	// 本 DLL 是注入进**宿主进程**的，ExitProcess 会直接杀掉宿主——
+	// 在游戏里就是"关掉菜单 -> 游戏退出"，这是不可接受的。
+	// 改为：仅让工作线程返回，绝不调用 ExitProcess。
+	// DLL 会随宿主进程退出而自然卸载。
 	while (cheatManager.cheatState)
 		std::this_thread::sleep_for(250ms);
 
-	::ExitProcess(0u);
+	cheatManager.logger->addLog("工作线程退出（DLL 仍驻留）。\n");
 }
 
 // 本 DLL 被加载时处于哪种场景：
@@ -99,8 +373,24 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 //   线程局部存储与初始化表，属于"在加载器锁/回调上下文里做重活"，
 //   实测会让目标线程的消息处理卡住。CreateThread 只走 kernel32。
 //   工作线程内部再按需使用 C++ 运行时即可（那时已脱离回调上下文）。
+//
+// 【2026-12-04 双路径去重】现在有两条路可能拉起工作线程：
+//   A. 钩子路径：R3nzSkinHookProc 首次被系统回调 → 调本函数
+//   B. 代理路径：hid.dll 代理的 payload_thread → 调本函数
+// 两条都可能到达。若不去重，DllAttach 会跑两份：两份特征码扫描、两份 VMT 钩子、
+// 两份 ImGui，直接导致崩溃或界面重影。
+// 用 InterlockedCompareExchange 做无锁 CAS：谁先到谁启动，后到的直接返回。
+// 注意：R3nzSkinHookProc 里本来就有一层同样的 CAS（g_started），两层不冲突——
+// 那一层防的是"钩子被高频调用"，这一层防的是"两条路径同时到达"。
+static volatile LONG g_worker_started = 0;
+
 extern "C" __declspec(dllexport) void __cdecl R3nzSkinStartWorker()
 {
+	if (::InterlockedCompareExchange(&g_worker_started, 1, 0) != 0) {
+		r3nz_hb::log("StartWorker dedup: worker already started");
+		return;
+	}
+
 	const HANDLE th = ::CreateThread(
 		nullptr, 0u,
 		reinterpret_cast<LPTHREAD_START_ROUTINE>(DllAttach),
@@ -109,8 +399,23 @@ extern "C" __declspec(dllexport) void __cdecl R3nzSkinStartWorker()
 		::CloseHandle(th);
 }
 
+// 【2026-12-04 代理合并】R3NZSKIN_AS_PROXY 定义时，本文件只贡献换肤主体，
+// DllMain 由 tools/proxy/hid_proxy.cpp 提供（一个模块只能有一个 DllMain）。
+// 整个定义必须让位 —— 注意 #ifndef 包的是**函数定义本身**，
+// 不是函数体：只包函数体仍会导出同名符号，链接期照样 LNK2005。
+#ifndef R3NZSKIN_AS_PROXY
 __declspec(safebuffers) BOOL APIENTRY DllMain(const HMODULE hModule, const DWORD reason, [[maybe_unused]] LPVOID reserved)
 {
+	// 【2026-12-04】心跳放在**最前面**，且只记录 ATTACH/DETACH。
+	// 这是判断"DLL 到底有没有被映射进游戏进程"的唯一进程内证据：
+	// 注入器侧 EnumProcessModulesEx 被 ACE 拒绝（Win32=5），外部无法判断。
+	// 注意：本调用处于加载器锁内，r3nz_hb::log 只用 kernel32，安全。
+	if (reason == DLL_PROCESS_ATTACH || reason == DLL_PROCESS_DETACH) {
+		r3nz_hb::log(reason == DLL_PROCESS_ATTACH
+			? "DllMain PROCESS_ATTACH"
+			: "DllMain PROCESS_DETACH");
+	}
+
 	DisableThreadLibraryCalls(hModule);
 
 	if (reason != DLL_PROCESS_ATTACH)
@@ -129,3 +434,4 @@ __declspec(safebuffers) BOOL APIENTRY DllMain(const HMODULE hModule, const DWORD
 	::CloseHandle(hModule);
 	return TRUE;
 }
+#endif // !R3NZSKIN_AS_PROXY

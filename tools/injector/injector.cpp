@@ -149,6 +149,53 @@ static std::wstring exe_path()
 	return buf;
 }
 
+// ---- 完整性级别（IL）----
+//
+// 为什么需要：原实现只要"不是管理员"就无条件退出，并硬编码打印
+// "目标进程为 High 完整性"。这是错的：
+//   · 目标可能是 Medium / Low，非管理员完全可以操作；
+//   · 这句文案不是实测，会把排查引向"权限不足"的错误方向。
+// 改为实测调用方与目标的 IL，只在目标 IL **确实高于**调用方时才拒绝。
+
+static const char* il_name(DWORD il)
+{
+	switch (il) {
+	case 0x0000: return "Untrusted";
+	case 0x1000: return "Low";
+	case 0x2000: return "Medium";
+	case 0x2100: return "MediumPlus";
+	case 0x3000: return "High";
+	case 0x4000: return "System";
+	default:     return "Unknown";
+	}
+}
+
+// 取进程 IL。失败返回 -1（无法判断，调用方必须区分这与"低权限"）。
+static int integrity_of(HANDLE proc)
+{
+	HANDLE tok{ nullptr };
+	if (!::OpenProcessToken(proc, TOKEN_QUERY, &tok))
+		return -1;
+
+	BYTE buf[256]{};
+	DWORD need{ 0 };
+	const auto cls{ static_cast<TOKEN_INFORMATION_CLASS>(25) }; // TokenIntegrityLevel
+	if (!::GetTokenInformation(tok, cls, buf, sizeof(buf), &need)) {
+		::CloseHandle(tok);
+		return -1;
+	}
+	::CloseHandle(tok);
+
+	auto* label{ reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf) };
+	if (!label->Label.Sid)
+		return -1;
+
+	const auto cnt{ *::GetSidSubAuthorityCount(label->Label.Sid) };
+	const auto sub{ ::GetSidSubAuthority(label->Label.Sid, cnt - 1u) };
+	return sub ? static_cast<int>(*sub) : -1;
+}
+
+
 static int relaunch_elevated()
 {
 	const auto exe{ exe_path() };
@@ -447,15 +494,13 @@ static int real_main(int argc, wchar_t** argv)
 	const bool admin{ is_admin() };
 	logf("管理员权限: %s", admin ? "是" : "否");
 
-	if (!admin) {
-		if (allowElevate) {
-			logf("需要管理员权限（目标进程完整性为 High），正在请求提权……");
-			return relaunch_elevated();
-		}
-		loge("非管理员运行。目标进程为 High 完整性，注入会失败(Win32=5)。");
-		loge("请右键 -> 以管理员身份运行，或去掉 --no-elevate。");
-		return 6;
-	}
+	// 记录调用方 IL，供后面与目标 IL 比较。
+	// 不确定时用 -1 表示"无法判断"，绝不把它当成"权限不足"。
+	const int selfIl{ integrity_of(::GetCurrentProcess()) };
+	if (selfIl >= 0)
+		logf("调用方完整性级别: %s (0x%X)", il_name(static_cast<DWORD>(selfIl)), selfIl);
+	else
+		loge("无法判断调用方完整性级别 —— 后续按'未知'处理");
 
 	const auto dllPath{ resolve_dll(dllArg) };
 	if (dllPath.empty()) {
@@ -519,6 +564,50 @@ static int real_main(int argc, wchar_t** argv)
 found:
 	logf("发现游戏 pid=%lu tid=%lu", target.pid, target.tid);
 	logf("目标窗口: %ls", target.title.c_str());
+
+	// ---- 权限判定：实测 IL，不靠 is_admin() 一刀切 ----
+	//
+	// 规则：
+	//   · 目标 IL 已知且 <= 调用方 IL  -> 直接继续，不提权
+	//   · 目标 IL 已知且 >  调用方 IL  -> 需要提权（或告知后退出）
+	//   · 任一方 IL 无法判断          -> 不明结论，按"可能不够"处理，但仍先尝试；
+	//                                   真正失败会在后面 SetWindowsHookEx/映射处暴露
+	{
+		int targetIl{ -1 };
+		const auto hp{ ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, target.pid) };
+		if (!hp) {
+			loge("无法打开目标进程查询完整性级别 (Win32=%lu) —— 无法判断", ::GetLastError());
+		} else {
+			targetIl = integrity_of(hp);
+			::CloseHandle(hp);
+		}
+
+		if (targetIl >= 0)
+			logf("目标完整性级别: %s (0x%X)", il_name(static_cast<DWORD>(targetIl)), targetIl);
+		else
+			loge("无法判断目标完整性级别");
+
+		const bool known{ selfIl >= 0 && targetIl >= 0 };
+		const bool needElevate{ known && targetIl > selfIl };
+
+		if (needElevate) {
+			if (allowElevate) {
+				logf("目标 IL 高于调用方，需要提权，正在请求……");
+				return relaunch_elevated();
+			}
+			loge("目标 IL(%s) 高于调用方(%s)，且已指定 --no-elevate。",
+				il_name(static_cast<DWORD>(targetIl)), il_name(static_cast<DWORD>(selfIl)));
+			loge("请右键 -> 以管理员身份运行，或去掉 --no-elevate。");
+			return 6;
+		}
+
+		if (known) {
+			logf("权限检查通过：目标 IL(%s) <= 调用方 IL(%s)，无需提权",
+				il_name(static_cast<DWORD>(targetIl)), il_name(static_cast<DWORD>(selfIl)));
+		} else {
+			loge("IL 无法判断，继续尝试注入（失败会在后续步骤暴露）");
+		}
+	}
 
 	// 关键自检：tid 必须真的是该窗口的线程，且该线程属于目标进程。
 	// 若两者不一致，钩子会挂到别的线程上，永远不会在游戏窗口的消息泵里触发。
@@ -599,8 +688,30 @@ found:
 			logf("挂钩前探测通过：目标窗口正常应答 WM_NULL");
 		}
 
+		// 【2026-12-03】事件必须在**装钩之前**创建。
+		//
+		// 原实现在触发之后才 CreateEventW。虽然 CreateEventW 是幂等的
+		// （同名对象会复用），但存在一个真实竞态：DLL 侧 HookProc 若在
+		// 注入器创建事件**之前**就 SetEvent，DLL 那张是全新对象，
+		// SetEvent 后立即 CloseHandle 就销毁了；注入器随后 CreateEventW
+		// 得到的是另一个未置位对象，于是 WaitForSingleObject 必然超时。
+		// 先创建 -> DLL 侧 CreateEventW 会打开同一个对象 -> 置位可被观察到。
+		const auto evHooked{ ::CreateEventW(nullptr, TRUE, FALSE, kHookedEventName) };
+		const auto evReady{ ::CreateEventW(nullptr, TRUE, FALSE, kReadyEventName) };
+		if (!evHooked || !evReady) {
+			loge("CreateEventW 失败, Win32=%lu", ::GetLastError());
+			if (evHooked) ::CloseHandle(evHooked);
+			if (evReady) ::CloseHandle(evReady);
+			loge("无法建立握手事件，放弃本次挂钩。");
+			if (hook) ::UnhookWindowsHookEx(hook);
+			::FreeLibrary(hmodSelf);
+			return 9;
+		}
+
 		if (!hook_thread(hmodSelf, target.tid, proc, hook)) {
 			// 线程可能已消失，重新找目标
+			::CloseHandle(evHooked);
+			::CloseHandle(evReady);
 			::Sleep(1000);
 			if (!find_target(target.pid, target)) {
 				loge("目标窗口消失，放弃。");
@@ -636,52 +747,62 @@ found:
 			}
 		}
 
-		// 第二条触发路径：直接给目标窗口发消息。
-		// WH_GETMESSAGE 在目标线程 GetMessage/PeekMessage 取到该消息时回调。
-		// 走窗口消息比 PostThreadMessage 更可靠：SendMessage 会同步进入
-		// 目标窗口过程，强制其消息泵运转一次。
+		// 第二条触发路径：把消息投进目标**窗口队列**。
 		//
-		// 必须检查返回值：SendMessageTimeoutW 返回 0 表示超时或失败，
-		// 此时说明消息根本没被处理，钩子自然也不会触发。
-		// 之前只调用不检查，等于放弃了这条最重要的判据。
+		// 与 SendMessage 的区别（这是关键）：
+		//   SendMessage 是直调窗口过程，消息不进队列，WH_GETMESSAGE 没有机会触发；
+		//   PostMessage 进队列，目标线程从队列取消息时 WH_GETMESSAGE 才会回调。
+		// 所以真正能触发钩子的是 PostMessage，而不是 SendMessage。
+		//
+		// 【2026-12-03 修改】原实现在这里连续 5 次调用
+		//   SendMessageTimeoutW(500ms, SMTO_ABORTIFHUNG|SMTO_BLOCK)
+		// 累计阻塞目标线程 2.5 秒，且发生在 DLL 刚映射、DllAttach 正在初始化的时刻。
+		// 这本身就可能是"装钩后 WM_NULL 超时 / Hooked 事件不来"的来源
+		// —— 即注入器在观测自己制造的阻塞。改为：
+		//   1) 只用非阻塞的 PostMessage 触发（进队列）
+		//   2) 之后做**单次** 2000ms 探测，且不再带 SMTO_BLOCK
 		{
-			int sent{ 0 };
+			int posted{ 0 };
+			DWORD lastErr{ 0 };
 			for (int k = 0; k < 5; ++k) {
-				DWORD_PTR r{ 0 };
-				const auto ok{ ::SendMessageTimeoutW(
-					target.hwnd, WM_NULL, 0, 0,
-					SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &r) };
-				if (ok) {
-					++sent;
-				} else {
-					const auto err{ ::GetLastError() };
-					loge("SendMessageTimeoutW 失败 (Win32=%lu)", err);
-					if (err == 1400)      // ERROR_INVALID_WINDOW_HANDLE
-						loge("窗口句柄失效，窗口可能已销毁");
-					else if (err == 1460) // ERROR_TIMEOUT
-						loge("目标窗口 500ms 内未处理消息，该线程可能已挂起或阻塞");
-				}
+				if (::PostMessageW(target.hwnd, WM_NULL, 0, 0))
+					++posted;
+				else
+					lastErr = ::GetLastError();
 				::Sleep(50);
 			}
-			if (sent)
-				logf("已向目标窗口发送 WM_NULL %d/5 次并收到应答", sent);
+			if (posted)
+				logf("已向目标窗口队列投递 %d/5 条 WM_NULL", posted);
 			else
-				loge("目标窗口未应答任何 WM_NULL —— 该窗口的消息泵不可用");
+				loge("PostMessage 全部失败 (Win32=%lu)，无法触发窗口消息泵", lastErr);
+		}
+
+		// 单次、非阻塞式探测：只验证"目标线程是否还在处理消息"，
+		// 不再连续轰炸，也不再持有 SMTO_BLOCK。
+		{
+			DWORD_PTR r{ 0 };
+			const auto ok{ ::SendMessageTimeoutW(
+				target.hwnd, WM_NULL, 0, 0,
+				SMTO_ABORTIFHUNG, 2000, &r) };
+			if (ok) {
+				logf("探测通过：目标窗口 2000ms 内应答 WM_NULL");
+			} else {
+				const auto err{ ::GetLastError() };
+				loge("探测失败：目标窗口 2000ms 内未应答 (Win32=%lu)", err);
+				if (err == 1400)
+					loge("窗口句柄失效，窗口可能已销毁");
+				else if (err == 1460)
+					loge("目标线程未在 2000ms 内处理消息");
+			}
 		}
 
 		// 两级等待，用于区分失败原因：
 		//   Hooked_v2 —— HookProc 首次被调用，说明 DLL 确实已映射进游戏
 		//   Ready_v1  —— 初始化全部完成
 		// SetWindowsHookEx 返回非空只说明钩子注册成功，不代表 DLL 已注入。
-		const auto evHooked{ ::CreateEventW(nullptr, TRUE, FALSE, kHookedEventName) };
-		const auto evReady{ ::CreateEventW(nullptr, TRUE, FALSE, kReadyEventName) };
-		if (!evHooked || !evReady) {
-			loge("CreateEventW 失败, Win32=%lu", ::GetLastError());
-			if (evHooked) ::CloseHandle(evHooked);
-			if (evReady) ::CloseHandle(evReady);
-			::UnhookWindowsHookEx(hook);
-			break;
-		}
+		//
+		// 注意：evHooked / evReady 已在**装钩之前**创建（见上方说明），
+		// 此处不再重复创建，否则会把已置位的事件替换成新的未置位对象。
 
 		const auto waitHooked{ ::WaitForSingleObject(evHooked, 20000) };
 		if (waitHooked != WAIT_OBJECT_0) {
@@ -714,14 +835,17 @@ found:
 			if (hook_thread_callwndproc(hmodSelf, target.tid, proc, hook2)) {
 				logf("WH_CALLWNDPROC 挂钩成功，再次触发窗口消息 ...");
 
-				for (int k = 0; k < 5; ++k) {
-					DWORD_PTR r{ 0 };
-					const auto ok{ ::SendMessageTimeoutW(
-						target.hwnd, WM_NULL, 0, 0,
-						SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &r) };
-					if (!ok)
-						loge("WM_NULL 第 %d 次失败 (Win32=%lu)", k + 1, ::GetLastError());
-					::Sleep(50);
+				// 同主路径：只用非阻塞 PostMessage 触发，不再连续 SMTO_BLOCK 轰炸。
+				// WH_CALLWNDPROC 在消息被送到窗口过程时触发，
+				// PostMessage 进队列后由目标线程取出并 Dispatch 即可命中。
+				{
+					int posted{ 0 };
+					for (int k = 0; k < 5; ++k) {
+						if (::PostMessageW(target.hwnd, WM_NULL, 0, 0))
+							++posted;
+						::Sleep(50);
+					}
+					logf("已向目标窗口队列投递 %d/5 条 WM_NULL (CALLWNDPROC 路径)", posted);
 				}
 
 				const auto wait2{ ::WaitForSingleObject(evHooked, 20000) };

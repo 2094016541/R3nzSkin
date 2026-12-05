@@ -15,6 +15,7 @@
 #include "CheatManager.hpp"
 #include "Hooks.hpp"
 #include "Memory.hpp"
+#include "heartbeat.hpp"
 #include "SDK/AIBaseCommon.hpp"
 #include "SDK/GameState.hpp"
 
@@ -29,14 +30,14 @@ static inline void testFunc() noexcept
 	for (auto i{ 0u }; i < minions->length; ++i) {
 		const auto minion{ minions->list[i] };
 		const auto owner{ minion->getGoldRedirectTarget() };
-		cheatManager.logger->addLog("Minion: %s\n\tModelName: %s\n\t", minion->get_name()->c_str(), minion->get_character_data_stack()->base_skin.model.str);
+		cheatManager.logger->addLog("小兵: %s\n\t模型名: %s\n\t", minion->get_name()->c_str(), minion->get_character_data_stack()->base_skin.model.str);
 		if (owner)
-			cheatManager.logger->addLog("OwnerName: %s\n\t\tModelName: %s\n\t", owner->get_name()->c_str(), owner->get_character_data_stack()->base_skin.model.str);
-		cheatManager.logger->addLog("IsLaneMinion: %d\n\t", minion->isLaneMinion());
-		cheatManager.logger->addLog("IsEliteMinion: %d\n\t", minion->isEliteMinion());
-		cheatManager.logger->addLog("IsEpicMinion: %d\n\t", minion->isEpicMinion());
-		cheatManager.logger->addLog("IsMinion: %d\n\t", minion->isMinion());
-		cheatManager.logger->addLog("IsJungle: %d\n\n", minion->isJungle());
+			cheatManager.logger->addLog("归属者: %s\n\t\t模型名: %s\n\t", owner->get_name()->c_str(), owner->get_character_data_stack()->base_skin.model.str);
+		cheatManager.logger->addLog("是否线上小兵: %d\n\t", minion->isLaneMinion());
+		cheatManager.logger->addLog("是否大型野怪: %d\n\t", minion->isEliteMinion());
+		cheatManager.logger->addLog("是否史诗野怪: %d\n\t", minion->isEpicMinion());
+		cheatManager.logger->addLog("是否小兵: %d\n\t", minion->isMinion());
+		cheatManager.logger->addLog("是否野怪: %d\n\n", minion->isJungle());
 	}
 }
 
@@ -76,6 +77,7 @@ static LRESULT WINAPI wndProc(const HWND window, const UINT msg, const WPARAM wP
 					cheatManager.config->current_combo_skin_index = static_cast<std::int32_t>(values.size());
 				if (cheatManager.config->current_combo_skin_index > 0)
 					player->change_skin(values[cheatManager.config->current_combo_skin_index - 1].model_name, values[cheatManager.config->current_combo_skin_index - 1].skin_id);
+				cheatManager.hooks->requestForceApply();   // 2026-12-04: 快捷换肤也要让 init() 重跑
 				cheatManager.config->save();
 			}
 		} else if (wParam == cheatManager.config->previousSkinKey.getKey() && cheatManager.config->quickSkinChange) {
@@ -85,6 +87,7 @@ static LRESULT WINAPI wndProc(const HWND window, const UINT msg, const WPARAM wP
 					player->change_skin(values[cheatManager.config->current_combo_skin_index - 1].model_name, values[cheatManager.config->current_combo_skin_index - 1].skin_id);
 				else
 					cheatManager.config->current_combo_skin_index = 1;
+				cheatManager.hooks->requestForceApply();   // 2026-12-04
 				cheatManager.config->save();
 			}
 		} else if (wParam == VK_F7) {
@@ -118,6 +121,51 @@ namespace d3d_vtable {
 	ID3D11RenderTargetView* main_render_target_view{ nullptr };
 	IDXGISwapChain* p_swap_chain{ nullptr };
 
+	// 无捕获转发，供 SEH 包装调用（__try 需要普通函数指针）。
+	static void build_menu_thunk() noexcept
+	{
+		if (cheatManager.gui)
+			cheatManager.gui->render();
+	}
+
+	// MSVC 不允许 __try 与 C++ 异常处理共存于同一函数（C2713/C2712），
+	// 所以分成两层：内层只做 try/catch，外层只做 __try/__except。
+	static void build_menu_cxx() noexcept
+	{
+		try {
+			build_menu_thunk();
+		} catch (...) {
+			static bool once{ false };
+			if (!once) { once = true; r3nz_hb::log("GUI menu build: C++ exception suppressed"); }
+		}
+	}
+
+	// 调用菜单内容构建，并用 SEH + C++ 异常双重隔离。
+	//
+	// 为什么 SEH 必须在帧边界**之外**调用（而不是放进 GUI::render 内部）：
+	//   ImGui::NewFrame 与 EndFrame 必须成对。若在两者之间中断，
+	//   ImGui 内部状态机失衡，后续每帧都会失败，表现为整条渲染链静默死掉。
+	//   这里保护的是"往当前帧塞控件"这一段，帧本身仍会正常闭合。
+	//
+	// 【2026-12-05】还必须抓 C++ 异常：GUI::render 是 noexcept，
+	// 任何 throw（std::out_of_range / bad_alloc）在里面都会直接 std::terminate。
+	// 受控宿主实测"自检窗口已提交"之后无 FIRST DRAW 且无 SEH 记录，
+	// 正是走到了这条路径。SEH 抓不到 C++ 异常，反之亦然，两种都要覆盖。
+	static void build_menu_seh() noexcept
+	{
+		__try {
+			build_menu_cxx();
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER) {
+			static bool once{ false };
+			if (!once) {
+				once = true;
+				r3nz_hb::logv("GUI menu build SEH caught", "code",
+					static_cast<long long>(::GetExceptionCode()));
+			}
+		}
+	}
+
 	static void WINAPI create_render_target() noexcept
 	{
 		ID3D11Texture2D* back_buffer{ nullptr };
@@ -131,9 +179,19 @@ namespace d3d_vtable {
 
 	static void init_imgui(IDXGISwapChain* device) noexcept
 	{
+		// 【2026-12-05】这一步在受控 D3D11 宿主上实测会卡住：
+		// 日志能走到 "init_device lambda enter"，但从不出现 "init_imgui returned"。
+		// 也就是说 Present 挂钩本身是好的（FIRST CALL 已出现），
+		// 但初始化没走完 -> 没有 ImGui 上下文 -> 菜单不出现。
+		// 下面逐段打点，把"卡在哪一步"变成可观测事实，不再靠推断。
+		r3nz_hb::log("init_imgui: enter");
+
+		r3nz_hb::log("init_imgui: loading skin database");
 		cheatManager.database->load();
-		cheatManager.logger->addLog("All skins loaded from memory!\n");
+		r3nz_hb::log("init_imgui: skin database loaded");
+		cheatManager.logger->addLog("所有皮肤数据已从内存加载!\n");
 		ImGui::CreateContext();
+		r3nz_hb::log("init_imgui: context created");
 		auto& style{ ImGui::GetStyle() };
 
 		style.WindowPadding = ImVec2(6.0f, 6.0f);
@@ -230,40 +288,178 @@ namespace d3d_vtable {
 
 				cfg.MergeMode = true;
 				io.Fonts->AddFontFromFileTTF((path / "malgun.ttf").string().c_str(), cfg.SizePixels, &cfg, io.Fonts->GetGlyphRangesKorean());
-				io.Fonts->AddFontFromFileTTF((path / "msyh.ttc").string().c_str(), cfg.SizePixels, &cfg, io.Fonts->GetGlyphRangesChineseFull());
+
+				// 【2026-12-04】界面上所有文字已改为中文，这里需要一个含汉字与中文标点的字形范围。
+				//
+				// 原来用 GetGlyphRangesChineseFull()，那是 **21,761 个字形** ——
+				// 15px 下字体纹理要 4096x4096（RGBA32 约 16 MB），且开局时要把两万多个
+				// 字形逐个光栅化，在游戏进程里是明显的一次性卡顿。
+				//
+				// 改为「常用简体 2500 字」为底，再用 ImFontGlyphRangesBuilder 把
+				// 界面上真实出现的字补进去。这样：
+				//   · 纹理约 1024x1024（约 1 MB），比原来小 94%；
+				//   · 不会出现"改了文案就冒出方块字"的问题 —— 新增的字自动包含。
+				//
+				// 注意 uiChars 必须包含本文件与 GUI.cpp 里所有会显示的中文字符串，
+				// 漏字会渲染成方块。加新文案后如果看到方块，把它补进下面的字面量即可。
+				{
+					static const char uiChars[]{
+						"构建时间默认本人皮肤设置当前只做一次形态饰品其他英雄敌方友全局小兵蓝色防御塔红野"
+						"怪日志它菜单按键名显示玩家彩虹文字快捷换勾选后，无需打开用下面的即可切。上个除外"
+						"部恢复把所有（）为随机更体缩放调整大强制关闭会返回重连界帧率自动滚项清空筛线程已"
+						"隐藏未能及找到工作退出偏移解析读不内存特征码报告写配加载初始化完成挂钩功掉游戏仍"
+						"驻留在器锁里活模型归属者是否史诗数据从改了案就冒块都没目录原函新渲染链于启旧版禁"
+						"继续运行对象量变手请求要进给己和队发性由式驱减少入客户端；卡死扫描基址必填缺失什"
+						"么说明主组条现场命中哪效、多最那"
+					};
+
+					ImFontGlyphRangesBuilder builder;
+					builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+					builder.AddText(uiChars);
+					static ImVector<ImWchar> ranges;
+					builder.BuildRanges(&ranges);
+
+					io.Fonts->AddFontFromFileTTF((path / "msyh.ttc").string().c_str(), cfg.SizePixels, &cfg, ranges.Data);
+				}
 				cfg.MergeMode = false;
 			}
 
 			if (!anyLoaded) {
 				// 兜底：至少保证有可渲染字体，否则 ImGui 后续会断言/崩溃
 				io.Fonts->AddFontDefault();
-				cheatManager.logger->addLog("Fonts: none loaded, using default\n");
+				cheatManager.logger->addLog("字体: 一个都没加载成功，改用默认字体\n");
 			} else {
-				cheatManager.logger->addLog("Fonts loaded!\n");
+				cheatManager.logger->addLog("字体已加载!\n");
 			}
 		} else {
 			// 连字体目录都拿不到，同样兜底
 			io.Fonts->AddFontDefault();
-			cheatManager.logger->addLog("Fonts: font dir unavailable, using default\n");
+			cheatManager.logger->addLog("字体: 字体目录不可用，改用默认字体\n");
 		}
 
+		// 【2026-12-05】窗口句柄兜底。
+		// 正常路径由 memory->update() 从 SIG_G_WINDOW 解析出的全局变量取，
+		// 但若那条码失效（window 为空），ImGui_ImplWin32_Init(nullptr) 会失败，
+		// 菜单同样出不来。这里用"本进程主窗口"兜底，不依赖任何特征码。
+		if (!cheatManager.memory->window) {
+			struct Ctx { DWORD pid; HWND best; DWORD bestArea; } ctx{ ::GetCurrentProcessId(), nullptr, 0 };
+
+			::EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+				auto* c{ reinterpret_cast<Ctx*>(lp) };
+				DWORD pid{ 0 };
+				::GetWindowThreadProcessId(h, &pid);
+				if (pid != c->pid) return TRUE;
+				if (!::IsWindowVisible(h)) return TRUE;
+
+				RECT r{};
+				if (!::GetClientRect(h, &r)) return TRUE;
+				const DWORD area{ static_cast<DWORD>((r.right - r.left) * (r.bottom - r.top)) };
+				if (area > c->bestArea) {
+					c->bestArea = area;
+					c->best = h;
+				}
+				return TRUE;
+			}, reinterpret_cast<LPARAM>(&ctx));
+
+			if (ctx.best) {
+				cheatManager.memory->window = ctx.best;
+				cheatManager.logger->addLog(
+					"窗口句柄由 EnumWindows 兜底获得（SIG_G_WINDOW 未命中时）。\n");
+			}
+		}
+
+		r3nz_hb::log("init_imgui: resolving window");
 		ImGui_ImplWin32_Init(cheatManager.memory->window);
+		r3nz_hb::log("init_imgui: win32 backend init done");
 
 		p_swap_chain = device;
 		p_swap_chain->GetDevice(__uuidof(d3d11_device), reinterpret_cast<void**>(&(d3d11_device)));
+		r3nz_hb::log("init_imgui: got D3D11 device");
+		if (!d3d11_device) {
+			// 交换链拿不到设备就无法渲染，直接返回，避免后面空指针解引用。
+			r3nz_hb::log("init_imgui ABORT: GetDevice returned null");
+			return;
+		}
 		d3d11_device->GetImmediateContext(&d3d11_device_context);
+		r3nz_hb::log("init_imgui: got immediate context");
 		create_render_target();
+		r3nz_hb::log("init_imgui: render target created");
 		::ImGui_ImplDX11_Init(d3d11_device, d3d11_device_context);
+		r3nz_hb::log("init_imgui: dx11 backend init done");
 		::ImGui_ImplDX11_CreateDeviceObjects();
+		r3nz_hb::log("init_imgui: dx11 device objects created");
 
-		originalWndProc = WNDPROC(::SetWindowLongPtr(cheatManager.memory->window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&wndProc)));
-		cheatManager.logger->addLog("WndProc hooked!\n\tOriginal: 0x%X\n\tNew: 0x%X\n", &originalWndProc, &wndProc);
+		// window 为空时这里会把 GWLP_WNDPROC 设到 null，后续按键收不到。
+		// 已在上面用 EnumWindows 兜底过；若仍为空则跳过，保住菜单渲染链。
+		if (cheatManager.memory->window) {
+			originalWndProc = WNDPROC(::SetWindowLongPtr(cheatManager.memory->window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&wndProc)));
+			cheatManager.logger->addLog("WndProc 已挂钩!\n\t原函数: 0x%X\n\t新函数: 0x%X\n", &originalWndProc, &wndProc);
+			r3nz_hb::log("init_imgui: wndproc hooked");
+		} else {
+			r3nz_hb::log("init_imgui: WARN window is null, wndproc NOT hooked (Insert will not toggle)");
+		}
+
+		r3nz_hb::log("init_imgui: exit");
 	}
 
 	static void render() noexcept
 	{
+		// 静态快照辅助：把"菜单能不能画"的三个必要条件变成一行可读证据。
+		const auto rtv_state = []() -> const char* {
+			if (!main_render_target_view)      return "render: rtv NULL (create_render_target failed)";
+			if (!d3d11_device_context)         return "render: context NULL";
+			if (!cheatManager.gui->is_open)    return "render: is_open false (press the menu key)";
+			return "render: all conditions met";
+		};
+
+		// ================================================================
+		// 【2026-12-05 第二轮关键修复】"是否在对局中"必须用**实际存在的对象**判断
+		//
+		// 第一轮修复把渲染菜单从 `client && Running` 里解耦出来了，菜单能画了。
+		// 但换肤下发那一段（本函数第一层）仍然写作：
+		//     const auto client{ cheatManager.memory->client };
+		//     const bool inMatch{ client && client->game_state == Running };
+		//
+		// 而国服的 SIG_GAMECLIENT 从未命中（外服码在国服指令已变），
+		// 于是 client 恒为 nullptr，inMatch 恒为 false，
+		// **换肤下发一次都不会执行** —— 这正是"菜单能出来但皮肤不变"的直接原因。
+		//
+		// 关键事实：GameClient 只被用来读 game_state 这一个字段，
+		// 它**从未参与换肤本身**。真正的换肤数据全部来自：
+		//     localPlayer  (SIG_PLAYER)            已 resolved
+		//     heroList     (SIG_HEROlIST)          已 resolved
+		//     minionList   (SIG_MINIONLIST)        已 resolved
+		//     CharacterDataStack / Push / Update   已 resolved
+		// 这些在国服都能解析（见交接文档 §3.5 真机报告）。
+		//
+		// 所以判据改成"拿得到玩家对象且英雄列表非空"，完全不依赖 GameClient。
+		// GameClient 若将来补上，仍作为额外的一致性信号，但不再是必要条件。
+		// ================================================================
 		const auto client{ cheatManager.memory->client };
-		if (client && client->game_state == GGameState_s::Running) {
+		const auto player{ cheatManager.memory->localPlayer };
+		const auto heroes{ cheatManager.memory->heroList };
+
+		// 玩家对象存在 + 英雄列表有内容 => 已经在对局里。
+		//
+		// 【2026-12-05 第三次修正】国服的 SIG_HEROLIST / SIG_PLAYER 也未必命中，
+		// 若把"英雄列表非空"当硬条件，换肤在特征码补齐前永远进不去。
+		// 所以改成**多级降级**，任何一级成立就允许下发：
+		//   L1: player 有效 且 heroList 有内容      —— 最理想，可给敌方/友方换肤
+		//   L2: player 有效（heroList 缺失）        —— 仍能给自己换肤（主要目标）
+		//   L3: 以上都不成立                        —— 不下发，只画菜单
+		// 判据只用"指针是否可读"，绝不解引用可疑地址。
+		const bool listReady{ heroes && heroes->length > 0 && heroes->list };
+		const bool playerOk{ player != nullptr
+			&& cheatManager.memory->base != 0
+			&& reinterpret_cast<std::uintptr_t>(player) > cheatManager.memory->base };
+
+		// heroList 有内容时优先（能给敌方/友方换肤）；否则只要有 player 就允许
+		// 下发"自己"的皮肤 —— 而"自己的皮肤"正是本次交付要验证的目标。
+		const bool heroListOk{ listReady };
+		const bool inMatch{ playerOk };
+
+		// ---- 第一层：换肤下发（需要 GameClient + 英雄/小兵列表）----
+		if (inMatch) {
 			// M4: 旧实现每帧都调 init()，对每个 hero/minion 反复下发同一皮肤，
 			// 产生大量重复的内存写入（可被观测的写入热点）。
 			// 现在只在"对象数量变化"或"手动请求"时才真正下发。
@@ -276,22 +472,83 @@ namespace d3d_vtable {
 			const std::uint32_t heroCount{ heroes ? static_cast<std::uint32_t>(heroes->length) : 0u };
 			const std::uint32_t minionCount{ minions ? static_cast<std::uint32_t>(minions->length) : 0u };
 
+			// 【2026-12-04】这里用 hasPendingForceApply()（只读）而不是 consumeForceApply()。
+			// 原写法在这里 consume 一次，随后 init() 内部再 consume 一次，
+			// 第二次必然拿到 false —— 重下发永远不会发生。这正是本缺陷的第二层成因。
+			// 现在：render() 只判断"要不要进 init()"，标志的消费交给 init() 自己。
 			if (heroCount != lastHeroCount || minionCount != lastMinionCount
-				|| cheatManager.hooks->consumeForceApply()) {
+				|| cheatManager.hooks->hasPendingForceApply()) {
 				lastHeroCount = heroCount;
 				lastMinionCount = minionCount;
 				cheatManager.hooks->init();
 			}
+		}
 
-			if (cheatManager.gui->is_open) {
-				::ImGui_ImplDX11_NewFrame();
-				::ImGui_ImplWin32_NewFrame();
-				ImGui::NewFrame();
-				cheatManager.gui->render();
-				ImGui::EndFrame();
-				ImGui::Render();
-				d3d11_device_context->OMSetRenderTargets(1, &main_render_target_view, nullptr);
-				::ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+		// ---- 第二层：菜单渲染（只依赖 D3D，永远执行）----
+		// 【2026-12-05】这里加一次性打点：Present 已经在跑（FIRST CALL 已证实），
+		// 所以如果菜单还是不出来，只可能是下面三个条件之一不满足。
+		// 把它们各自的存在性写成证据，避免继续猜。
+		{
+			static bool logged{ false };
+			if (!logged) {
+				logged = true;
+				r3nz_hb::log("render: state snapshot");
+				r3nz_hb::logv("render: is_open", "v", cheatManager.gui->is_open ? 1 : 0);
+				r3nz_hb::log(rtv_state());
+			}
+		}
+		if (cheatManager.gui->is_open && main_render_target_view && d3d11_device_context) {
+			// 【2026-12-05】菜单内容用 SEH 包住，但**帧边界放在保护层之外**。
+			//
+			// 踩过的坑：把 SEH 放进 GUI::render() 内部，一旦菜单中途访问冲突，
+			// ImGui::NewFrame 已经执行而 EndFrame 没执行 —— ImGui 内部状态机
+			// 就此失衡，后续每帧都会断言/挂死，表现为"日志停在 all conditions met"。
+			//
+			// 正确分层：
+			//   NewFrame / EndFrame / Render / Present 这些配对操作 -> 不受保护
+			//   只包住"往帧里塞控件"这一段 -> 崩了也只是一帧内容缺失，
+			//   帧本身仍然正常结束，ImGui 状态始终一致。
+			::ImGui_ImplDX11_NewFrame();
+			::ImGui_ImplWin32_NewFrame();
+			ImGui::NewFrame();
+
+			// 【2026-12-05】自检：不依赖任何游戏对象，只画一个窗口。
+			// 它的作用是**分层定位**，把两件事彻底分开：
+			//   · 自检能画出来  -> ImGui 与 D3D 渲染链本身是通的，
+			//                      菜单不出现只可能是"游戏数据缺失导致控件分支全跳过"
+			//   · 自检也画不出来 -> 问题在 ImGui/D3D 这一层，与换肤数据无关
+			// 之前一直在猜"是不是虚表没生效""是不是 ImGui 没初始化"，
+			// 有了这条证据就不用再猜。
+			{
+				static bool firstSelfTest{ true };
+				const bool show{ firstSelfTest || cheatManager.gui->is_open };
+				if (show) {
+					ImGui::SetNextWindowPos(ImVec2(20.0f, 20.0f), ImGuiCond_FirstUseEver);
+					ImGui::SetNextWindowSize(ImVec2(360.0f, 90.0f), ImGuiCond_FirstUseEver);
+					ImGui::Begin("R3nzSkin (render self-test)", nullptr,
+						ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
+					ImGui::Text("ImGui + D3D11 render path is alive.");
+					ImGui::Text("frames drawn: %llu",
+						static_cast<unsigned long long>(ImGui::GetFrameCount()));
+					ImGui::End();
+				}
+				if (firstSelfTest) {
+					firstSelfTest = false;
+					r3nz_hb::log("render: self-test window submitted (no game data used)");
+				}
+			}
+
+			build_menu_seh();
+
+			ImGui::EndFrame();
+			ImGui::Render();
+			d3d11_device_context->OMSetRenderTargets(1, &main_render_target_view, nullptr);
+			::ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+			static bool drewOnce{ false };
+			if (!drewOnce) {
+				drewOnce = true;
+				r3nz_hb::log("render: FIRST DRAW executed (menu should be visible)");
 			}
 		}
 	}
@@ -299,7 +556,21 @@ namespace d3d_vtable {
 	struct dxgi_present {
 		static long WINAPI hooked(IDXGISwapChain* p_swap_chain, UINT sync_interval, UINT flags) noexcept
 		{
-			std::call_once(init_device, [&]() { init_imgui(p_swap_chain); });
+			// 【2026-12-05】首帧心跳：证明 Present 挂钩真的生效了。
+			// 这是"菜单为什么没出现"最关键的判据：
+			// 有这行 -> 挂钩成功，问题在 ImGui 初始化或渲染条件
+			// 没这行 -> 挂钩没生效，问题在交换链获取或虚表修改
+			static bool first{ true };
+			if (first) {
+				first = false;
+				r3nz_hb::log("dxgi_present::hooked FIRST CALL (render hook works)");
+			}
+
+			std::call_once(init_device, [&]() {
+				r3nz_hb::log("init_device lambda enter");
+				init_imgui(p_swap_chain);
+				r3nz_hb::log("init_imgui returned");
+			});
 			render();
 			return m_original(p_swap_chain, sync_interval, flags);
 		}
@@ -318,6 +589,197 @@ namespace d3d_vtable {
 		static decltype(&hooked) m_original;
 	};
 	decltype(dxgi_resize_buffers::m_original) dxgi_resize_buffers::m_original;
+
+	// =======================================================================
+	// 【2026-12-05】自建 D3D11 交换链，为 Hooks::install 提供可挂钩的 swapChain
+	//
+	// 【为什么必须这样做】
+	// 原实现靠 materialRegistry + SwapChain 偏移取交换链，这条链需要：
+	//     SIG_MATREGISTRY (hits=0)  ->  materialRegistry
+	//     -> SIG_SWAPCHAIN (有命中)  ->  swapChain
+	// materialRegistry 那条码在国服 hits=0，整条链断掉 -> swapChain == nullptr
+	// -> Hooks::install() 直接跳过 -> 没有 ImGui -> Insert 无反应。
+	//
+	// 但挂钩**根本不需要游戏自己的交换链对象**：
+	// 所有 IDXGISwapChain 实例共享同一份虚表，所以只要拿到任意一个实例
+	// （包括我们自己造的临时实例）就能拿到 Present/ResizeBuffers 的真实地址，
+	// 再用 vmt_smart_hook 就地改虚表项即可。虚表是进程级共享的，
+	// 改一次，游戏自己的交换链也会走我们的回调。
+	//
+	// 代价：临时创建一个隐藏窗口 + D3D11 设备（用完立即销毁）
+	// 收益：彻底摆脱对两个失效特征码的依赖
+	// =======================================================================
+	namespace self_hook {
+		// 保存自己在虚表里占位的位置，并持有原始函数指针
+		bool resolved{ false };
+
+		// 【2026-12-05 关键修复】临时对象必须**活到进程结束**。
+		//
+		// 真机事故（15:25:39）：游戏日志停在 "X3D: Focus Gained"，之后渲染器再无输出。
+		// 我们的 install 发生在 39.296~39.363，而游戏自己的
+		// rr3dRenderLayer::InitDevice 在 39.336 前后 —— 两段完全重叠。
+		//
+		// 原来的写法是"创建临时设备 -> 改虚表 -> Release ctx/dev -> DestroyWindow"，
+		// 注释还写着"故意不 Release sc"。这是自相矛盾的：
+		//   · sc 仍然绑定那个 hwnd
+		//   · 却把 hwnd 销毁了、类也注销了
+		// DXGI 内部状态就此不一致，而游戏紧接着要完成自己的设备初始化 ——
+		// 在核显（共用显存）上，这种时序几乎必然把游戏的初始化打挂。
+		//
+		// 现在的规则：
+		//   1. 临时窗口与交换链**一直保留**（隐藏的 100x100 窗口，代价可忽略）
+		//   2. 不再 DestroyWindow / UnregisterClass
+		//   3. 设备优先用 WARP（软件光栅器）：它**不占用硬件适配器**，
+		//      不会和游戏抢 GPU；而 IDXGISwapChain 的虚表由 dxgi.dll 静态定义，
+		//      与驱动无关，所以拿到的 Present/ResizeBuffers 地址照样有效。
+		HWND kept_hwnd{ nullptr };
+		IDXGISwapChain* kept_sc{ nullptr };
+		ID3D11Device* kept_dev{ nullptr };
+		ID3D11DeviceContext* kept_ctx{ nullptr };
+
+		// 临时窗口的消息处理（只为让 CreateWindow 成功）
+		static LRESULT CALLBACK dummy_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
+		{
+			return ::DefWindowProcW(h, m, w, l);
+		}
+
+		// 用一个临时交换链把"虚表里的 Present/ResizeBuffers"填进 m_original，
+		// 并把同一条虚表项改成我们的 hooked。返回 false 表示环境不支持 D3D11。
+		bool install_swapchain_hooks() noexcept
+		{
+			if (resolved)
+				return true;
+
+			WNDCLASSEXW wc{};
+			wc.cbSize = sizeof(wc);
+			wc.lpfnWndProc = dummy_wndproc;
+			wc.hInstance = ::GetModuleHandleW(nullptr);
+			wc.lpszClassName = L"r3nz_dummy_wnd";
+			::RegisterClassExW(&wc);   // 已注册会失败，忽略
+
+			const HWND hwnd{ ::CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
+				0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr) };
+			if (!hwnd) {
+				cheatManager.logger->addLog("self_hook: 临时窗口创建失败。\n");
+				return false;
+			}
+
+			DXGI_SWAP_CHAIN_DESC sd{};
+			sd.BufferCount = 1;
+			sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+			sd.OutputWindow = hwnd;
+			sd.SampleDesc.Count = 1;
+			sd.Windowed = TRUE;
+
+			IDXGISwapChain* sc{ nullptr };
+			ID3D11Device* dev{ nullptr };
+			ID3D11DeviceContext* ctx{ nullptr };
+
+			// 【2026-12-05】优先用 WARP（软件光栅器）建临时设备。
+			//
+			// 理由：我们的目的**只是拿到 dxgi.dll 里 Present/ResizeBuffers 的
+			// 函数地址**，这两个地址由 IDXGISwapChain 的虚表决定，而该虚表是
+			// dxgi.dll 静态定义的，与用哪种驱动无关。
+			// 用 WARP 的收益是：**不占用硬件适配器**，不与游戏抢 GPU/显存，
+			// 也不会在核显上触发全屏独占相关的一致性检查。
+			//
+			// 真机上 HARDWARE 版本把游戏初始化打挂了（游戏日志停在
+			// "X3D: Focus Gained"），所以这里必须退到 WARP。
+			HRESULT hr{ ::D3D11CreateDeviceAndSwapChain(
+				nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+				D3D11_SDK_VERSION, &sd, &sc, &dev, nullptr, &ctx) };
+
+			if (FAILED(hr) || !sc) {
+				// WARP 不可用时才退回硬件；这属于兜底，不再作为首选。
+				r3nz_hb::log("self_hook: WARP device failed, trying HARDWARE");
+				if (sc) { sc->Release(); sc = nullptr; }
+				if (ctx) { ctx->Release(); ctx = nullptr; }
+				if (dev) { dev->Release(); dev = nullptr; }
+				hr = ::D3D11CreateDeviceAndSwapChain(
+					nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+					D3D11_SDK_VERSION, &sd, &sc, &dev, nullptr, &ctx);
+			}
+
+			bool ok{ false };
+			if (SUCCEEDED(hr) && sc) {
+				r3nz_hb::log("self_hook: temp device created (vtable source acquired)");
+				// ============================================================
+				// 【2026-12-05 关键修复】必须**原地改写共享虚表**，不能用 vmt_smart_hook
+				//
+				// 真机证据（pid=16116）：
+				//     Hooks::install: self_hook SUCCEEDED
+				//     但整份日志里没有 "FIRST CALL"
+				// 说明挂钩"装上了"却从未被调用。
+				//
+				// 原因：vmt_smart_hook 的实现是"给单个对象换一份新虚表"：
+				//     m_new_vmt = new void*[size+1];   // 复制
+				//     *vtbl = m_new_vmt;               // 只改这一个对象
+				// 它只影响传入的那个实例。我们传的是临时交换链，
+				// 游戏自己的交换链虚表指针仍指向原表 —— 永远不走我们的回调。
+				//
+				// 正确做法：直接改**共享虚表本身**那两项。
+				// IDXGISwapChain 的所有实例共用同一份 vtable（由 dxgi.dll 静态定义），
+				// 改一次，进程内所有交换链（包括游戏的）全部生效。
+				// ============================================================
+				void** vmt{ *reinterpret_cast<void***>(sc) };
+
+				// 先记下原始 Present / ResizeBuffers，作为转发目标
+				dxgi_present::m_original =
+					reinterpret_cast<decltype(dxgi_present::m_original)>(vmt[8]);
+				dxgi_resize_buffers::m_original =
+					reinterpret_cast<decltype(dxgi_resize_buffers::m_original)>(vmt[13]);
+
+				// 虚表所在页通常是只读的，先放开写权限
+				DWORD oldProtect{ 0 };
+				if (::VirtualProtect(&vmt[8], sizeof(void*) * 6, PAGE_READWRITE, &oldProtect)) {
+					// 8 和 13 相距 5 项，一次 VirtualProtect 覆盖 [8,13] 区间不够，
+					// 单独处理 13
+					vmt[8] = reinterpret_cast<void*>(&dxgi_present::hooked);
+
+					DWORD old2{ 0 };
+					if (::VirtualProtect(&vmt[13], sizeof(void*), PAGE_READWRITE, &old2)) {
+						vmt[13] = reinterpret_cast<void*>(&dxgi_resize_buffers::hooked);
+						::VirtualProtect(&vmt[13], sizeof(void*), old2, &old2);
+					}
+
+					::VirtualProtect(&vmt[8], sizeof(void*) * 6, oldProtect, &oldProtect);
+					ok = true;
+					resolved = true;      // 防止重复挂钩（第二次会拿到自己的 hooked 当 original）
+					cheatManager.logger->addLog(
+						"self_hook: 已原地改写共享虚表（对所有交换链生效）。\n");
+				} else {
+					cheatManager.logger->addLog("self_hook: 虚表不可写，挂钩失败。\n");
+				}
+			} else {
+				cheatManager.logger->addLog("self_hook: D3D11 临时设备创建失败（可能 DX9）。\n");
+			}
+
+			// 【2026-12-05】不再释放/销毁任何临时对象。
+			//
+			// sc 与 hwnd 是绑定关系：销毁窗口而保留交换链，会让 DXGI 内部
+			// 状态不一致。真机上这直接把游戏的渲染器初始化打挂了。
+			// 现在把它们挂到 namespace 作用域，活到进程结束：
+			//   · hwnd 从不 ShowWindow，是不可见的 100x100 窗口，无感知
+			//   · 不 Release dev/ctx：它们跟随设备销毁时机，交给进程退出
+			if (ok) {
+				kept_hwnd = hwnd;
+				kept_sc = sc;
+				kept_dev = dev;
+				kept_ctx = ctx;
+				r3nz_hb::log("self_hook: temp objects kept alive (no destroy, prevents DXGI state mismatch)");
+			} else {
+				// 失败路径：此时虚表没被改，可以安全释放
+				if (ctx) ctx->Release();
+				if (dev) dev->Release();
+				if (sc) sc->Release();
+				::DestroyWindow(hwnd);
+				::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+			}
+
+			return ok;
+		}
+	};
 };
 
 static void changeModelForObject(const AIBaseCommon* obj, const char* model, const std::int32_t skin) noexcept
@@ -343,25 +805,193 @@ static void changeSkinForObject(const AIBaseCommon* obj, const std::int32_t skin
 	}
 }
 
+// 【2026-12-05】player 实证校验。必须独立成函数：
+// __try 不能与需要栈展开的 C++ 对象（Hooks::init 里有 std::string /
+// std::ranges）共存于同一函数体，否则 C2712 编译失败。
+static AIBaseCommon* verify_player_object(AIBaseCommon* player, std::uintptr_t base) noexcept
+{
+	if (!player)
+		return nullptr;
+	if (base == 0 || reinterpret_cast<std::uintptr_t>(player) <= base)
+		return nullptr;
+
+	__try {
+		const auto stack{ player->get_character_data_stack() };
+		if (!stack)
+			return nullptr;
+		const char* model{ stack->base_skin.model.str };
+		if (!model)
+			return nullptr;
+
+		// 首字节必须是字母：英雄模型名都以大写字母开头
+		const volatile char first{ model[0] };
+		if (first < 'A' || first > 'Z')
+			return nullptr;
+
+		// 长度与字符集：模型名只含字母/数字/下划线
+		int len{ 0 };
+		for (; len < 40; ++len) {
+			const char c{ model[len] };
+			if (c == 0)
+				break;
+			const bool ok{ (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+				|| (c >= '0' && c <= '9') || c == '_' };
+			if (!ok)
+				return nullptr;
+		}
+		if (len < 3 || len >= 40)
+			return nullptr;
+
+		const auto skin{ stack->base_skin.skin };
+		if (skin < 0 || skin > 200)
+			return nullptr;
+
+		return player;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		return nullptr;
+	}
+}
+
+// 【2026-12-05】heroList 实证校验。与 verify_player_object 同理：
+// __try 必须独立成函数；且 heroList 同样可能来自形状兜底，是未验证指针。
+// 判据：length 在 1..64（一场对局最多 10 个英雄 + 若干训练假人），
+//       且 list 数组前 4 个指针可读。
+static bool verify_hero_list(ManagerTemplate<AIHero>* list, std::uintptr_t base) noexcept
+{
+	if (!list || base == 0 || reinterpret_cast<std::uintptr_t>(list) <= base)
+		return false;
+
+	__try {
+		const auto len{ list->length };
+		if (len <= 0 || len > 64)
+			return false;
+		if (!list->list)
+			return false;
+		// 抽查首项：必须是可读的堆指针
+		const auto first{ list->list[0] };
+		if (!first)
+			return false;
+		if (reinterpret_cast<std::uintptr_t>(first) <= base)
+			return false;
+		const volatile std::uintptr_t v{ *reinterpret_cast<const std::uintptr_t*>(first) };
+		(void)v;
+		return true;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
 void Hooks::init() noexcept
 {
-	const auto player{ cheatManager.memory->localPlayer };
+	const auto rawPlayer{ cheatManager.memory->localPlayer };
 	const auto heroes{ cheatManager.memory->heroList };
 	const auto minions{ cheatManager.memory->minionList };
+
+	// 【2026-12-05 关键修正】gameState 级联失效不能当作"无事可做"。
+	//
+	// 真机报告（artifacts/r3nz_sig_20261205_1548.log）实测：
+	//     [SIG_PLAYER]     hits=0   resolved=0     <- localPlayer == nullptr
+	//     [SIG_HEROLIST]   hits=0   resolved=0     <- heroList  == nullptr
+	//     [SIG_SKINID]     hits=0   resolved=0
+	//     [SIG_CHAMPIONMGR] hits=1  resolved=1     <- 这条通了
+	//
+	// 上一版在这里写 `if (!player) return;`，于是 player 一空整个函数直接退出，
+	// 连"给其他英雄换肤"和快捷键的路径也一并死掉 ——
+	// 这正是用户反馈"全局换肤和快捷键都不改变皮肤"的直接原因。
+	//
+	// 现在的规则：**任何一路可用就继续**，不要因为某一路缺失就全盘放弃。
+	//   · player 可用        -> 能给自己换肤
+	//   · heroList 可用      -> 能给敌方/友方换肤
+	//   · 两者都不可用       -> 才真正无事可做
+	const bool haveHeroes{ verify_hero_list(heroes, cheatManager.memory->base) };
+	const bool haveMinions{ minions && minions->list && minions->length > 0 };
+
+	{
+		static bool logged{ false };
+		if (!logged) {
+			logged = true;
+			r3nz_hb::logv("Hooks::init reachability player", "v", rawPlayer ? 1 : 0);
+			r3nz_hb::logv("Hooks::init reachability heroes", "v", haveHeroes ? heroes->length : 0);
+			r3nz_hb::logv("Hooks::init reachability minions", "v", haveMinions ? minions->length : 0);
+		}
+	}
+
+	// 【2026-12-05 安全护栏】形状兜底选出的 player 只是**候选**，必须实证。
+	//
+	// 报告实测 SIG_PLAYER hits=0，所以 localPlayer 是从"形状 + 结构"推断来的，
+	// 可能选错。若它是野指针，下面 player->get_character_data_stack() 会踩空，
+	// 而这段跑在 Present 回调里 —— 直接崩游戏。
+	// 校验逻辑在 verify_player_object()（独立函数，SEH 限制见其注释）。
+	const auto verified{ verify_player_object(rawPlayer, cheatManager.memory->base) };
+
+	{
+		static bool logged{ false };
+		if (!logged) {
+			logged = true;
+			r3nz_hb::logv("Hooks::init playerVerified", "v", verified ? 1 : 0);
+			r3nz_hb::logv("Hooks::init player was nonnull", "v", rawPlayer ? 1 : 0);
+		}
+	}
+
+	if (!verified && !haveHeroes) {
+		static bool once{ false };
+		if (!once) {
+			once = true;
+			r3nz_hb::log("Hooks::init skipped: player unverified and heroList unavailable");
+		}
+		return;
+	}
+
+	// 从这里开始，所有下发只使用 verified —— 未经验证的指针绝不交给
+	// change_skin / get_character_data_stack / get_team。
+	const auto player{ verified };
+
 	static const auto playerHash{ player ? fnv::hash_runtime(player->get_character_data_stack()->base_skin.model.str) : 0u };
 
-	std::call_once(change_skins, [&]() noexcept -> void {
+	// 【2026-12-04 修复】原实现是 std::call_once(change_skins, ...)，
+	// 这意味着"给自己和队友/敌人下发皮肤"这段逻辑在整个进程生命周期里**只会执行一次**。
+	//
+	// 缺陷表现（可推演，且与 GUI 行为一致）：
+	//   · Hooks::render() 在 heroCount/minionCount 变化时才调 init()；
+	//   · 即使调到了 init()，call_once 的 lambda 也只在第一次真正跑；
+	//   · GUI 里 "Current Skin" 下拉框走的是 player->change_skin() 直接下发，
+	//     所以"给自己换肤"看起来是好的 —— 掩盖了这个缺陷；
+	//   · 但"给队友/敌人换肤"和"Quick Skin Change"依赖 config 数组重下发，
+	//     一旦首次 init() 之后 config 被改，就再也下发不出去。
+	//   · 更糟的是 Hooks::requestForceApply() 写了却没人调用（见 GUI.cpp 修复），
+	//     所以 forceApply 除了首帧那次之外永远是 false，重下发路径完全死掉。
+	//
+	// 修复：把"一次性"改成"由 forceApply 显式驱动"。
+	//   · forceApply 初值为 true（首帧必须下发一次），语义与原 call_once 首次行为等价；
+	//   · 之后只有 GUI 在用户真正改动选择时调 requestForceApply() 才再跑；
+	//   · change_skin() 内部已有幂等短路（skin/model 相同直接 return），
+	//     所以重复执行不会产生额外的内存写入，M4 的"减少写入"目标仍然成立。
+	if (cheatManager.hooks->consumeForceApply()) {
+		r3nz_hb::logv("Hooks::init forceApply idx", "v", cheatManager.config->current_combo_skin_index);
+
 		if (player) {
 			if (cheatManager.config->current_combo_skin_index > 0) {
 				const auto& values{ cheatManager.database->champions_skins[fnv::hash_runtime(player->get_character_data_stack()->base_skin.model.str)] };
-				player->change_skin(values[cheatManager.config->current_combo_skin_index - 1].model_name, values[cheatManager.config->current_combo_skin_index - 1].skin_id);
+				const auto idx{ cheatManager.config->current_combo_skin_index - 1 };
+				if (idx >= 0 && static_cast<std::size_t>(idx) < values.size()) {
+					r3nz_hb::log("Hooks::init -> player->change_skin (self)");
+					player->change_skin(values[idx].model_name, values[idx].skin_id);
+					r3nz_hb::log("Hooks::init -> player->change_skin returned");
+				} else {
+					// 兜底表里没有当前英雄时，这里会越界。记下来，绝不静默。
+					r3nz_hb::logv("Hooks::init self SKIP: index out of range", "values", static_cast<long long>(values.size()));
+				}
+			} else {
+				r3nz_hb::log("Hooks::init self SKIP: combo index is 0 (default skin selected)");
 			}
 		}
 
 		const auto my_team{ player ? player->get_team() : 100 };
-		for (auto i{ 0u }; i < heroes->length; ++i) {
+		for (auto i{ 0u }; haveHeroes && i < heroes->length; ++i) {
 			const auto hero{ heroes->list[i] };
-			if (hero == player)
+			if (!hero || hero == player)
 				continue;
 
 			const auto champion_name_hash{ fnv::hash_runtime(hero->get_character_data_stack()->base_skin.model.str) };
@@ -379,10 +1009,15 @@ void Hooks::init() noexcept
 				hero->change_skin(values[config_entry->second - 1].model_name, values[config_entry->second - 1].skin_id);
 			}
 		}
-	});
+	}
 
-	for (auto i{ 0u }; i < heroes->length; ++i) {
-		if (const auto hero{ heroes->list[i] }; !hero->get_character_data_stack()->stack.empty()) {
+	// 第二段：保持 stack 与 base_skin 一致（变形英雄的第二次形态）。
+	// 【2026-12-05】加 haveHeroes 守卫：heroList 缺失时这一段无意义且会崩。
+	for (auto i{ 0u }; haveHeroes && i < heroes->length; ++i) {
+		const auto hero{ heroes->list[i] };
+		if (!hero)
+			continue;
+		if (!hero->get_character_data_stack()->stack.empty()) {
 			// Viego transforms into another champion as 2nd form, our own skin's id may not match for every champion. (same problem exists in sylas) 
 			if (const auto championName{ fnv::hash_runtime(hero->get_character_data_stack()->base_skin.model.str) }; championName == FNV("Viego") || championName == FNV("Sylas"))
 				continue;
@@ -394,8 +1029,12 @@ void Hooks::init() noexcept
 		}
 	}
 
-	for (auto i{ 0u }; i < minions->length; ++i) {
+	// 【2026-12-05】minionList 在国服是 optional 特征码，可能解析不到。
+	// 为空时整段跳过：换肤主体（自己的英雄）不依赖它。
+	for (auto i{ 0u }; haveMinions && i < minions->length; ++i) {
 		const auto minion{ minions->list[i] };
+		if (!minion)
+			continue;
 
 		if (minion->isLaneMinion()) {
 			if (player && player->get_team() == 200)
@@ -435,23 +1074,74 @@ void Hooks::init() noexcept
 
 void Hooks::install() noexcept
 {
+	// 【2026-12-05】挂钩路径必须写心跳。
+	// 之前只用 logger->addLog()（写到 GUI），而 GUI 需要挂钩成功才能显示，
+	// 于是"挂钩失败"这件事在任何地方都看不到 —— 鸡生蛋循环。
+	// 现在每个分支都写 %TEMP%\r3nz_dll.log，凭日志就能定位卡在哪一步。
+	r3nz_hb::log("Hooks::install enter");
+
+	bool hooked{ false };
+
+	r3nz_hb::log(cheatManager.memory->swapChain
+		? "Hooks::install: game swapChain present"
+		: "Hooks::install: game swapChain NULL (will self-build)");
+
 	if (cheatManager.memory->swapChain) {
 		swap_chain_vmt = std::make_unique<::vmt_smart_hook>(cheatManager.memory->swapChain);
 		swap_chain_vmt->apply_hook<d3d_vtable::dxgi_present>(8);
 		swap_chain_vmt->apply_hook<d3d_vtable::dxgi_resize_buffers>(13);
-		cheatManager.logger->addLog("DX11 Hooked!\n");
-	} else {
-		// C1: 旧实现是 MessageBoxA + ExitProcess —— 直接把游戏杀掉。
-		// 渲染链取不到时应只降级（不挂 UI），让游戏正常运行。
-		cheatManager.logger->addLog(
-			"Render chain unavailable (swapChain == nullptr). "
-			"Legacy DX9 may be enabled in client settings; UI disabled, game continues.\n");
+		cheatManager.logger->addLog("DX11 已挂钩（游戏交换链）!\n");
+		r3nz_hb::log("Hooks::install: hooked via GAME swapchain");
+		hooked = true;
 	}
+
+	// 【2026-12-05】游戏交换链取不到时，走自建路径。
+	//
+	// 国服实测：materialRegistry 的特征码 hits=0，导致 swapChain == nullptr。
+	// 但缺的只是"找到游戏那个交换链对象"，不是"挂钩能力"本身。
+	// 交换链虚表是进程级共享的，用临时交换链改虚表项，游戏自己的交换链
+	// 也会走我们的 Present 回调。
+	if (!hooked) {
+		cheatManager.logger->addLog(
+			"游戏交换链不可用（MaterialRegistry 特征码未命中），"
+			"改用自建交换链挂钩。\n");
+		r3nz_hb::log("Hooks::install: trying self_hook");
+		hooked = d3d_vtable::self_hook::install_swapchain_hooks();
+		r3nz_hb::log(hooked
+			? "Hooks::install: self_hook SUCCEEDED"
+			: "Hooks::install: self_hook FAILED");
+	}
+
+	if (!hooked) {
+		// C1: 旧实现是 MessageBoxA + ExitProcess —— 直接把游戏杀掉。
+		// 渲染链完全取不到时应只降级（不挂 UI），让游戏正常运行。
+		cheatManager.logger->addLog(
+			"渲染链完全不可用。界面已禁用，游戏继续运行。\n");
+		r3nz_hb::log("Hooks::install: NO RENDER HOOK - menu will NOT appear");
+	}
+
+	// 【注意】WndProc 的挂钩在 d3d_vtable::init_imgui() 里完成
+	// （第一帧 Present 时执行），此处不再重复挂钩 ——
+	// 重复挂钩会让 originalWndProc 指向自己的 wndProc，造成无限递归。
+	r3nz_hb::log("Hooks::install done");
 }
 
 void Hooks::uninstall() noexcept
 {
-	::SetWindowLongW(cheatManager.memory->window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(originalWndProc));
-	swap_chain_vmt->unhook();
+	// 【2026-12-05 修复空指针崩溃】GUI 里"强制关闭"按钮会调到这里。
+	//
+	// swap_chain_vmt 只在 install() 的**游戏交换链路径**里创建：
+	//     if (cheatManager.memory->swapChain) { swap_chain_vmt = make_unique<...>(...); }
+	// 而国服 SIG_MATREGISTRY 未命中 -> swapChain 恒为 nullptr ->
+	// swap_chain_vmt 从来是空的 -> 这一行原来是 `->unhook()` 空指针解引用。
+	// 也就是说国服点"强制关闭"必然崩游戏，且崩在用户主动操作上。
+	if (swap_chain_vmt)
+		swap_chain_vmt->unhook();
+
+	// window 在 init_imgui 之前也可能为空（未找到窗口时）。
+	if (cheatManager.memory->window && originalWndProc)
+		::SetWindowLongW(cheatManager.memory->window, GWLP_WNDPROC,
+			reinterpret_cast<LONG_PTR>(originalWndProc));
+
 	cheatManager.cheatState = false;
 }

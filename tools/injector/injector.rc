@@ -25,12 +25,12 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription",  "R3nzSkin Injector"
+            VALUE "FileDescription",  "R3nzSkin"
             VALUE "FileVersion",      "1.0.0.0"
-            VALUE "InternalName",     "R3nzSkin_Injector.exe"
+            VALUE "InternalName",     "R3nzSkin.exe"
             VALUE "LegalCopyright",   "Copyright (c) 2021-2023 R3nzTheCodeGOD"
-            VALUE "OriginalFilename", "R3nzSkin_Injector.exe"
-            VALUE "ProductName",      "R3nzSkin Injector"
+            VALUE "OriginalFilename", "R3nzSkin.exe"
+            VALUE "ProductName",      "R3nzSkin"
             VALUE "ProductVersion",   "1.0.0.0"
         END
     END
