@@ -10,6 +10,60 @@
 #include "fnv_hash.hpp"
 #include "heartbeat.hpp"
 
+// 编译期生成的真实皮肤表（Data Dragon 16.23.1 / zh_CN）。
+// 由 tools/datamine/gen_skin_table.py 产出，随 DLL 一起编译，零运行时依赖。
+#include "SkinTable.gen.hpp"
+
+// 【2026-12-05 新增】用编译期生成的真实皮肤表填充 champions_skins。
+//
+// 表来自 R3nzSkin/SkinTable.gen.hpp（Data Dragon 16.23.1 / zh_CN）。
+// 每行形如：
+//     { "Annie", "黑暗之女", 3, "安妮梦游仙境", -1, "" }
+// 一条皮肤一行；若将来补上炫彩，同一皮肤的炫彩会以 chroma_index>=0 追加。
+//
+// 关键点：
+//   · 用 fnv::hash_runtime(champion_key) 作为 map 键，与 Hooks::init 里
+//     "player->get_character_data_stack()->base_skin.model.str" 的哈希一致
+//     —— 英雄 key 就是游戏里的模型名（Annie / MasterYi / MonkeyKing …）。
+//   · model_name 存的是这张表里的常量字符串，生命周期等于模块，可安全
+//     交给 change_skin。
+//   · skin_id 直接来自 Data Dragon 的 skin num，正是 change_skin 需要的值。
+void SkinDatabase::load_generated_table() noexcept
+{
+	// 避免重复填充：本函数只在 load() 结束时调用一次，
+	// 但 load() 可能因重入被调多次，这里做幂等保护。
+	static bool loaded{ false };
+	if (loaded)
+		return;
+	loaded = true;
+
+	// 清掉兜底表留下的少量条目，改为完整表
+	this->champions_skins.clear();
+
+	int entries{ 0 };
+
+	for (int i{ 0 }; i < skin_table::kSkinEntryCount; ++i) {
+		const auto& e{ skin_table::kSkinTable[i] };
+
+		// 炫彩行暂不进入下拉框（当前无炫彩数据），但仍计数以便将来启用
+		if (e.chroma_index >= 0)
+			continue;
+
+		const auto hash{ fnv::hash_runtime(e.champion_key) };
+
+		skin_info info{};
+		info.model_name = e.champion_key;
+		info.skin_name = e.skin_name;
+		info.skin_id = e.skin_id;
+		this->champions_skins[hash].push_back(std::move(info));
+		++entries;
+	}
+
+	r3nz_hb::logv("SkinDatabase::load_generated_table entries", "n", entries);
+	r3nz_hb::logv("SkinDatabase::load_generated_table champions", "n",
+		static_cast<long long>(this->champions_skins.size()));
+}
+
 void SkinDatabase::load() noexcept
 {
 	// ====================================================================
@@ -40,8 +94,14 @@ void SkinDatabase::load() noexcept
 	r3nz_hb::logv("SkinDatabase::load canEnumerate", "v", canEnumerate ? 1 : 0);
 
 	if (!canEnumerate) {
-		r3nz_hb::log("SkinDatabase::load: missing championManager/translateString -> using builtin fallback");
-		this->load_builtin_fallback();
+		r3nz_hb::log("SkinDatabase::load: missing championManager/translateString -> using generated table");
+		// 【2026-12-05】优先用编译期真实皮肤表（9287 条、真实中文名），
+		// 只有它为空时才退到那 7 条最小兜底。
+		this->load_generated_table();
+		if (this->champions_skins.empty()) {
+			r3nz_hb::log("SkinDatabase::load: generated table empty -> builtin fallback");
+			this->load_builtin_fallback();
+		}
 		return;
 	}
 

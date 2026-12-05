@@ -38,6 +38,19 @@ public:
 	// 不依赖任何特征码的内置皮肤表（championManager / translateString 缺失时使用）。
 	void load_builtin_fallback() noexcept;
 
+	// 【2026-12-05 新增】从编译期生成的真实皮肤表填充 champions_skins。
+	//
+	// 数据来源：R3nzSkin/SkinTable.gen.hpp（Data Dragon 16.23.1 / zh_CN，
+	// 9287 条，173 英雄，含真实中文皮肤名）。生成器：
+	// tools/datamine/gen_skin_table.py
+	//
+	// 为什么优先用它而不是游戏内枚举：
+	//   · load() 的内存枚举依赖 championManager + translateString，
+	//     这两条在国服都是占位特征码（hits=0），拿不到任何东西；
+	//   · 这份表随 DLL 编译进来，零运行时依赖、零网络请求。
+	// load() 若内存枚举成功，会用更准确的运行时数据覆盖它。
+	void load_generated_table() noexcept;
+
 	std::map<std::uint64_t, std::vector<skin_info>> champions_skins;
 	std::vector<std::pair<std::uint32_t, const char*>> wards_skins;
 
