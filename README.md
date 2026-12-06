@@ -118,10 +118,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "artifacts\_probe\retest_rea
 
 | 按键 | 作用 |
 |---|---|
-| `PageUp` | 下一个皮肤 |
-| `PageDown` | 上一个皮肤 |
+| `PageUp` | **上一个**皮肤 |
+| `PageDown` | **下一个**皮肤 |
 | `Insert` | 开/关菜单 |
 | `Ctrl+5` | 切换形态（仅部分英雄有：卡特/雷克顿/赏金/拉克丝/娑娜等） |
+
+> **2026-12-06 方向修正**：此前默认绑定写反了（`PageUp` 触发"下一个"），
+> 与界面标签「上一个皮肤按键 / 下一个皮肤按键」相互矛盾。
+> 现已校正为 `PageUp = 上一个`、`PageDown = 下一个`，
+> 并通过 `configVersion` v2 迁移纠正本机已存在的反向配置。
+> 按键可在「其它设置」页手动改。
 
 ### 换肤生效的判定
 
@@ -133,10 +139,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "artifacts\_probe\retest_rea
 | 「全局皮肤」换小兵/防御塔/野怪 | 下一批刷出的单位使用新皮肤 | 野怪/小兵走 minion 分支，需等单位刷新 |
 | `PageUp`/`PageDown` | 不用开菜单即可循环换肤 | 默认已开启；若卡顿或闪退，日志会有 `keydown SEH caught` |
 
-> **判定基准**：真机验证只看 `stack probe: FOUND` 与 `change_skin: writing base_skin.skin`。
+> **判定基准**：真机验证只看 `stack probe: FOUND`（含 `skinOff`）与
+> `change_skin: writing base_skin.skin`。
 > `self_hook SUCCEEDED` 不代表挂钩生效（要看 `FIRST CALL`），
 > `FIRST DRAW` 只说明菜单画出来了，都不等于换肤生效。
-> 完整判据表见 `docs/19-CharacterDataStack定位-根因与实现.md` 第七节。
 
 > **界面语言**：菜单内所有文字已中文化。窗口标题 `R3nzSkin`、
 > 页脚版权行、以及 ImGui 内部标识符保留英文，属有意为之。
@@ -149,9 +155,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "artifacts\_probe\retest_rea
 > 现在已改为由 `forceApply` 显式驱动，并在 GUI 的每个选择点与快捷换肤键上都补了调用。
 > 详见 `docs/05-问题与修复记录.md` 的 #14 条目。
 
-> **2026-12-06 修复（换肤一直不生效的根因）**：`CharacterDataStack` 是玩家对象的
-> **内联字段**（`player + 0x1C0`），不是指针。此前探测多解引用了一层，因此
-> 2081 个候选全部零命中。详见 `docs/19-CharacterDataStack定位-根因与实现.md`。
+> **2026-12-06 修复（换肤一直不生效的两个根因）**：
+> 1. `CharacterDataStack` 是玩家对象的**内联字段**，不是指针——此前探测多解了
+>    一层，2081 个候选全部零命中。真机实测 `fieldOff=0x35D8`、`baseSkinOff=0x88`。
+> 2. 探针测对之后，`SIG_PLAYER` 的 `imm32=0x1C0` 又把它**覆盖**回去了
+>    （`Search` 尾声与 wait loop 各覆盖一次）。现在实证偏移优先，`imm` 必须
+>    通过英雄名校验才能安装。
+>
+> 详见 `docs/19-CharacterDataStack定位-根因与实现.md` 与
+> `docs/20-真机首测-偏移覆盖与键位方向.md`。
 
 ---
 
