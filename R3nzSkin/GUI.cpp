@@ -15,13 +15,28 @@
 #include "heartbeat.hpp"
 #include "imgui/imgui.h"
 
+// 【2026-12-07 按用户要求】页脚显示本仓库信息。
+//
+// 三行分别是：仓库地址 / 版本与构建时间 / 上游署名。
+// 上游署名必须保留 —— 本项目是基于 R3nzTheCodeGOD/R3nzSkin 的二次开发，
+// 去掉原作者署名为不尊重原作者的署名权。
+//
+// 仓库地址来自 git remote：https://github.com/2094016541/R3nzSkin
 inline static void footer() noexcept
 {
 	using namespace std::string_literals;
 	static const auto buildText{ "构建时间: "s + __DATE__ + " - " + __TIME__ };
+
 	ImGui::Separator();
-	ImGui::textUnformattedCentered(buildText.c_str());
-	ImGui::textUnformattedCentered("Copyright (C) 2021-2024 R3nzTheCodeGOD");
+
+	// 第一行：本仓库地址（醒目位置，用户要求"最底下的信息换成我的仓库"）
+	ImGui::textUnformattedCentered("github.com/2094016541/R3nzSkin");
+
+	// 第二行：版本标识 + 构建时间
+	ImGui::textUnformattedCentered(("国服适配版  ·  " + buildText).c_str());
+
+	// 第三行：上游署名（基于 R3nzTheCodeGOD 的二次开发，保留）
+	ImGui::textUnformattedCentered("Based on R3nzTheCodeGOD/R3nzSkin  ·  GPL-3.0");
 }
 
 static void changeTurretSkin(const std::int32_t skinId, const std::int32_t team) noexcept

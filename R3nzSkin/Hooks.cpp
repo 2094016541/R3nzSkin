@@ -21,6 +21,10 @@
 
 LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+// 【2026-12-07】判断指针是否指向已提交且可读的内存（定义在文件末尾）。
+// 前置声明放在这里：render() 与多个 verify_* 都早于其定义就用到它。
+bool is_readable_pointer(const void* p, std::size_t need = 0x10) noexcept;
+
 // 【2026-12-06 删除】testFunc() 原本是 F7 触发的调试输出。
 //
 // 它没有任何判空：minions 为 nullptr 时 `minions->length` 立刻访问冲突；
@@ -463,6 +467,9 @@ namespace d3d_vtable {
 						"驻留在器锁里活模型归属者是否史诗数据从改了案就冒块都没目录原函新渲染链于启旧版禁"
 						"继续运行对象量变手请求要进给己和队发性由式驱减少入客户端；卡死扫描基址必填缺失什"
 						"么说明主组条现场命中哪效、多最那"
+						// 【2026-12-07】页脚新增文案用字。页脚文字不在皮肤表里，
+						// 自动收集覆盖不到，必须在这里显式补上，否则渲染成方块。
+						"国服适配版基于上游署名"
 					};
 
 					ImFontGlyphRangesBuilder builder;
@@ -627,9 +634,29 @@ namespace d3d_vtable {
 		//   L3: 以上都不成立                        —— 不下发，只画菜单
 		// 判据只用"指针是否可读"，绝不解引用可疑地址。
 		const bool listReady{ heroes && heroes->length > 0 && heroes->list };
-		const bool playerOk{ player != nullptr
-			&& cheatManager.memory->base != 0
-			&& reinterpret_cast<std::uintptr_t>(player) > cheatManager.memory->base };
+
+		// ================================================================
+		// 【2026-12-07 根因修复】playerOk 原来写的是
+		//     player > memory->base
+		// 这条判据假设"对局对象一定分配在模块镜像之上"。真机实测不成立：
+		//
+		//     player = 0x94E02010
+		//     base   = 0x140000000     （模块基址）
+		//     player < base            ->  playerOk 恒为 false
+		//
+		// 于是 inMatch 恒为 false，`if (inMatch)` 整段不执行，
+		// **Hooks::init() 一次都不会被调用**。而小兵/防御塔/野怪三类换肤
+		// 全部写在 init() 里 —— 这就是"英雄能换、小兵/塔/野怪不能换"的原因。
+		// 英雄走的是 GUI 的 change_skin 直连路径，绕过了 init()。
+		//
+		// 证据：pid=15052 那局日志里 `render: list probe ok=1` 有（该段在
+		// if (inMatch) 之外），但 `Hooks::init` 的任何一行都没有。
+		//
+		// 正确判据不该比较地址大小 —— 堆与镜像的相对位置因客户端而异。
+		// 应当验证"这个指针指向一块已提交、可读的内存"，这与
+		// verify_player_object() 里做的事一致，只是那里也用错了同一条比较。
+		// ================================================================
+		const bool playerOk{ is_readable_pointer(player) };
 
 		// heroList 有内容时优先（能给敌方/友方换肤）；否则只要有 player 就允许
 		// 下发"自己"的皮肤 —— 而"自己的皮肤"正是本次交付要验证的目标。
@@ -682,6 +709,24 @@ namespace d3d_vtable {
 			const std::uint32_t heroCount{ heroes ? static_cast<std::uint32_t>(heroes->length) : 0u };
 			const std::uint32_t minionCount{ minions ? static_cast<std::uint32_t>(minions->length) : 0u };
 
+			// 【2026-12-07 可观测性】把"为什么进不进 init"写出来。
+			//
+			// 真机日志（pid=15052）里 `Hooks::init` 的任何一行都没有出现，
+			// 而 `render: list probe ok=1` 有 —— 说明这段 `if (inMatch)` 没进。
+			// 但只靠"没日志"无法区分"没进"与"进了但提前 return"，
+			// 所以先把三个判据各自的值打出来，一次定位。
+			{
+				static bool logged{ false };
+				if (!logged) {
+					logged = true;
+					r3nz_hb::logv("render: inMatch", "v", inMatch ? 1 : 0);
+					r3nz_hb::logv("render: playerOk", "v", playerOk ? 1 : 0);
+					r3nz_hb::logv("render: listReady", "v", listReady ? 1 : 0);
+					r3nz_hb::logv("render: heroCount", "n", static_cast<long long>(heroCount));
+					r3nz_hb::logv("render: minionCount", "n", static_cast<long long>(minionCount));
+				}
+			}
+
 			// 【2026-12-04】这里用 hasPendingForceApply()（只读）而不是 consumeForceApply()。
 			// 原写法在这里 consume 一次，随后 init() 内部再 consume 一次，
 			// 第二次必然拿到 false —— 重下发永远不会发生。这正是本缺陷的第二层成因。
@@ -690,7 +735,16 @@ namespace d3d_vtable {
 				|| cheatManager.hooks->hasPendingForceApply()) {
 				lastHeroCount = heroCount;
 				lastMinionCount = minionCount;
+				r3nz_hb::log("render: calling init()");
 				cheatManager.hooks->init();
+			}
+		} else {
+			// inMatch 为 false 时也要留痕，否则"整段没跑"和"跑了但内部 return"
+			// 在日志上无法区分 —— 这个歧义已经让排查多花了一轮。
+			static bool logged{ false };
+			if (!logged) {
+				logged = true;
+				r3nz_hb::logv("render: inMatch false, init skipped (playerOk)", "v", playerOk ? 1 : 0);
 			}
 		}
 
@@ -1005,7 +1059,15 @@ static void changeModelForObject(const AIBaseCommon* obj, const char* model, con
 
 static void changeSkinForObject(const AIBaseCommon* obj, const std::int32_t skin) noexcept
 {
-	if (skin == -1 || !obj)
+	// 【2026-12-07 修复】负值一律视为"未选择"，不能写。
+	//
+	// 原来的判据只挡 skin == -1。但小兵皮肤索引是这样算的：
+	//     current_minion_skin_index * 2        （默认 -1）
+	//     current_minion_skin_index * 2 + 1
+	// 未选择时得到 -2 和 -1：-1 被挡住了，**-2 会漏过去**并被写进 base_skin.skin。
+	// 负的皮肤编号是非法值，写进去只会让游戏行为异常。
+	// 同理塔的 skinId * 2 也可能出现负值。
+	if (skin < 0 || !obj)
 		return;
 
 	// 【2026-12-05】同上：小兵/防御塔路径每帧都走这里，必须判空。
@@ -1013,12 +1075,23 @@ static void changeSkinForObject(const AIBaseCommon* obj, const std::int32_t skin
 	if (!stack)
 		return;
 
-	// 【2026-12-06】小兵/防御塔/野怪换肤**没有模型名**，无法走 push，
-	// 只能直接写 base_skin.skin。而 set_skin() 在 skin 偏移未测出时会拒绝写入
-	// （返回 0 地址）—— 这是安全行为，但也意味着这些功能在本客户端布局下
-	// 暂时不生效。这里记录一次，避免"改了没反应"又变成无证据的猜测。
+	// 【2026-12-07 修复】这里原来只写 base_skin.skin、不写 model 记录，
+	// 于是 update() 拿不到对应的 stack(vector) 条目 —— 与英雄换肤的差别就在这：
+	// 英雄走 change_skin()，它会 push(model, skin) 把记录一起更新。
+	//
+	// 小兵/防御塔/野怪**自己就有模型名**（Minion / Turret_OrderTurret 等），
+	// 不需要外部传入。用 obj->get_model_str() 读出来交给 push，
+	// 让 game 侧拿到"模型名 + skin"这一对完整信息，
+	// 与英雄路径走完全相同的机制。
 	if (stack->get_skin() != skin) {
 		stack->set_skin(skin);
+
+		if (const auto model{ obj->get_model_str() }; model && model[0]) {
+			// push 在国服 SIG_DATASTACK_PUSH 未命中时会静默返回，
+			// 但 set_skin 已经写了 base_skin.skin，所以两条路互补。
+			stack->push(model, skin);
+		}
+
 		stack->update(true);
 	}
 }
@@ -1030,7 +1103,14 @@ static AIBaseCommon* verify_player_object(AIBaseCommon* player, std::uintptr_t b
 {
 	if (!player)
 		return nullptr;
-	if (base == 0 || reinterpret_cast<std::uintptr_t>(player) <= base)
+
+	// 【2026-12-07 修复】原判据 `player <= base` 直接拒绝。
+	// 真机 player=0x94E02010 而 base=0x140000000，堆地址小于镜像基址，
+	// 于是每个玩家对象都被这条判据否掉 —— 与 render() 里 playerOk 是同一个错误。
+	// 改为"指针可读"这一与布局无关的检查；`base` 仅用于判断模块是否已解析。
+	if (base == 0)
+		return nullptr;
+	if (!is_readable_pointer(player, 0x40))
 		return nullptr;
 
 	// 【2026-12-05 崩溃修复】在任何解引用之前拒绝不可用的字段偏移。
@@ -1095,7 +1175,11 @@ static AIBaseCommon* verify_player_object(AIBaseCommon* player, std::uintptr_t b
 //       且 list 数组前 4 个指针可读。
 static bool verify_hero_list(ManagerTemplate<AIHero>* list, std::uintptr_t base) noexcept
 {
-	if (!list || base == 0 || reinterpret_cast<std::uintptr_t>(list) <= base)
+	// 【2026-12-07 修复】同 verify_player_object：不再用 `list <= base` 判有效性。
+	// 堆地址可以小于镜像基址，那条比较会把合法的 heroList 全部否掉。
+	if (!list || base == 0)
+		return false;
+	if (!is_readable_pointer(list, 0x18))
 		return false;
 
 	__try {
@@ -1108,7 +1192,7 @@ static bool verify_hero_list(ManagerTemplate<AIHero>* list, std::uintptr_t base)
 		const auto first{ list->list[0] };
 		if (!first)
 			return false;
-		if (reinterpret_cast<std::uintptr_t>(first) <= base)
+		if (!is_readable_pointer(first, 0x40))
 			return false;
 		const volatile std::uintptr_t v{ *reinterpret_cast<const std::uintptr_t*>(first) };
 		(void)v;
@@ -1118,6 +1202,7 @@ static bool verify_hero_list(ManagerTemplate<AIHero>* list, std::uintptr_t base)
 		return false;
 	}
 }
+
 
 void Hooks::init() noexcept
 {
@@ -1313,10 +1398,20 @@ void Hooks::init() noexcept
 			continue;
 
 		if (minion->isLaneMinion()) {
+			// 【2026-12-07 修正】小兵皮肤编号 = 索引 * 2（红蓝方 +1）。
+			//
+			// 索引默认是 -1（表示"默认/未选择"）。原写法直接算 *2 → -2，
+			// 是非法皮肤编号；现在把 -1 明确映射成 0（各阵营的默认小兵）。
+			//
+			// 为什么不是"跳过"：用户从某个皮肤切回「默认」时，
+			// 期望小兵外观恢复原样，而不是停在上一次的皮肤上。
+			const auto minionIdx{ cheatManager.config->current_minion_skin_index };
+			const auto baseSkin{ minionIdx < 0 ? 0 : minionIdx * 2 };
+
 			if (player && player->get_team() == 200)
-				changeSkinForObject(minion, cheatManager.config->current_minion_skin_index * 2 + 1);
+				changeSkinForObject(minion, baseSkin + 1);
 			else
-				changeSkinForObject(minion, cheatManager.config->current_minion_skin_index * 2);
+				changeSkinForObject(minion, baseSkin);
 			continue;
 		}
 
@@ -1434,3 +1529,23 @@ void Hooks::uninstall() noexcept
 
 	cheatManager.cheatState = false;
 }
+
+// 【2026-12-07】is_readable_pointer 的实现（声明在文件上方，见那里的说明）。
+bool is_readable_pointer(const void* p, std::size_t need) noexcept
+{
+	const auto addr{ reinterpret_cast<std::uintptr_t>(p) };
+	if (addr < 0x10000ull)
+		return false;
+
+	MEMORY_BASIC_INFORMATION mbi{};
+	if (::VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != sizeof(mbi))
+		return false;
+	if (mbi.State != MEM_COMMIT)
+		return false;
+	if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+		return false;
+
+	const auto end{ reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize };
+	return addr + need <= end;
+}
+

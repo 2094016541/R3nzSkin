@@ -137,11 +137,29 @@ namespace list_probe {
 			std::memcpy(out, str, limit);
 			out[limit] = 0;
 
-			// Turret models are named Turret_*; everything else that reaches here
-			// is either a champion or a minion/jungle model.
+			// 【2026-12-07 修复】分类必须按模型名精确判定，不能"剩下的都算小兵"。
+			//
+			// 事故：真机把场景对象列表误判成小兵列表 ——
+			//   list probe: INSTALLED MINIONLIST len=13 sample=TestCubeRender
+			// `TestCubeRender` 是训练模式假人，不是小兵。拿这个列表去换肤，
+			// 小兵当然不变，因为循环遍历的是完全不相干的对象。
+			//
+			// 分类规则：
+			//   Turret*  -> 塔
+			//   Minion*  -> 小兵
+			//   SRU_*    -> 野怪
+			//   其他     -> 交给调用方用皮肤表判英雄；若也不是英雄，就当未知对象丢弃
 			if (std::strncmp(out, "Turret", 6) == 0)
 				return 3;
-			return 2;   // refined to 1 (hero) by the caller via the skin table
+			if (std::strncmp(out, "Minion", 6) == 0)
+				return 2;
+			if (std::strncmp(out, "SRU_", 4) == 0)
+				return 2;
+
+			// 返回 2 让调用方继续走"查皮肤表细化成英雄"的路径。
+			// 若查表也失败，调用方会把 kind 保留为 2 —— 那里再判一次
+			// 是否真的是 Minion/SRU_，不是就丢弃。
+			return 2;
 		}
 		__except (EXCEPTION_EXECUTE_HANDLER) {
 			return 0;
@@ -329,6 +347,41 @@ bool Memory::probe_manager_lists(AIBaseCommon* player) noexcept
 					if (exact)
 						info.kind = 1;
 				}
+
+				// 【2026-12-07 修复】细化后仍是 kind=2 的，必须匹配小兵/野怪的
+				// 模型名前缀，否则丢弃。这是本轮"小兵换肤失效"的根因修复：
+				//
+				// 事故：真机把场景对象列表当成了小兵列表 ——
+				//   list probe: INSTALLED MINIONLIST len=13 sample=TestCubeRender
+				// `TestCubeRender` 是训练模式假人，不是小兵。换肤循环遍历的
+				// 全是无关对象，小兵当然不变。
+				//
+				// 为什么用前缀而不用虚表 isLaneMinion()：
+				//   虚表索引 0xEB 来自外服，国服 vtable 布局未必相同。
+				//   调错索引会跳到无效代码，SEH 不一定能救（跳转本身不产生异常，
+				//   是执行到坏指令后才崩）。相比之下前缀判定失败只是"少装一个列表"，
+				//   代价小得多。
+				//
+				// 前缀依据：LoL 的小兵模型名是 Minion_*（如 Minion_BlueMelee），
+				// 野怪是 SRU_*。这两个前缀在历次 list_probe 真机日志里都能看到
+				// SRU_ 的实例（SRU_FaeLightWardPad），Minion 由同一命名体系推得。
+				// 若真机上 Minion 前缀不成立，日志会出现
+				// `rejected unknown kind=2 sample=...`，届时按实际样本改这里即可 ——
+				// 日志已经把样本名打出来了，不需要再猜。
+				if (info.kind == 2) {
+					const bool isMinionModel{ std::strncmp(info.sample, "Minion", 6) == 0 };
+					const bool isJungleModel{ std::strncmp(info.sample, "SRU_", 4) == 0 };
+					if (!isMinionModel && !isJungleModel) {
+						static int skipped{ 0 };
+						if (++skipped <= 8) {
+							char sk[160]{};
+							wsprintfA(sk, "rejected unknown kind=2 sample=%s len=%ld",
+								info.sample, static_cast<long>(info.length));
+							r3nz_hb::log("list probe: candidate rejected", sk);
+						}
+						continue;
+					}
+				}
 			}
 
 			char detail[192]{};
@@ -396,5 +449,23 @@ bool Memory::probe_manager_lists(AIBaseCommon* player) noexcept
 		turretHits, static_cast<long>(bestTurret.length),
 		installed);
 	r3nz_hb::log("list probe: DONE", detail);
+
+	// 【2026-12-07】小兵/野怪列表没装上时必须明确告警。
+	//
+	// 这两个列表是小兵/防御塔/野怪换肤的唯一入口。装不上就意味着那三类换肤
+	// 一定不生效 —— 之前这条信息只在 DONE 行的 minions=0(0) 里，很容易被
+	// 当成"扫到了但数量为 0"。现在单独打一行，下一轮一看就知道该改哪里。
+	//
+	// 若这条出现，配合上面的 `candidate rejected sample=...` 就能定位：
+	// 是候选列表被判成"未知对象"（前缀不匹配），还是根本没找到候选列表。
+	if (bestMinion.length == 0) {
+		r3nz_hb::log("list probe: WARNING no minion/jungle list installed",
+			"minion skin will NOT work; check rejected sample names above");
+	}
+	if (bestTurret.length == 0) {
+		r3nz_hb::log("list probe: WARNING no turret list installed",
+			"turret skin will NOT work");
+	}
+
 	return installed > 0;
 }
