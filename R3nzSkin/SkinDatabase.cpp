@@ -212,6 +212,113 @@ void SkinDatabase::load() noexcept
 // 注意：这是**降级路径**，不是替代方案。特征码补齐后 load() 会走正常枚举，
 // 那份数据更完整（含中文皮肤名、炫彩、特殊形态）。
 // ---------------------------------------------------------------------------
+// 【2026-12-06 新增】收集皮肤表里所有会显示的字符，供字体字形集使用。
+//
+// 背景：字体范围原本是「常用简体 2500 字 + 一段手写界面用字」。皮肤名来自
+// Data Dragon（9287 条），大量用字不在常用字表内 —— 真机上「黑帮狂花」的
+// 「帮」渲染成了「？」，用户看到的正是「？？狂花」。
+//
+// 手写补字不可行（9287 条名字），所以从数据里自动收集。这里做 UTF-8 解码，
+// 把每个码点交给回调；调用方是 Hooks.cpp 的字体初始化，它转交给
+// ImFontGlyphRangesBuilder::AddText（该函数接受 UTF-8 字符串）或直接 AddChar。
+//
+// 解码必须是**严格**的：皮肤表是编译期常量、UTF-8 一定合法，但一旦哪天表里
+// 混入坏字节，宽松解码会产出垃圾码点，字形集里塞进无意义区间。
+// 所以遇到非法序列就跳过该字节，不猜测长度。
+// ---------------------------------------------------------------------------
+namespace {
+
+	// 把 UTF-8 串逐码点喂给 out。返回处理的码点个数（仅用于日志）。
+	int for_each_utf8_codepoint(const char* s, const std::function<void(unsigned int)>& out) noexcept
+	{
+		if (!s || !out)
+			return 0;
+
+		int count{ 0 };
+		const auto* p{ reinterpret_cast<const unsigned char*>(s) };
+
+		while (*p) {
+			unsigned int cp{ 0 };
+			int extra{ 0 };
+
+			if (*p < 0x80) {                     // 0xxxxxxx
+				cp = *p;
+				extra = 0;
+			} else if ((*p & 0xE0) == 0xC0) {    // 110xxxxx 10xxxxxx
+				cp = *p & 0x1F;
+				extra = 1;
+			} else if ((*p & 0xF0) == 0xE0) {    // 1110xxxx 2 continuations
+				cp = *p & 0x0F;
+				extra = 2;
+			} else if ((*p & 0xF8) == 0xF0) {    // 11110xxx 3 continuations
+				cp = *p & 0x07;
+				extra = 3;
+			} else {
+				++p;                              // 非法首字节：跳过
+				continue;
+			}
+
+			// 续字节必须都是 10xxxxxx，且不能越过串尾。
+			bool valid{ true };
+			for (int i{ 1 }; i <= extra; ++i) {
+				if ((p[i] & 0xC0) != 0x80) { valid = false; break; }
+				cp = (cp << 6) | (p[i] & 0x3F);
+			}
+			if (!valid) { ++p; continue; }
+
+			// 拒绝代理区与超出 Unicode 的码点：它们不可能有字形。
+			if (cp >= 0xD800 && cp <= 0xDFFF) { p += extra + 1; continue; }
+			if (cp > 0x10FFFF) { p += extra + 1; continue; }
+
+			out(cp);
+			++count;
+			p += extra + 1;
+		}
+
+		return count;
+	}
+
+} // namespace
+
+void SkinDatabase::collect_display_glyphs(const std::function<void(unsigned int)>& out) const noexcept
+{
+	int chars{ 0 };
+
+	// ---- 英雄：中文名 + 每一条皮肤名 ----
+	for (const auto& [hash, vec] : this->champions_skins) {
+		(void)hash;
+		for (const auto& info : vec) {
+			// model_name 是英文/ASCII，不需要进字形集。
+			chars += for_each_utf8_codepoint(info.skin_name.c_str(), out);
+			for (const auto& chroma : info.chroma_names)
+				chars += for_each_utf8_codepoint(chroma.c_str(), out);
+		}
+	}
+
+	// ---- 小兵 / 防御塔 / 野怪：这些名字是英文，但保留遍历以求完整 ----
+	for (const auto* name : this->minions_skins)
+		chars += for_each_utf8_codepoint(name, out);
+	for (const auto* name : this->turret_skins)
+		chars += for_each_utf8_codepoint(name, out);
+	for (const auto& mob : this->jungle_mobs_skins) {
+		chars += for_each_utf8_codepoint(mob.name, out);
+		for (const auto* skin : mob.skins)
+			chars += for_each_utf8_codepoint(skin, out);
+	}
+	for (const auto& [id, name] : this->wards_skins) {
+		(void)id;
+		chars += for_each_utf8_codepoint(name, out);
+	}
+
+	// ---- 特殊皮肤的形态名（卡特匕首、雷克顿头部等）----
+	for (const auto& sp : this->specialSkins)
+		for (const auto* gearName : sp.gears)
+			chars += for_each_utf8_codepoint(gearName, out);
+
+	r3nz_hb::logv("SkinDatabase::collect_display_glyphs", "codepoints", static_cast<long long>(chars));
+}
+
+// ---------------------------------------------------------------------------
 void SkinDatabase::load_builtin_fallback() noexcept
 {
 	struct entry_t { const char* model; std::int32_t skin; const char* name; };

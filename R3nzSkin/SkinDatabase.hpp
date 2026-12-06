@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <string>
 #include <utility>
@@ -41,6 +42,22 @@ public:
 	};
 
 	void load() noexcept;
+
+	// 【2026-12-06 新增】把皮肤表里所有会**显示**的字符填进 out。
+	//
+	// 为什么需要它：字体字形集原本是「常用简体 2500 字 + 一段手写的界面用字」。
+	// 皮肤名来自 Data Dragon（9287 条），里面大量用字不在常用字表里，
+	// 例如「黑帮狂花」的「帮」—— 真机上就渲染成了「？？狂花」。
+	//
+	// 手写补字永远补不全（9287 条名字 + 173 个英雄名），所以改成从数据里
+	// 自动收集：遍历 champions_skins 的 skin_name、英雄中文名、小兵/防御塔/
+	// 野怪/饰品名，把每个 UTF-8 码点交给 out。
+	//
+	// out 的接口刻意做成"接受一个码点"的回调，而不是直接返回 ImGui 类型 ——
+	// SkinDatabase 不应该依赖 ImGui，字体那侧在 Hooks.cpp 里接。
+	//
+	// 调用时机：必须在 load_generated_table() 之后（皮肤表已填充）。
+	void collect_display_glyphs(const std::function<void(unsigned int)>& out) const noexcept;
 
 	// 不依赖任何特征码的内置皮肤表（championManager / translateString 缺失时使用）。
 	void load_builtin_fallback() noexcept;
