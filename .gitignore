@@ -383,6 +383,24 @@ tools/dump_module/*.bin
 # `build.bat` writes its output here.
 /artifacts/
 
+# ===== 2026-12-06 清理规则（一次清理掉了 215 MB 才补上）=====
+# MSVC 中间产物：每个配置约 100 MB（.iobj 单个就有 15 MB），
+# 由 tools/proxy/build_proxy_full.bat 写进 artifacts/_probe/obj_full/。
+# 随时可重建，没有任何保留价值。
+/artifacts/_probe/obj_full/
+# MSBuild 的 per-project 中间目录（vcxproj 路径会在这里落 .obj/.tlog/.pdb）
+/R3nzSkin/R3nzSkin/
+# 探针的一次性输出（结果已在 docs/ 里成文，原始 txt 不必留）
+/artifacts/_probe/*.txt
+/artifacts/_probe/*.log
+/artifacts/_probe/*.json
+/artifacts/_probe/*.py
+/artifacts/_probe/*.cmd
+/artifacts/_probe/*.ps1
+# 一次性构建日志 / 加载测试输出
+/artifacts/_*.txt
+/artifacts/_*.log
+
 # Local editor / OS noise
 .vs/
 .vscode/
