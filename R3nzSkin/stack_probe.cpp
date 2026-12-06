@@ -344,24 +344,20 @@ namespace stack_probe {
 	// Derive skin / gear from the measured AString position.
 	//
 	// ===================================================================
-	// 【2026-12-06 真机日志揭示的关键事实】
+	// 【2026-12-06 20:04 真机日志：上一版的"搜索"策略已回退】
 	//
-	// 真机测出 strOff = 0x88。这个值直接否掉了 SDK 的整块布局假设：
-	// SDK 认为 base_skin（含 model 这个 AString）起始于 0x18，实测是 0x88。
-	// 而 SDK 还假设 skin 在 model 之后 0x20、gear 在之后 0x84。
+	// 上一版在 AString 之后搜 [0,200] 的 int32，真机搜出 0x14 并被写进
+	// skin 字段，结果写坏相邻内存，1 毫秒后 GUI 渲染 0xC0000005、
+	// 随后热键路径同样 0xC0000005。
 	//
-	// 真机日志里 FOUND 行的值是 skin=-1 gear=-1 —— 说明按 0x88+0x20 去读
-	// 读不出合法 skin。也就是说 "AString 起点 + 固定间距" 这个假设在本客户端
-	// 同样不成立。旧实现直接放弃（返回 -1），于是换肤永远没有写入点。
+	// 结论：**在未知布局里按数值范围搜索字段位置是不可行的**。
+	// 块内到处都有小整数，命中率极高而正确率极低，且错误的写入不会立刻报错，
+	// 只会让游戏在几百毫秒后崩 —— 这是最坏的一类缺陷。
 	//
-	// 现在的做法：**搜索**而不是假设。
-	//   在 model 的 AString 之后的一段范围内找 int32，取第一个落在
-	//   [0, 200] 的值作为 skin 候选。0..200 覆盖了所有真实皮肤编号
-	//   （最多的是 100+ 号的老皮肤），误命中概率极低，而且调用方
-	//   change_skin() 会先拿它做幂等比较、再写入 —— 写之前我们还会
-	//   在 verify 阶段用"写入后能否读回"来确认。
-	//
-	// gear 同理向后搜索，范围 [-1, 15]（-1 = 不用炫彩）。
+	// 现在只报告，不猜：
+	//   · strOff == 0x18（SDK 布局成立）-> 按声明的 +0x20 / +0x84 读
+	//   · 否则 skin/gear 一律置 -1，只用于日志展示
+	// 真正的偏移必须从指令层面取证（见文档 21）。
 	// ===================================================================
 	static void derive_ints(std::uintptr_t block, const hit_info& hit,
 		std::int32_t& skin, std::int32_t& gear) noexcept
@@ -371,33 +367,22 @@ namespace stack_probe {
 
 		if (hit.model_inline)
 			return;
-
-		// 搜索窗口：AString 起点之后 0x10 .. 0x180。
-		// 下界 0x10 = AString 自身大小（str/len/cap），不会命中自己；
-		// 上界 0x180 覆盖 SDK 声明的 0x84 并留足余量。
-		constexpr std::uint64_t kSearchFrom{ 0x10 };
-		constexpr std::uint64_t kSearchTo{ 0x180 };
+		if (hit.str_offset != 0x18)
+			return;              // 布局与 SDK 不同，不做任何猜测
 
 		__try {
 			const auto base{ block + hit.str_offset };
-			if (!readable(base + kSearchFrom, kSearchTo - kSearchFrom))
+			if (!readable(base + 0x20, 4))
 				return;
+			const auto s{ *reinterpret_cast<const std::int32_t*>(base + 0x20) };
+			if (s < 0 || s > 200)
+				return;
+			skin = s;
 
-			// skin：第一个落在 [0,200] 的 int32。
-			for (std::uint64_t off{ kSearchFrom }; off + 4 <= kSearchTo; off += 4) {
-				const auto v{ *reinterpret_cast<const std::int32_t*>(base + off) };
-				if (v >= 0 && v <= 200) {
-					skin = v;
-					// gear：从 skin 之后再找，范围 [-1,15]。
-					for (std::uint64_t goff{ off + 4 }; goff + 1 <= kSearchTo; ++goff) {
-						const auto g{ *reinterpret_cast<const std::int8_t*>(base + goff) };
-						if (g >= -1 && g <= 15) {
-							gear = g;
-							break;
-						}
-					}
-					return;
-				}
+			if (readable(base + 0x84, 1)) {
+				const auto g{ *reinterpret_cast<const std::int8_t*>(base + 0x84) };
+				if (g >= -1 && g <= 15)
+					gear = g;
 			}
 		}
 		__except (EXCEPTION_EXECUTE_HANDLER) {
@@ -408,33 +393,38 @@ namespace stack_probe {
 
 	// skin 字段相对 **AString 起点** 的偏移。
 	//
-	// derive_ints() 搜索出 skin 的位置后，把它的相对偏移记下来，供
-	// CharacterDataStack::skin_addr() 使用。这样读和写用的是同一个经过
-	// 搜索确认的位置，而不是各自按 SDK 的 0x20 推算。
+	// ===================================================================
+	// 【2026-12-06 20:04 真机日志：本函数上一版是错的，已回退】
 	//
-	// 为什么这是必需的：真机 strOff=0x88 已经证明 SDK 的整块布局假设不成立，
-	// 那么 "skin 在 model 之后 0x20" 同样不可信。若沿用 0x20，set_skin()
-	// 会往一个未证实的位置写 int32 —— 改坏相邻字段，游戏行为异常且无报错。
+	// 上一版在 AString 之后 [0x10, 0x180) 里搜索"第一个落在 [0,200] 的 int32"，
+	// 真机搜出 skinOff=0x14 并写入了 skin=1。紧接着：
+	//
+	//   20:04:42.697  change_skin: writing base_skin.skin  skinOff=0x14 skin=1
+	//   20:04:42.698  GUI menu build SEH caught  (1ms 后)
+	//   20:04:57.517  keydown SEH caught  code=0xC0000005
+	//
+	// 0x14 不是 skin 字段。AString 自身占 0x00..0x0F（str 8B + len 4B + cap 4B），
+	// 0x10 之后是块内的其他数据，那里恰好有个小整数。把 1 写进去破坏了相邻结构，
+	// 于是 GUI 渲染与热键路径双双访问冲突。
+	//
+	// 教训：在未知布局里"搜索一个数值范围"会命中无关数据，而写入错误的 4 字节
+	// 比不写危险得多 —— 它不会报错，只会让游戏在几百毫秒后崩。所以这里回退为
+	// **必须由 layout_verified() 放行**，否则返回 0，set_skin() 拒绝写入。
+	//
+	// 要让国服真正能换肤，需要的是**从指令层面**确定 skin 字段的偏移
+	// （与 SIG_PLAYER 那条 add 同源的证据），而不是扫描数值范围。见文档 21。
+	// ===================================================================
 	static std::uint64_t find_skin_offset(std::uintptr_t block, std::uint64_t strOff) noexcept
 	{
-		constexpr std::uint64_t kSearchFrom{ 0x10 };
-		constexpr std::uint64_t kSearchTo{ 0x180 };
-
-		__try {
-			const auto base{ block + strOff };
-			if (!readable(base + kSearchFrom, kSearchTo - kSearchFrom))
-				return 0;
-
-			for (std::uint64_t off{ kSearchFrom }; off + 4 <= kSearchTo; off += 4) {
-				const auto v{ *reinterpret_cast<const std::int32_t*>(base + off) };
-				if (v >= 0 && v <= 200)
-					return off;
-			}
-		}
-		__except (EXCEPTION_EXECUTE_HANDLER) {
+		// 只有 SDK 布局成立（strOff == 0x18）时，skin 在 AString 之后 0x20
+		// 才是有依据的 —— 那是 SDK/CharacterStackData.hpp 声明的排布。
+		// 实测 strOff=0x88 时整块布局与 SDK 不同，0x20 这个间距同样没有依据，
+		// 因此不提供任何猜测值。
+		if (strOff != 0x18)
 			return 0;
-		}
-		return 0;
+
+		(void)block;
+		return 0x20;
 	}
 
 	// Scan the player object for an INLINE CharacterDataStack block that holds a
@@ -493,6 +483,61 @@ namespace stack_probe {
 			r3nz_hb::log("stack probe: WARNING", "player object not readable");
 		}
 		return best;
+	}
+
+	// -------------------------------------------------------------------
+	// 【2026-12-06 新增】把块内容按 8 字节一行导出到心跳日志。
+	//
+	// 为什么必须有它：真机测出 fieldOff=0x35D8 / strOff=0x88 之后，我连续两轮
+	// 都只能**猜** skin 在什么位置（先猜 +0x20，再猜"搜索 [0,200]"），
+	// 第二次猜错还把内存写坏导致 0xC0000005。这是典型的"用猜测代替证据"。
+	//
+	// 现在把块的前 0x200 字节原样打出来。有了它就能直接看出：
+	//   · 0x88 处确实是 AString（3 个字段：指针 / 长度 / 容量）
+	//   · 0x88 之前和之后各是什么（vector 的 begin/end/cap？还是别的）
+	//   · 哪个 int32 是 skin、哪个 int8 是 gear
+	// 一次导出胜过十次推断。
+	//
+	// 只打一次（FOUND 时），不影响性能。每行 4 个 qword，共 0x200/8/4 = 16 行。
+	// -------------------------------------------------------------------
+	static void dump_block(std::uintptr_t block, std::uint64_t strOff) noexcept
+	{
+		constexpr std::uint64_t kBytes{ 0x200 };
+		if (!readable(block, kBytes))
+			return;
+
+		{
+			char head[128]{};
+			wsprintfA(head, "block=0x%I64X strOff=0x%I64X (row = 32 bytes)",
+				static_cast<unsigned long long>(block),
+				static_cast<unsigned long long>(strOff));
+			r3nz_hb::log("stack probe: BLOCK DUMP", head);
+		}
+
+		__try {
+			for (std::uint64_t row{ 0 }; row < kBytes; row += 0x20) {
+				char line[160]{};
+				int n{ 0 };
+
+				// 偏移前缀
+				n += wsprintfA(line + n, "+%03I64X |", static_cast<unsigned long long>(row));
+
+				// 4 个 qword
+				for (int i{ 0 }; i < 4; ++i) {
+					const auto v{ *reinterpret_cast<const std::uint64_t*>(block + row + i * 8) };
+					n += wsprintfA(line + n, " %016I64X", static_cast<unsigned long long>(v));
+				}
+
+				// 若这一行覆盖了 strOff，标出来，便于对照
+				if (strOff >= row && strOff < row + 0x20)
+					wsprintfA(line + n, "  <- strOff");
+
+				r3nz_hb::log("stack probe: BLOCK DUMP", line);
+			}
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER) {
+			r3nz_hb::log("stack probe: BLOCK DUMP aborted (SEH)");
+		}
 	}
 
 } // namespace stack_probe
@@ -660,6 +705,11 @@ bool Memory::probe_character_data_stack(AIBaseCommon* player) noexcept
 	this->stackOffsetProbe = h.field_offset;
 	this->baseSkinOffsetProbe = h.str_offset;
 	this->stackOffsetProbed = true;
+
+	// 导出块内容。这是"从猜测转为证据"的关键一步：
+	// 下一轮真机日志里就能直接看到 0x88 前后各字段的真实含义，
+	// 不需要再靠 reason 码和数值范围去反推。
+	stack_probe::dump_block(h.block, h.str_offset);
 
 	{
 		char detail[260]{};

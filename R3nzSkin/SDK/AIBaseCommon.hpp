@@ -47,10 +47,18 @@ public:
 		return off != 0 && off < kMaxFieldOffset;
 	}
 
-	// 【2026-12-06】base_skin 在 CharacterDataStack 块内的实测偏移。
+	// 【2026-12-06 命名修正】model 的 AString 在块内的实测偏移。
 	//
-	// SDK 的结构体假设它是 0x18（std::vector 占 24 字节）。探针不假设这一点，
-	// 而是在 block 内就地找到真实 AString 并记录位置。未测出时退回 0x18。
+	// 原名 base_skin_offset()，含义有歧义：它返回的是 base_skin.model 这个
+	// AString 的偏移，**不是** base_skin 的起始偏移。SDK 布局下 model 是
+	// base_skin 的第一个成员（偏移 0），两者数值恰好相同，所以 0x18 时混用
+	// 无害；但真机实测 0x88 时，"把 0x88 当 base_skin 起点再 +0x20 写 skin"
+	// 会写到 model 的 len/cap 上 —— 静默破坏，且无任何报错。
+	//
+	// 需要 base_skin 起始或 skin 字段的地方，都不能由这个值推导。
+	[[nodiscard]] static std::uint64_t model_a_string_offset() noexcept;
+
+	// 旧名保留（语义等同 model_a_string_offset()），避免一次性改动过多调用点。
 	[[nodiscard]] static std::uint64_t base_skin_offset() noexcept;
 
 	// 按实测偏移读出模型名字符串。

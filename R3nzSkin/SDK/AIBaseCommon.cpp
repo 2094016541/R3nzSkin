@@ -31,14 +31,28 @@
 // 下面的 base_skin_offset() 就是那个结论的唯一出口，所有字段访问都由它推导。
 // ===========================================================================
 
-// base_skin 在 block 内的实测偏移；未测出时用 SDK 的默认布局 0x18
-// （std::vector 在 MSVC x64 上是 24 字节）。
-std::uint64_t AIBaseCommon::base_skin_offset() noexcept
+// model 的 AString 在块内的实测偏移；未测出时用 SDK 的默认布局 0x18。
+//
+// 【2026-12-06 命名修正】这个函数原名 base_skin_offset()，是**有歧义且危险**的：
+// 它返回的其实是 `base_skin.model` 这个 AString 的偏移，不是 base_skin 的起始。
+// 两者在 SDK 布局里恰好相同（model 是 base_skin 的第一个成员，偏移 0），
+// 所以 0x18 时混用没问题；但真机实测 0x88 时，"把 0x88 当 base_skin 起点、
+// 再 +0x20 去写 skin"就会写到 model 的 len/cap 字段上，属于静默破坏。
+//
+// 现在改名为 model_a_string_offset()，语义单一：只表示 model.str 在哪。
+// 任何需要 base_skin 起始或 skin 字段的地方，都不能由它推导。
+std::uint64_t AIBaseCommon::model_a_string_offset() noexcept
 {
 	const auto off{ offsets::AIBaseCommon::CharacterDataStack_BaseSkin };
 	if (off != 0 && off < 0x1000ull)
 		return off;
-	return 0x18;
+	return 0x18;   // SDK/CharacterStackData.hpp 的默认布局
+}
+
+// 兼容旧调用点：语义等同于 model_a_string_offset()。
+std::uint64_t AIBaseCommon::base_skin_offset() noexcept
+{
+	return model_a_string_offset();
 }
 
 // 按实测偏移读模型名。独立成函数是因为 __try 不能与需要栈展开的 C++ 对象
@@ -50,7 +64,7 @@ const char* AIBaseCommon::get_model_str() const noexcept
 		return nullptr;
 
 	const auto block{ reinterpret_cast<std::uintptr_t>(this) + off };
-	const auto strField{ block + base_skin_offset() };
+	const auto strField{ block + model_a_string_offset() };
 
 	__try {
 		// AString = { const char* str; int32 length; int32 capacity; }
@@ -142,9 +156,15 @@ void AIBaseCommon::change_skin(const char* model, const std::int32_t skin) noexc
 
 	// M4: 幂等短路。调用方（Hooks::init）可能因列表长度变化而重复走到这里，
 	// 若当前皮肤已是目标值则什么都不做，避免无意义的内存写入。
+	//
+	// 【2026-12-06】这里原来直接读 stack->base_skin.skin —— 那是按 SDK 的
+	// 「base_skin 在 0x18」算的地址，真机 strOff=0x88 时读的是块内无关位置。
+	// 改走 get_skin()：它按实测偏移取址，且未测出时返回 -1（此时短路不成立，
+	// 继续往下走，由 set_skin() 自己决定能否写）。
 	{
 		const auto curModel{ this->get_model_str() };
-		if (stack->base_skin.skin == skin && curModel && model
+		const auto curSkin{ stack->get_skin() };
+		if (curSkin >= 0 && curSkin == skin && curModel && model
 			&& std::strcmp(curModel, model) == 0) {
 			return;
 		}
@@ -171,25 +191,61 @@ void AIBaseCommon::change_skin(const char* model, const std::int32_t skin) noexc
 	if (haveSkinId)
 		reinterpret_cast<xor_value<std::int32_t>*>(std::uintptr_t(this) + skinIdOff)->encrypt(skin);
 
-	// 这是换肤的实际写入点：base_skin.skin 是游戏渲染时读的皮肤序号，
-	// 随后的 update(true) 通知游戏重建材质。
-	stack->base_skin.skin = skin;
-
+	// ===================================================================
+	// 【2026-12-06 重要修正】换肤下发的两条路径，按可行性降级
+	//
+	// 路径 A（首选）：push(model, skin) —— 让游戏自己往 stack(vector) 里压一条
+	//   记录。这是外服原版最可靠的做法，而且**不需要我们知道块内布局**：
+	//   push 是游戏自己的函数，它按真实布局操作对象，我们只提供 this 和参数。
+	//
+	// 路径 B（兜底）：直接写 base_skin.skin —— 只有当我们**确定** base_skin
+	//   在块内的位置时才安全。注意：探针测出的 0x88 是 **model 这个 AString**
+	//   的偏移，不是 base_skin 的起始偏移。把 0x88 当 base_skin 用是错的，
+	//   会写到 model 的容量字段上去（0x88+8/0x88+0xC 是 len/cap）。
+	//   所以这条路径只在 layout_verified()（strOff==0x18，SDK 布局成立）
+	//   时才走，否则完全跳过。
+	//
+	// 之前两个问题叠加导致"写了但没效果"：
+	//   · layout_verified() 拦掉了 push（明明安全）
+	//   · 又用错误的基址写 base_skin.skin（明明不安全）
+	//   正好把安全的路堵死、把危险的路打开。
+	// ===================================================================
 	{
 		static bool once{ false };
 		if (!once) {
 			once = true;
-			char detail[220]{};
+			char detail[240]{};
 			wsprintfA(detail,
-				"stackOff=0x%I64X baseSkinOff=0x%I64X skinOff=0x%I64X skin=%ld model=%s",
+				"stackOff=0x%I64X aStringOff=0x%I64X skinOff=0x%I64X skin=%ld model=%s pushOk=%d",
 				static_cast<unsigned long long>(stackOff),
 				static_cast<unsigned long long>(base_skin_offset()),
 				static_cast<unsigned long long>(offsets::AIBaseCommon::CharacterDataStack_Skin),
-				static_cast<long>(skin), model ? model : "(null)");
-			r3nz_hb::log("change_skin: writing base_skin.skin", detail);
+				static_cast<long>(skin), model ? model : "(null)",
+				CharacterDataStack::layout_verified() ? 1 : 0);
+			r3nz_hb::log("change_skin: dispatch", detail);
 		}
 	}
 
+	// 路径 A：始终优先 push。model 为空时无法 push（需要模型名）。
+	bool pushed{ false };
+	if (model && model[0]) {
+		stack->push(model, skin);
+		pushed = true;
+	}
+
+	// 路径 B：仅在 SDK 布局成立时直接写 base_skin.skin。
+	// 这是 push 之外的一致性保障；布局不成立时写它等于写坏 model 的 AString。
+	if (CharacterDataStack::layout_verified())
+		stack->set_skin(skin);
+
 	if (!this->checkSpecialSkins(model, skin))
 		stack->update(true);
+
+	if (!pushed) {
+		static bool once{ false };
+		if (!once) {
+			once = true;
+			r3nz_hb::log("change_skin: no model name, push skipped (update only)");
+		}
+	}
 }

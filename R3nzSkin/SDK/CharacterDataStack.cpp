@@ -52,17 +52,19 @@ std::uint64_t CharacterDataStack::base_skin_offset() noexcept
 
 bool CharacterDataStack::layout_verified() noexcept
 {
-	// 只有测出来的偏移正好是 SDK 声称的 0x18 时，`stack` 这个 std::vector
-	// 成员的位置才是可信的。否则它的 clear()/push() 会操作错误的内存。
+	// 只有测出的 AString 偏移正好是 SDK 声称的 0x18 时，`stack` 这个
+	// std::vector 成员的位置才是可信的。
 	//
-	// 【注意】未测出时 offsets::AIBaseCommon::CharacterDataStack_BaseSkin == 0，
-	// 这里会返回 false。这是**故意的**：
-	//   · base_skin_offset() 在未测出时会退回 0x18，读写 skin/gear 仍然照常进行
-	//     （它们是单个 int32/int8，即便布局略有偏差，影响面也远小于 vector 操作）
-	//   · 但 vector 的 clear()/push() 会改 size/capacity/begin 三个指针，
-	//     布局错位时写坏的是堆管理数据，后果是后续崩溃且难以归因
-	// 所以在"没测出来"和"测出来不是 0x18"这两种情况下都不做 vector 操作，
-	// 换肤主路径（写 base_skin.skin + update(true)）不受影响。
+	// 【2026-12-06 语义澄清】这个判断管的是"**我们自己**能否直接按 SDK 布局
+	// 操作成员"，不是"游戏能否操作"。区别很重要：
+	//   · stack.clear() / stack.front()  —— 我们自己按声明布局读写 vector
+	//     -> 布局不符时必然错位，必须拦
+	//   · push() / update()              —— 游戏自己的函数，按真实布局工作
+	//     -> 只要 this 正确就安全，不该拦
+	// 上一版把 push 也拦掉了，正好堵死了唯一可靠的下发路径。
+	//
+	// 未测出时（== 0）同样返回 false：此时退回 0x18 只是给读模型名用的兜底，
+	// 不足以证明 vector 位置可信。
 	return offsets::AIBaseCommon::CharacterDataStack_BaseSkin == 0x18;
 }
 
@@ -215,13 +217,16 @@ void CharacterDataStack::push(const char* model, const std::int32_t skin) const 
 		return;
 	}
 
-	// push 会写 `this` 指向的 vector。只有在实测布局与 SDK 声明一致时
-	// `this` 才是真正的 CharacterDataStack 起始，否则这次调用会操作错位内存。
-	if (!layout_verified()) {
-		static bool once{ false };
-		if (!once) { once = true; r3nz_hb::log("CharacterDataStack::push SKIPPED: layout not verified"); }
-		return;
-	}
+	// 【2026-12-06 重要修正】这里**不再**用 layout_verified() 拦截。
+	//
+	// 之前的理由是"布局与 SDK 声明不符时，vector 的位置不可信"。那个理由对
+	// **我们自己直接操作 stack(stack.clear()/front())** 成立，但对 push 不成立：
+	// push 是游戏自己的函数，它按**自己的真实布局**去写这个对象的 vector，
+	// 不需要我们理解布局。我们只要把正确的 this（块起始地址）传进去即可。
+	//
+	// 真机 strOff=0x88 != 0x18，旧代码因此把 push 整个拦掉，结果
+	// base_skin.skin 写了、但 stack 里没有对应记录，update() 无事可做 ——
+	// 外观始终不变。这正是"写入成功却看不出变化"的直接原因。
 
 	static const auto _push{ reinterpret_cast<push_t>(base + off) };
 	_push(std::uintptr_t(this), model, skin, 0, false, false, false, false, true, false, -1, "\x00", 0, "\x00", 0, false, 1);

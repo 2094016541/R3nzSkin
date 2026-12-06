@@ -468,6 +468,32 @@ namespace d3d_vtable {
 					ImFontGlyphRangesBuilder builder;
 					builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
 					builder.AddText(uiChars);
+
+					// ==========================================================
+					// 【2026-12-06 乱码修复】把皮肤表里所有会显示的字补进字形集
+					//
+					// 事故：真机上「黑帮狂花 金克丝」显示成「？？狂花 金克丝」。
+					// 皮肤名来自 Data Dragon 9287 条，其中大量用字不在
+					// 「常用简体 2500 字」里（「帮」就不在），缺字形就渲染成「？」。
+					//
+					// 手写补字补不全 —— 9287 条名字 + 173 个英雄名，靠人肉列举必然漏。
+					// 现在从已经加载好的皮肤表里自动收集每个码点。
+					//
+					// 时序：init_imgui() 在 274 行已经调过 database->load()，
+					// 所以这里 champions_skins 已填充完毕（真机日志证实：
+					// load_generated_table entries n=9287 出现在字体初始化之前）。
+					// ==========================================================
+					if (cheatManager.database) {
+						cheatManager.database->collect_display_glyphs(
+							[&builder](unsigned int cp) noexcept {
+								// ImWchar 在 ImGui 默认配置下是 16 位：
+								// 基本多文种平面之外的码点无法表示，直接跳过，
+								// 否则会被截断成错误的字（比缺字更糟）。
+								if (cp <= 0xFFFFu)
+									builder.AddChar(static_cast<ImWchar>(cp));
+							});
+					}
+
 					static ImVector<ImWchar> ranges;
 					builder.BuildRanges(&ranges);
 
@@ -963,12 +989,17 @@ static void changeModelForObject(const AIBaseCommon* obj, const char* model, con
 
 	if (stack->get_skin() != skin) {
 		stack->set_skin(skin);
-		// stack 是 std::vector<CharacterStackData>，只有在实测布局与 SDK 声明
-		// 一致时它的位置才可信。不一致时 clear()/push() 会操作错位内存。
-		if (CharacterDataStack::layout_verified()) {
-			stack->stack.clear();
-			stack->push(model, skin);
-		}
+		// 【2026-12-06 修正】这里**不再**用 layout_verified() 拦 push。
+		//
+		// push 是游戏自己的函数，按真实布局操作对象，不需要我们理解布局；
+		// 只要 this（块起始）正确就行。真机 strOff=0x88 != 0x18，旧代码把
+		// push 拦掉，导致 base_skin.skin 写了但没有 stack 记录，
+		// update() 无事可做 —— 这就是"写入成功却看不出变化"的原因。
+		//
+		// 仍然拦的是直接操作 std::vector 成员的 stack.clear()：
+		// 那是**我们自己**按 SDK 假设去读写 vector，布局不符时必然错位。
+		// push 内部其实也会 clear/重建，但那由游戏代码完成，是安全的。
+		stack->push(model, skin);
 	}
 }
 
@@ -982,6 +1013,10 @@ static void changeSkinForObject(const AIBaseCommon* obj, const std::int32_t skin
 	if (!stack)
 		return;
 
+	// 【2026-12-06】小兵/防御塔/野怪换肤**没有模型名**，无法走 push，
+	// 只能直接写 base_skin.skin。而 set_skin() 在 skin 偏移未测出时会拒绝写入
+	// （返回 0 地址）—— 这是安全行为，但也意味着这些功能在本客户端布局下
+	// 暂时不生效。这里记录一次，避免"改了没反应"又变成无证据的猜测。
 	if (stack->get_skin() != skin) {
 		stack->set_skin(skin);
 		stack->update(true);
