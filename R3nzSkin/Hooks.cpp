@@ -41,58 +41,141 @@ static inline void testFunc() noexcept
 	}
 }
 
+// 【2026-12-05 闪退修复】快捷键的实际处理体。
+//
+// 真机事故：按 PageUp / PageDown / Insert 直接把对局打崩。
+// 原因：每个分支都无条件解引用
+//     player->get_character_data_stack()->base_skin...
+// 而该函数在字段偏移不可用时会返回 nullptr（本轮新增的守卫）；
+// 更早的版本则返回野指针。两条路都在窗口过程里踩空，
+// 而窗口过程没有异常出口 —— 异常一路传回游戏消息循环，对局直接断。
+//
+// 规则：
+//   · nullptr 一律当作"这一路不可用"，静默跳过，不猜
+//   · values 下标必须同时判上下界（原来只判了 >0，空表时取 -1 越界）
+static bool handle_hotkey_impl(WPARAM wParam) noexcept
+{
+	const auto player{ cheatManager.memory->localPlayer };
+
+	// Ctrl+5：切换形态（gear）。唯一不依赖 config 开关的按键。
+	if (wParam == 0x35) {
+		if (!(::GetAsyncKeyState(VK_LCONTROL) & 0x8000) || !player)
+			return true;
+
+		const auto stack{ player->get_character_data_stack() };
+		if (!stack)
+			return true;
+
+		const auto playerHash{ fnv::hash_runtime(stack->base_skin.model.str) };
+		if (const auto it{ std::ranges::find_if(cheatManager.database->specialSkins,
+			[&skin = stack->base_skin.skin, &ph = playerHash](const SkinDatabase::specialSkin& x) noexcept -> bool
+			{
+				return x.champHash == ph && (x.skinIdStart <= skin && x.skinIdEnd >= skin);
+			}) }; it != cheatManager.database->specialSkins.end())
+		{
+			if (it->gears.empty())
+				return true;
+			if (stack->base_skin.gear < static_cast<std::int8_t>(it->gears.size()) - 1)
+				++stack->base_skin.gear;
+			else
+				stack->base_skin.gear = static_cast<std::int8_t>(0);
+			stack->update(true);
+		}
+		return true;
+	}
+
+	// 快捷换肤：PageUp / PageDown。必须有 player 且 stack 可用才动。
+	if (cheatManager.config->quickSkinChange
+		&& (wParam == cheatManager.config->nextSkinKey.getKey()
+			|| wParam == cheatManager.config->previousSkinKey.getKey()))
+	{
+		if (!player)
+			return true;
+
+		const auto stack{ player->get_character_data_stack() };
+		if (!stack)
+			return true;
+
+		const auto& values{
+			cheatManager.database->champions_skins[fnv::hash_runtime(stack->base_skin.model.str)] };
+		if (values.empty())
+			return true;
+
+		const auto count{ static_cast<std::int32_t>(values.size()) };
+		const bool next{ wParam == cheatManager.config->nextSkinKey.getKey() };
+
+		if (next) {
+			if (++cheatManager.config->current_combo_skin_index > count)
+				cheatManager.config->current_combo_skin_index = count;
+		} else {
+			if (--cheatManager.config->current_combo_skin_index < 0)
+				cheatManager.config->current_combo_skin_index = 0;
+		}
+
+		const auto idx{ cheatManager.config->current_combo_skin_index };
+		if (idx > 0 && idx <= count)
+			player->change_skin(values[idx - 1].model_name, values[idx - 1].skin_id);
+
+		cheatManager.hooks->requestForceApply();
+		cheatManager.config->save();
+		return true;
+	}
+
+	if (wParam == VK_F7) {
+		testFunc();
+		return true;
+	}
+
+	return false;
+}
+
+// 【2026-12-06】WM_KEYDOWN 的统一入口：菜单开关 + 热键，全部在 SEH 内。
+//
+// 为什么菜单开关也要进来：关闭菜单会调 config->save()，它会读玩家的
+// model 名（见 Config.cpp 的修复）。即便那里已经判空，也不应该再依赖
+// "这条路径一定安全"这种假设 —— 窗口过程一旦漏出异常，游戏的消息循环
+// 就被打断，表现就是按一下 Insert 就掉线重连。
+//
+// 这个函数取代了原来分开的 handle_hotkey_seh / 裸调 save() 两条路：
+// 一条入口、一层保护，不会再出现"某条分支忘了包"的情况。
+static bool handle_keydown_impl(WPARAM wParam) noexcept
+{
+	if (wParam == cheatManager.config->menuKey.getKey()) {
+		cheatManager.gui->is_open = !cheatManager.gui->is_open;
+		if (!cheatManager.gui->is_open)
+			cheatManager.config->save();
+		return true;
+	}
+	return handle_hotkey_impl(wParam);
+}
+
+static void handle_keydown_seh(WPARAM wParam) noexcept
+{
+	__try {
+		handle_keydown_impl(wParam);
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		// 【2026-12-06】这里必须记录：出现即说明还有未清除的解引用点。
+		// 用 logv 而不是 log，让 code 直接可读（0xC0000005 即空指针/越界访问）。
+		static int count{ 0 };
+		if (++count <= 5) {
+			r3nz_hb::logv("keydown SEH caught", "code",
+				static_cast<long long>(::GetExceptionCode()));
+		}
+	}
+}
+
 static LRESULT WINAPI wndProc(const HWND window, const UINT msg, const WPARAM wParam, const LPARAM lParam) noexcept
 {
 	if (ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam))
 		return true;
 
 	if (msg == WM_KEYDOWN) {
-		if (wParam == cheatManager.config->menuKey.getKey()) {
-			cheatManager.gui->is_open = !cheatManager.gui->is_open;
-			if (!cheatManager.gui->is_open)
-				cheatManager.config->save();
-		} else if (wParam == 0x35) {
-			const auto player{ cheatManager.memory->localPlayer };
-			if (const auto player{ cheatManager.memory->localPlayer }; (::GetAsyncKeyState(VK_LCONTROL) & 0x8000) && player) {
-				const auto playerHash{ fnv::hash_runtime(player->get_character_data_stack()->base_skin.model.str) };
-				if (const auto it{ std::ranges::find_if(cheatManager.database->specialSkins,
-				    [&skin = player->get_character_data_stack()->base_skin.skin, &ph = playerHash](const SkinDatabase::specialSkin& x) noexcept -> bool
-				    {
-						return x.champHash == ph && (x.skinIdStart <= skin && x.skinIdEnd >= skin);
-				    })}; it != cheatManager.database->specialSkins.end())
-				{
-					const auto stack{ player->get_character_data_stack() };
-					if (stack->base_skin.gear < static_cast<std::int8_t>(it->gears.size()) - 1)
-						++stack->base_skin.gear;
-					else
-						stack->base_skin.gear = static_cast<std::int8_t>(0);
-
-					stack->update(true);
-				}
-			}
-		} else if (wParam == cheatManager.config->nextSkinKey.getKey() && cheatManager.config->quickSkinChange) {
-			if (const auto player{ cheatManager.memory->localPlayer }; player) {
-				const auto& values{ cheatManager.database->champions_skins[fnv::hash_runtime(player->get_character_data_stack()->base_skin.model.str)] };
-				if (++cheatManager.config->current_combo_skin_index > static_cast<std::int32_t>(values.size()))
-					cheatManager.config->current_combo_skin_index = static_cast<std::int32_t>(values.size());
-				if (cheatManager.config->current_combo_skin_index > 0)
-					player->change_skin(values[cheatManager.config->current_combo_skin_index - 1].model_name, values[cheatManager.config->current_combo_skin_index - 1].skin_id);
-				cheatManager.hooks->requestForceApply();   // 2026-12-04: 快捷换肤也要让 init() 重跑
-				cheatManager.config->save();
-			}
-		} else if (wParam == cheatManager.config->previousSkinKey.getKey() && cheatManager.config->quickSkinChange) {
-			if (const auto player{ cheatManager.memory->localPlayer }; player) {
-				const auto& values{ cheatManager.database->champions_skins[fnv::hash_runtime(player->get_character_data_stack()->base_skin.model.str)] };
-				if (--cheatManager.config->current_combo_skin_index > 0)
-					player->change_skin(values[cheatManager.config->current_combo_skin_index - 1].model_name, values[cheatManager.config->current_combo_skin_index - 1].skin_id);
-				else
-					cheatManager.config->current_combo_skin_index = 1;
-				cheatManager.hooks->requestForceApply();   // 2026-12-04
-				cheatManager.config->save();
-			}
-		} else if (wParam == VK_F7) {
-			testFunc();
-		}
+		// 【2026-12-06 闪退修复】菜单开关原来刻意放在 SEH 之外（"不碰游戏内存"），
+		// 但关闭菜单时会调 config->save()，而 save() 会读 player 的 model 名。
+		// 字段偏移不可用时那是空指针解引用 —— 具体见 Config.cpp 的修复。
+		// 为了不再依赖"这条路径很安全"这种假设，整个 WM_KEYDOWN 分支统一保护。
+		handle_keydown_seh(wParam);
 	}
 
 	return ::CallWindowProc(originalWndProc, window, msg, wParam, lParam);
@@ -151,17 +234,26 @@ namespace d3d_vtable {
 	// 任何 throw（std::out_of_range / bad_alloc）在里面都会直接 std::terminate。
 	// 受控宿主实测"自检窗口已提交"之后无 FIRST DRAW 且无 SEH 记录，
 	// 正是走到了这条路径。SEH 抓不到 C++ 异常，反之亦然，两种都要覆盖。
+	// 【2026-12-06 可观测性修复】原来只记第一次（once 标志）。
+	//
+	// 后果：真机上 SEH 每帧都在触发（每帧一次异常分发 = 明显卡顿），
+	// 但日志里只有一行，看起来像"偶发一次"。这个假象直接误导了上一轮排查。
+	//
+	// 现在：前 5 次带序号逐条记录，之后每 600 次再记一次，既能看出
+	// "是每帧都在崩"（计数快速上涨）还是"偶发"，又不会把日志写爆。
 	static void build_menu_seh() noexcept
 	{
 		__try {
 			build_menu_cxx();
 		}
 		__except (EXCEPTION_EXECUTE_HANDLER) {
-			static bool once{ false };
-			if (!once) {
-				once = true;
-				r3nz_hb::logv("GUI menu build SEH caught", "code",
-					static_cast<long long>(::GetExceptionCode()));
+			static int count{ 0 };
+			++count;
+			if (count <= 5 || (count % 600) == 0) {
+				char detail[96]{};
+				wsprintfA(detail, "code=%lld n=%d",
+					static_cast<long long>(::GetExceptionCode()), count);
+				r3nz_hb::log("GUI menu build SEH caught", detail);
 			}
 		}
 	}
@@ -527,6 +619,18 @@ namespace d3d_vtable {
 		const bool inMatch{ playerOk };
 
 		// ---- 第一层：换肤下发（需要 GameClient + 英雄/小兵列表）----
+		//
+		// 【2026-12-05】偏移探针必须在这里跑，而不是只挂在 init() 里。
+		// init() 只有在"对象数量变化或 forceApply"时才被调用，而国服上
+		// SIG_CHARDATASTACK 给出的是绝对地址，第一次进 init() 就已经被守卫拒绝。
+		// 放到 render() 里，只要 player 一出现就会测一次，不依赖任何调用顺序。
+		if (player && !cheatManager.memory->stackOffsetProbed) {
+			const auto ok{ cheatManager.memory->probe_character_data_stack(player) };
+			r3nz_hb::logv("render: stack offset probe", "ok", ok ? 1 : 0);
+			r3nz_hb::logv("render: stack offset final", "off",
+				static_cast<long long>(offsets::AIBaseCommon::CharacterDataStack));
+		}
+
 		if (inMatch) {
 			// M4: 旧实现每帧都调 init()，对每个 hero/minion 反复下发同一皮肤，
 			// 产生大量重复的内存写入（可被观测的写入热点）。
@@ -837,10 +941,15 @@ namespace d3d_vtable {
 
 static void changeModelForObject(const AIBaseCommon* obj, const char* model, const std::int32_t skin) noexcept
 {
-	if (skin == -1)
+	if (skin == -1 || !obj)
 		return;
 
-	if (const auto stack{ obj->get_character_data_stack() }; stack->base_skin.skin != skin) {
+	// 【2026-12-05】stack 可能为 nullptr（字段偏移不可用），必须判空后再解引用。
+	const auto stack{ obj->get_character_data_stack() };
+	if (!stack)
+		return;
+
+	if (stack->base_skin.skin != skin) {
 		stack->base_skin.skin = skin;
 		stack->stack.clear();
 		stack->push(model, skin);
@@ -849,10 +958,15 @@ static void changeModelForObject(const AIBaseCommon* obj, const char* model, con
 
 static void changeSkinForObject(const AIBaseCommon* obj, const std::int32_t skin) noexcept
 {
-	if (skin == -1)
+	if (skin == -1 || !obj)
 		return;
 
-	if (const auto stack{ obj->get_character_data_stack() }; stack->base_skin.skin != skin) {
+	// 【2026-12-05】同上：小兵/防御塔路径每帧都走这里，必须判空。
+	const auto stack{ obj->get_character_data_stack() };
+	if (!stack)
+		return;
+
+	if (stack->base_skin.skin != skin) {
 		stack->base_skin.skin = skin;
 		stack->update(true);
 	}
@@ -867,6 +981,24 @@ static AIBaseCommon* verify_player_object(AIBaseCommon* player, std::uintptr_t b
 		return nullptr;
 	if (base == 0 || reinterpret_cast<std::uintptr_t>(player) <= base)
 		return nullptr;
+
+	// 【2026-12-05 崩溃修复】在任何解引用之前拒绝不可用的字段偏移。
+	//
+	// 真机事故：SIG_CHARDATASTACK 命中的是栈上局部变量的 lea，被当成 RVA 存进
+	// offsets::AIBaseCommon::CharacterDataStack（= 0x1402D0F1A）。旧代码在这里
+	// 解引用 player+5.4GB，SEH 兜住了，但**每帧一次**，代价是明显卡顿，最终把
+	// ImGui 帧状态搞坏导致游戏闪退重连。
+	//
+	// 提前拒绝的收益：一次判断代替每帧一次异常分发。
+	if (!AIBaseCommon::stack_offset_usable()) {
+		static bool once{ false };
+		if (!once) {
+			once = true;
+			r3nz_hb::logv("verify_player_object: stack offset unusable",
+				"off", static_cast<long long>(offsets::AIBaseCommon::CharacterDataStack));
+		}
+		return nullptr;
+	}
 
 	__try {
 		const auto stack{ player->get_character_data_stack() };
@@ -977,6 +1109,24 @@ void Hooks::init() noexcept
 	// 可能选错。若它是野指针，下面 player->get_character_data_stack() 会踩空，
 	// 而这段跑在 Present 回调里 —— 直接崩游戏。
 	// 校验逻辑在 verify_player_object()（独立函数，SEH 限制见其注释）。
+	// 【2026-12-05 崩溃修复 + 功能恢复】
+	// 在做任何实证校验之前，先在进程内测出 CharacterDataStack 的字段偏移。
+	//
+	// 为什么必须在 verify_player_object 之前：后面的每个校验与每次换肤都依赖
+	// player + offsets::AIBaseCommon::CharacterDataStack。国服这条特征码命中的
+	// 是栈上局部变量的 lea（得到 0x1402D0F1A 这种绝对地址），必须先换成实测值，
+	// 否则整条链要么踩野指针，要么被守卫全部拒绝（表现为"换肤完全不生效"）。
+	{
+		static bool probedOnce{ false };
+		if (!probedOnce && rawPlayer) {
+			probedOnce = true;
+			const auto ok{ cheatManager.memory->probe_character_data_stack(rawPlayer) };
+			r3nz_hb::logv("Hooks::init stack offset probe", "ok", ok ? 1 : 0);
+			r3nz_hb::logv("Hooks::init stack offset final", "off",
+				static_cast<long long>(offsets::AIBaseCommon::CharacterDataStack));
+		}
+	}
+
 	const auto verified{ verify_player_object(rawPlayer, cheatManager.memory->base) };
 
 	{
@@ -1001,7 +1151,14 @@ void Hooks::init() noexcept
 	// change_skin / get_character_data_stack / get_team。
 	const auto player{ verified };
 
-	static const auto playerHash{ player ? fnv::hash_runtime(player->get_character_data_stack()->base_skin.model.str) : 0u };
+	// 【2026-12-06 崩溃修复】verified 只证明 player 指针及其 model 可读，
+	// 但下面所有下发仍然会反复调 get_character_data_stack()。该函数在字段
+	// 偏移不可用时返回 nullptr，原实现在这里直接链式解引用 -> 空指针。
+	// 入口处取一次，判空后全局复用。
+	const auto playerStack{ player ? player->get_character_data_stack() : nullptr };
+
+	static const auto playerHash{
+		playerStack ? fnv::hash_runtime(playerStack->base_skin.model.str) : 0u };
 
 	// 【2026-12-04 修复】原实现是 std::call_once(change_skins, ...)，
 	// 这意味着"给自己和队友/敌人下发皮肤"这段逻辑在整个进程生命周期里**只会执行一次**。
@@ -1024,9 +1181,9 @@ void Hooks::init() noexcept
 	if (cheatManager.hooks->consumeForceApply()) {
 		r3nz_hb::logv("Hooks::init forceApply idx", "v", cheatManager.config->current_combo_skin_index);
 
-		if (player) {
+		if (player && playerStack) {
 			if (cheatManager.config->current_combo_skin_index > 0) {
-				const auto& values{ cheatManager.database->champions_skins[fnv::hash_runtime(player->get_character_data_stack()->base_skin.model.str)] };
+				const auto& values{ cheatManager.database->champions_skins[fnv::hash_runtime(playerStack->base_skin.model.str)] };
 				const auto idx{ cheatManager.config->current_combo_skin_index - 1 };
 				if (idx >= 0 && static_cast<std::size_t>(idx) < values.size()) {
 					r3nz_hb::log("Hooks::init -> player->change_skin (self)");
@@ -1047,7 +1204,12 @@ void Hooks::init() noexcept
 			if (!hero || hero == player)
 				continue;
 
-			const auto champion_name_hash{ fnv::hash_runtime(hero->get_character_data_stack()->base_skin.model.str) };
+			// 【2026-12-06】每个 hero 的 stack 单独取、单独判空。
+			const auto heroStack{ hero->get_character_data_stack() };
+			if (!heroStack)
+				continue;
+
+			const auto champion_name_hash{ fnv::hash_runtime(heroStack->base_skin.model.str) };
 			if (champion_name_hash == FNV("PracticeTool_TargetDummy"))
 				continue;
 
@@ -1059,7 +1221,11 @@ void Hooks::init() noexcept
 
 			if (config_entry->second > 0) {
 				const auto& values = cheatManager.database->champions_skins[champion_name_hash];
-				hero->change_skin(values[config_entry->second - 1].model_name, values[config_entry->second - 1].skin_id);
+				// 【2026-12-06】补下标上界校验：config 里的序号可能大于表长
+				// （换过版本、或表里该英雄条目变少），原实现直接 -1 取值越界。
+				const auto idx{ config_entry->second - 1 };
+				if (idx >= 0 && static_cast<std::size_t>(idx) < values.size())
+					hero->change_skin(values[idx].model_name, values[idx].skin_id);
 			}
 		}
 	}
@@ -1070,14 +1236,19 @@ void Hooks::init() noexcept
 		const auto hero{ heroes->list[i] };
 		if (!hero)
 			continue;
-		if (!hero->get_character_data_stack()->stack.empty()) {
+
+		const auto heroStack{ hero->get_character_data_stack() };
+		if (!heroStack)
+			continue;
+
+		if (!heroStack->stack.empty()) {
 			// Viego transforms into another champion as 2nd form, our own skin's id may not match for every champion. (same problem exists in sylas) 
-			if (const auto championName{ fnv::hash_runtime(hero->get_character_data_stack()->base_skin.model.str) }; championName == FNV("Viego") || championName == FNV("Sylas"))
+			if (const auto championName{ fnv::hash_runtime(heroStack->base_skin.model.str) }; championName == FNV("Viego") || championName == FNV("Sylas"))
 				continue;
 
-			if (auto& stack{ hero->get_character_data_stack()->stack.front() }; stack.skin != hero->get_character_data_stack()->base_skin.skin) {
-				stack.skin = hero->get_character_data_stack()->base_skin.skin;
-				hero->get_character_data_stack()->update(true);
+			if (auto& stack{ heroStack->stack.front() }; stack.skin != heroStack->base_skin.skin) {
+				stack.skin = heroStack->base_skin.skin;
+				heroStack->update(true);
 			}
 		}
 	}
@@ -1097,20 +1268,29 @@ void Hooks::init() noexcept
 			continue;
 		}
 
-		const auto hash{ fnv::hash_runtime(minion->get_character_data_stack()->base_skin.model.str) };
+		const auto minionStack{ minion->get_character_data_stack() };
+		if (!minionStack)
+			continue;
+
+		const auto hash{ fnv::hash_runtime(minionStack->base_skin.model.str) };
 
 		if (const auto owner{ minion->getGoldRedirectTarget() }; owner) {
+			// 【2026-12-06】owner 的 stack 同样要判空。
+			const auto ownerStack{ owner->get_character_data_stack() };
+			if (!ownerStack)
+				continue;
+
 			if (hash == FNV("JammerDevice") || hash == FNV("SightWard") || hash == FNV("YellowTrinket") || hash == FNV("VisionWard") || hash == FNV("BlueTrinket") || hash == FNV("TestCubeRender10Vision")) {
 				if (!player || owner == player) {
 					if (hash == FNV("TestCubeRender10Vision") && playerHash == FNV("Yone"))
-						changeModelForObject(minion, "Yone", owner->get_character_data_stack()->base_skin.skin);
+						changeModelForObject(minion, "Yone", ownerStack->base_skin.skin);
 					else if (hash == FNV("TestCubeRender10Vision"))
 						changeSkinForObject(minion, 0);
 					else
 						changeSkinForObject(minion, cheatManager.config->current_ward_skin_index);
 				}
 			} else if (hash != FNV("SRU_Jungle_Companions") && hash != FNV("DominationScout"))
-				changeSkinForObject(minion, owner->get_character_data_stack()->base_skin.skin);
+				changeSkinForObject(minion, ownerStack->base_skin.skin);
 			continue;
 		}
 
@@ -1120,8 +1300,12 @@ void Hooks::init() noexcept
 		}
 
 		// Just LocalPlayer
-		if ((hash == FNV("NunuSnowball") && playerHash == FNV("Nunu")) || (hash == FNV("KindredWolf") && playerHash == FNV("Kindred")) || (hash == FNV("QuinnValor") && playerHash == FNV("Quinn")))
-			changeSkinForObject(minion, player->get_character_data_stack()->base_skin.skin);
+		// 【2026-12-06】playerStack 可能为空（字段偏移不可用），必须判空。
+		if (playerStack
+			&& ((hash == FNV("NunuSnowball") && playerHash == FNV("Nunu"))
+				|| (hash == FNV("KindredWolf") && playerHash == FNV("Kindred"))
+				|| (hash == FNV("QuinnValor") && playerHash == FNV("Quinn"))))
+			changeSkinForObject(minion, playerStack->base_skin.skin);
 	}
 }
 

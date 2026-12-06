@@ -1,0 +1,161 @@
+# report_logs.ps1 -- print only what was appended to the R3nzSkin logs since log_mark.ps1.
+#
+# Usage (run from the repo root):
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\report_logs.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\report_logs.ps1 -Key
+#
+# ---------------------------------------------------------------------------
+# HISTORY: three bugs fixed here. All three were in THIS script, not in the DLL.
+#
+#   1. The snapshot was written with a UTF-8 BOM and read back with
+#      Get-Content -Raw -Encoding UTF8. Under Windows PowerShell 5.1 the BOM
+#      survived, ConvertFrom-Json then returned one string, and no log was read.
+#
+#   2. After removing the BOM, ConvertFrom-Json collapsed the JSON array into a
+#      single object whose `path` was ALL paths joined by spaces, so every
+#      Test-Path failed and the verdict stayed all-False while the DLL was fine.
+#
+#   3. The verdict used [bool]($all -match $pat) on an array: -match on an array
+#      returns matching elements and [bool] of a multi-element array is always
+#      True, so one match could mask a missing one.
+#
+# Therefore this version does NOT parse JSON at all. The snapshot is a flat,
+# line-oriented list written by log_mark.ps1, and it is read line by line.
+# That removes the whole class of ConvertFrom-Json surprises.
+#
+# Reads with explicit UTF8 decoding: the DLL writes UTF-8, and a default
+# Get-Content under a zh-CN console code page turns Chinese into mojibake.
+# ASCII only in this file.
+
+[CmdletBinding()]
+param(
+    [switch]$Key,
+    [string]$Snap
+)
+
+$ErrorActionPreference = 'SilentlyContinue'
+
+if (-not $Snap) {
+    $Snap = Join-Path (Get-Location) 'artifacts\_logsnap.txt'
+}
+
+if (-not (Test-Path -LiteralPath $Snap)) {
+    Write-Host "no snapshot at $Snap"
+    Write-Host ''
+    Write-Host "run this from the repo root BEFORE launching the game:"
+    Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\log_mark.ps1"
+    exit 1
+}
+
+# --- read snapshot: "LEN<TAB>PATH" per line -------------------------------
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$snapLines = [System.IO.File]::ReadAllLines($Snap, $utf8)
+
+$entries = @()
+foreach ($ln in $snapLines) {
+    if (-not $ln) { continue }
+    if ($ln.StartsWith('#')) { continue }
+    $tab = $ln.IndexOf("`t")
+    if ($tab -lt 1) { continue }
+    $lenStr = $ln.Substring(0, $tab)
+    $path = $ln.Substring($tab + 1)
+    $len = 0
+    if (-not [int64]::TryParse($lenStr, [ref]$len)) { continue }
+    if (-not $path) { continue }
+    $entries += [pscustomobject]@{ len = $len; path = $path }
+}
+
+if ($entries.Count -eq 0) {
+    Write-Host "snapshot has no usable entries: $Snap"
+    exit 1
+}
+
+$keyPattern = 'FIRST CALL|FIRST DRAW|self_hook|Hooks::install|Hooks::init|SIG_PLAYER|playerVerified|reachability|shape fallback|SEH caught|GUI menu build|load_generated_table|DllAttach|StartWorker|stack probe|hotkey|wait loop|refresh_'
+
+$totalNew = 0
+$filesRead = 0
+
+foreach ($e in $entries) {
+    if (-not (Test-Path -LiteralPath $e.path)) { continue }
+
+    $filesRead++
+
+    $fs = [System.IO.File]::Open($e.path, [System.IO.FileMode]::Open,
+                                  [System.IO.FileAccess]::Read,
+                                  [System.IO.FileShare]::ReadWrite)
+    $len = $fs.Length
+    $from = [int64]$e.len
+    if ($from -lt 0) { $from = 0 }              # did not exist when marked
+    if ($len -lt $from) { $from = 0 }           # rotated / truncated -> take all
+    if ($len -eq $from) { $fs.Close(); continue }
+
+    [void]$fs.Seek($from, [System.IO.SeekOrigin]::Begin)
+    $buf = New-Object byte[] ($len - $from)
+    [void]$fs.Read($buf, 0, $buf.Length)
+    $fs.Close()
+
+    $text = $utf8.GetString($buf)
+    $lines = @($text -split "`r`n|`n" | Where-Object { $_ -ne '' })
+
+    if ($Key) { $lines = @($lines | Where-Object { $_ -match $keyPattern }) }
+
+    Write-Host ''
+    Write-Host ('=' * 78)
+    Write-Host ("FILE  {0}" -f $e.path)
+    Write-Host ("NEW   {0} bytes from offset {1} (now {2})   lines {3}" -f ($len - $from), $from, $len, $lines.Count)
+    Write-Host ('=' * 78)
+    if ($lines.Count -eq 0) { Write-Host '(nothing new)' }
+    else { $lines | ForEach-Object { Write-Host $_ } }
+    $totalNew += $lines.Count
+}
+
+# --- verdict: scan every candidate file in full, line by line -------------
+#
+# Whole-file scan on purpose: a run may have started before the snapshot was
+# taken, so "new lines" is not the right basis for a pass/fail verdict.
+$allLines = New-Object System.Collections.Generic.List[string]
+foreach ($e in $entries) {
+    if (-not (Test-Path -LiteralPath $e.path)) { continue }
+    $txt = [System.IO.File]::ReadAllText($e.path, $utf8)
+    foreach ($ln in ($txt -split "`r`n|`n")) {
+        if ($ln -ne '') { $allLines.Add($ln) }
+    }
+}
+
+function Has([string]$pat) {
+    foreach ($ln in $allLines) {
+        if ($ln -match $pat) { return $true }
+    }
+    return $false
+}
+
+Write-Host ''
+Write-Host ('-' * 78)
+Write-Host ("VERDICT   (files read: {0}, total lines: {1})" -f $filesRead, $allLines.Count)
+Write-Host ('-' * 78)
+
+if ($filesRead -eq 0) {
+    Write-Host "WARNING: no snapshot entry pointed at an existing file."
+    Write-Host "         Either the DLL never ran, or TEMP was redirected."
+    Write-Host "         Re-run log_mark.ps1 right before launching the game."
+}
+
+Write-Host ("new lines since mark         : {0}" -f $totalNew)
+Write-Host ("deployed DLL ran (heartbeat) : {0}" -f (Has 'DllAttach enter|StartWorker'))
+Write-Host ("Present hook FIRST CALL      : {0}" -f (Has 'FIRST CALL'))
+Write-Host ("menu FIRST DRAW              : {0}" -f (Has 'FIRST DRAW'))
+Write-Host ("skin table loaded            : {0}" -f (Has 'load_generated_table entries'))
+Write-Host ("SIG_PLAYER resolved=1        : {0}" -f (Has '\[SIG_PLAYER\].*resolved=1'))
+Write-Host ("SIG_PLAYER hits>=1           : {0}" -f (Has '48 8B 3D.*hits=[1-9]'))
+Write-Host ("reachability player v=1      : {0}" -f (Has 'reachability player\s+v=1'))
+Write-Host ("playerVerified v=1           : {0}" -f (Has 'playerVerified\s+v=1'))
+Write-Host ("stack probe ran              : {0}" -f (Has 'stack probe: (BEGIN|sweeping)'))
+Write-Host ("stack probe RAW DUMP         : {0}" -f (Has 'stack probe: RAW DUMP'))
+Write-Host ("stack probe ACCEPTED         : {0}" -f (Has 'stack probe: ACCEPTED|signature offset verified'))
+Write-Host ("stack probe shaped-but-miss  : {0}" -f (Has 'stack probe: shaped but not in table'))
+Write-Host ("player available w/o Client  : {0}" -f (Has 'player available without GameClient'))
+Write-Host ("GUI menu build SEH caught    : {0}" -f (Has 'GUI menu build SEH caught'))
+Write-Host ("keydown SEH caught           : {0}" -f (Has 'keydown SEH caught'))
+Write-Host ("hotkey SEH caught (legacy)   : {0}" -f (Has 'hotkey SEH caught'))
+Write-Host ("shape fallback enabled       : {0}" -f (Has 'shape fallback: (SIG_PLAYER candidate|rip-load slots)'))
+Write-Host ("shape fallback disabled      : {0}" -f (Has 'shape fallback: disabled'))

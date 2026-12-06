@@ -895,6 +895,54 @@ void Memory::refresh_client() noexcept
 	}
 }
 
+// 【2026-12-05 关键修复】轻量刷新全部运行时指针：只读已解析的槽位，不扫特征码。
+//
+// 真机事故（19:40 那局）：SIG_PLAYER 明明 hits=1（槽位 rva 0x1D13058），
+// 但整局 localPlayer 一直是 nullptr，皮肤完全没反应。
+//
+// 根因：localPlayer 只在 Memory::update(gameClient=false) 里赋值，而
+// update(false) 只有 Search(false) 会调。Search(false) 在进游戏时跑过一次，
+// 那一刻 Player 槽位里还是空（对局没开始）；此后等待循环只调 refresh_client()，
+// 它**只刷新 client，不刷新 Player**。
+// 于是"槽位从空变成玩家对象"这件事从头到尾没有被读回来过。
+//
+// 现在：等待循环里的轻量刷新同时读 Player / heroList / minionList / turretList。
+// 这些都是 O(1) 的槽位读取，不会再触发全模块扫描（那也是进游戏初期卡顿的来源）。
+void Memory::refresh_runtime_pointers() noexcept
+{
+	const auto valid_slot = [this](std::uint64_t off) -> void** {
+		if (off == 0 || off >= 0x10000000ull)
+			return nullptr;
+		if (this->base == 0)
+			return nullptr;
+		return reinterpret_cast<void**>(this->base + off);
+	};
+
+	const auto rd = [&](std::uint64_t off) -> void* {
+		const auto p{ valid_slot(off) };
+		if (!p)
+			return nullptr;
+		__try {
+			return *p;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER) {
+			return nullptr;
+		}
+	};
+
+	// 只在原本为空时补齐，不覆盖已有值（精确结果永远优先）。
+	if (!this->localPlayer)
+		this->localPlayer = static_cast<AIBaseCommon*>(rd(offsets::global::Player));
+	if (!this->heroList)
+		this->heroList = static_cast<ManagerTemplate<AIHero>*>(rd(offsets::global::ManagerTemplate_AIHero_));
+	if (!this->minionList)
+		this->minionList = static_cast<ManagerTemplate<AIMinionClient>*>(rd(offsets::global::ManagerTemplate_AIMinionClient_));
+	if (!this->turretList)
+		this->turretList = static_cast<ManagerTemplate<AITurret>*>(rd(offsets::global::ManagerTemplate_AITurret_));
+	if (!this->championManager)
+		this->championManager = static_cast<ChampionManager*>(rd(offsets::global::ChampionManager));
+}
+
 // 目标地址所在的整段内存是否可读（长度 n 字节）
 //
 // 【为什么需要它】解算 RIP 相对取址时，`p + 7 + disp` 是由特征码决定的地址，
@@ -1121,6 +1169,22 @@ void Memory::Search(bool gameClient)
 	// 保证最坏情况也不会把工作线程卡死。
 	constexpr long long kBudgetMs{ 25000 };
 
+	// 【2026-12-05 回归修复】runtime 组只扫一轮。
+	//
+	// 上一轮为了消除"进游戏初期卡顿"，把 DllAttach 里那次补跑的
+	// Search(false) 改成默认关闭。副作用：14 条 runtime 特征码
+	// （含 SIG_PLAYER）**一次都没有被扫过**，resolved 保持初值 0、
+	// offset 保持 0，于是 localPlayer 永远为 null，换肤完全失效。
+	// 报告里 SIG_PLAYER 仍是 hits=1，那是因为 dumpSignatureReport()
+	// 会现场重扫一遍再打印命中数 —— 它反映的是"现在能命中"，
+	// 不是"扫描时命中了"，所以 hits 与 resolved 看起来自相矛盾。
+	//
+	// 正确做法不是恢复那个 25 秒扫描，而是让 runtime 组**扫一轮就收**：
+	// 特征码在进程生命周期内是确定性的（模块映像不会变），
+	// 重试 8 轮只是在等一个永远不会变的结果，纯属浪费 CPU。
+	// 保留重试只对 gameClient 组有意义：它等的是"对局开始"这种状态变化。
+	const std::int32_t maxAttempts{ gameClient ? RETRY_MAX : 1 };
+
 	const auto t0{ std::chrono::steady_clock::now() };
 	const auto elapsedMs = [&t0]() -> long long {
 		return static_cast<long long>(
@@ -1145,7 +1209,7 @@ void Memory::Search(bool gameClient)
 		this->searchComplete = false;
 
 		// A4: 有上限的重试；A5: 逐条独立降级，一条失败不再阻塞其余
-		for (std::int32_t attempt{ 0 }; attempt < RETRY_MAX; ++attempt) {
+		for (std::int32_t attempt{ 0 }; attempt < maxAttempts; ++attempt) {
 			// 预算检查：超时就带着当前结果返回，绝不无限拖住工作线程。
 			if (attempt > 0 && elapsedMs() > kBudgetMs) {
 				r3nz_hb::logv("Search budget exhausted", "attempt", attempt);
@@ -1286,7 +1350,7 @@ void Memory::Search(bool gameClient)
 			if (allDone)
 				break;
 
-			if (attempt + 1 < RETRY_MAX)
+			if (attempt + 1 < maxAttempts)
 				std::this_thread::sleep_for(2s);
 
 			// 【2026-12-05】重试前把计数器归零。

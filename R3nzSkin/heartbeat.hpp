@@ -196,6 +196,15 @@ namespace r3nz_hb {
 		emit(p.beside, p.hasBeside);
 	}
 
+	// 【2026-12-06 清理】diag_requested() 已删除。
+	//
+	// 它曾是"只有放了 r3nz_diag_only 才跑 Search(false)"的开关，但那版逻辑
+	// 造成过一次真实回归：runtime 组从此一次都没被扫描，SIG_PLAYER 的
+	// resolved/offset 永远为 0，换肤完全失效。
+	// 现在 Search(false) 由 DllAttach 无条件调用，且内部只扫一轮（见
+	// memory.cpp 的 maxAttempts），既拿得到偏移也不产生卡顿，不再需要这个门控。
+	// 诊断模式本身仍由 R3nzSkin.cpp 里的 r3nz_diag_only 分支提供。
+
 	// 带十进制数值的打点，用于"第 N 轮""耗时 M 毫秒"这类进度证据。
 	inline void logv(const char* tag, const char* label, long long v) noexcept
 	{

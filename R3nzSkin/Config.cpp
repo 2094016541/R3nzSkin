@@ -31,8 +31,21 @@ void Config::save() noexcept
 	if (!out.good())
 		return;
 
-	if (player)
-		config_json[std::string(player->get_character_data_stack()->base_skin.model.str) + ".current_combo_skin_index"] = this->current_combo_skin_index;
+	// 【2026-12-06 闪退修复】get_character_data_stack() 在字段偏移不可用时会返回
+	// nullptr（见 SDK/AIBaseCommon.hpp 的 kMaxFieldOffset 守卫），而这里原来只判了
+	// player 非空就链式解引用，于是：
+	//   · 关闭菜单（Insert）-> save()  -> 空指针解引用
+	//   · 该路径在 wndProc 里、**不在** handle_hotkey_seh 的保护范围内
+	//   · 异常穿出窗口过程回到游戏消息循环 -> 对局直接断
+	// 真机表现就是"按 Insert 关菜单"或"改完设置"时闪退。
+	// 现在：先取 stack，判空再解引用；拿不到就不写这个键（其余设置照常保存）。
+	if (player) {
+		if (const auto stack{ player->get_character_data_stack() }; stack) {
+			const auto model{ stack->base_skin.model.str };
+			if (model && model[0])
+				config_json[std::string(model) + ".current_combo_skin_index"] = this->current_combo_skin_index;
+		}
+	}
 
 	config_json["menuKey"] = this->menuKey.toString();
 	config_json["nextSkinKey"] = this->nextSkinKey.toString();
@@ -71,8 +84,17 @@ void Config::load() noexcept
 	else
 		config_json = j;
 
-	if (player)
-		this->current_combo_skin_index = config_json.value(std::string(player->get_character_data_stack()->base_skin.model.str) + ".current_combo_skin_index", 0);
+	// 【2026-12-06 闪退修复】同上：load() 在 applyHotkey/Search 早期被调用，
+	// 那时字段偏移还没测出来，get_character_data_stack() 返回 nullptr。
+	// 原来无条件链式解引用 -> 启动阶段就踩空。
+	if (player) {
+		if (const auto stack{ player->get_character_data_stack() }; stack) {
+			const auto model{ stack->base_skin.model.str };
+			if (model && model[0])
+				this->current_combo_skin_index =
+					config_json.value(std::string(model) + ".current_combo_skin_index", 0);
+		}
+	}
 
 	this->menuKey = KeyBind(config_json.value("menuKey", "INSERT").c_str());
 	this->nextSkinKey = KeyBind(config_json.value("nextSkinKey", "PAGE_UP").c_str());

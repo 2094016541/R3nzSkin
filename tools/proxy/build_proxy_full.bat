@@ -63,7 +63,7 @@ cl %CFLAGS% %INC% /Fo:"%OBJ%\hid_proxy.obj" /c "%ROOT%\tools\proxy\hid_proxy.cpp
 if errorlevel 1 goto fail
 
 echo [3/5] skin payload (R3nzSkin core)
-set "SRCS=R3nzSkin.cpp Config.cpp Hooks.cpp GUI.cpp Memory.cpp SkinDatabase.cpp Utils.cpp SDK\AIBaseCommon.cpp SDK\AIMinionClient.cpp SDK\CharacterDataStack.cpp"
+set "SRCS=R3nzSkin.cpp Config.cpp Hooks.cpp GUI.cpp Memory.cpp SkinDatabase.cpp Utils.cpp stack_probe.cpp SDK\AIBaseCommon.cpp SDK\AIMinionClient.cpp SDK\CharacterDataStack.cpp"
 for %%s in (%SRCS%) do (
     cl %CFLAGS% %INC% /Fo:"%OBJ%\%%~ns.obj" /c "%%s"
     if errorlevel 1 goto fail

@@ -196,11 +196,20 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 	// Search(true) 只搜 gameClientSig（1 条），Search(false) 才搜 runtime 组；
 	// 而后者原本只在 client 找到后才调用，client 一空这 14 条就一次没跑过。
 	// 这一步只影响诊断数据，不改运行时行为。
-	if (!cheatManager.memory->client) {
-		r3nz_hb::log("diag: running Search(false) to get real runtime-group hits");
-		cheatManager.memory->Search(false);
-		r3nz_hb::log("diag: Search(false) done");
-	}
+	// 【2026-12-05 回归修复】这里必须跑 Search(false)。
+	//
+	// 上一轮把它改成"只有 r3nz_diag_only 才跑"，本意是省掉 25 秒卡顿。
+	// 但 Search(false) 同时是 **14 条 runtime 特征码唯一的扫描入口**：
+	// 少了它，SIG_PLAYER 的 resolved 永远是 0、offset 永远是 0，
+	// localPlayer 永远为 null，换肤完全失效 —— 这就是本轮报告里
+	// "SIG_PLAYER hits=1 但 resolved=0" 的来源（hits 是导出时现场重扫的，
+	// resolved 才是扫描结果）。
+	//
+	// 卡顿与扫描是两件事，真正的成因是 RETRY_MAX=8 轮重试。
+	// 现在 Search(false) 内部只扫一轮（见 memory.cpp 的 maxAttempts），
+	// 实测 1~3 秒完成，既拿回偏移也不会再有那阵卡顿。
+	cheatManager.memory->Search(false);
+	r3nz_hb::log("DllAttach after Search(false)");
 
 	cheatManager.memory->dumpSignatureReport();
 	r3nz_hb::log("DllAttach signature report written (after first pass)");
@@ -245,8 +254,23 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 		std::this_thread::sleep_for(3s);
 		++waitedRounds;
 
-		// A. 轻量刷新：只读槽位，不扫特征码
+		// A. 轻量刷新：只读槽位，不扫特征码。
+		//
+		// 【2026-12-05 关键修复】原来这里只调 refresh_client()，它**只刷新 client**。
+		// 而 SIG_PLAYER 命中的是一个全局槽位，槽位内容要等对局开始才非空；
+		// localPlayer 只在 update(false) 里赋值，那条路只有 Search(false) 会走。
+		// 于是整局 localPlayer 都是 null，皮肤完全没反应 —— 真机 19:40 那局就是。
+		// 现在同时重读 Player / heroList / minionList / turretList。
 		cheatManager.memory->refresh_client();
+		cheatManager.memory->refresh_runtime_pointers();
+
+		// 一旦拿不到 client 但已经拿到 player，就说明是"只缺 GameClient 这条码"
+		// 而不是"对局还没开始"。此时继续空等 90 秒没有意义 —— 因为换肤
+		// （自己 + 小兵 + 防御塔 + 野怪）根本不经过 GameClient。
+		if (!cheatManager.memory->client && cheatManager.memory->localPlayer) {
+			r3nz_hb::log("wait loop: player available without GameClient, leaving wait early");
+			break;
+		}
 
 		// 每 20 轮（60 秒）写一份探针快照 + 重写主报告。
 		// 快照序号 k1..k10，便于事后按时间顺序比对。

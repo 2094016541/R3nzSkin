@@ -58,6 +58,20 @@ public:
 	std::int32_t missingRequired{ 0 };
 	std::int32_t missingOptional{ 0 };
 
+	// 【2026-12-05 新增】CharacterDataStack 字段偏移的**进程内测量**结论。
+	//
+	// 为什么必须测量而不是查特征码：
+	//   磁盘上 League of Legends.exe 的代码节被 ACE 加密（tools/sigcheck/
+	//   compare_disk_vs_runtime.py 实测 15/15 字节全不同），运行时才解密。
+	//   所以任何静态推导都无效；SIG_CHARDATASTACK 那条码命中的是
+	//   `lea r8,[rbp+0x3648]` —— 一条**栈上局部变量**的 lea，被误当成对象字段偏移，
+	//   于是 offsets::AIBaseCommon::CharacterDataStack 变成绝对地址 0x1402D0F1A。
+	//
+	// 测量方法见 stack_probe.cpp：对候选位移做实证校验（model 名字符集 +
+	// AString 长度自洽 + skin 范围 + 名字必须命中编译进来的皮肤表）。
+	std::uint64_t stackOffsetProbe{ 0 };      // 选中的候选（0 = 未选出）
+	bool stackOffsetProbed{ false };          // 是否已经跑过测量
+
 	// P4: 把每条特征码的扫描结果写入 %TEMP%\r3nz_sig.log
 	// 外部无法读取游戏内存（ACE 内核拦截 0xC0000022），
 	// 因此命中情况只能从进程内部导出，再离线分析。
@@ -73,6 +87,14 @@ public:
 	// 用于"等 game_state 变 Running"这种高频轮询场景。
 	void refresh_client() noexcept;
 
+	// 【2026-12-05】轻量刷新全部运行时指针（Player / heroList / minionList /
+	// turretList / championManager）。只读已解析槽位，O(1)，不触发扫描。
+	//
+	// 为什么必需：SIG_PLAYER 命中的是**全局槽位**，槽位内容要等对局开始才非空。
+	// 而 localPlayer 只在 update(false) 里赋值，update(false) 只有 Search(false) 调。
+	// 等待循环若不重读该槽位，"对局开始"这个事件永远反映不到 localPlayer 上。
+	void refresh_runtime_pointers() noexcept;
+
 	// 【2026-12-05】GameClient 探针：把每个候选槽位的 +0C 值写成
 	// "%TEMP%\r3nz_gc_<label>.txt"，每行 "0xRVA <state>"。
 	//
@@ -80,6 +102,10 @@ public:
 	// 对比两份文件里同一个 RVA 的 state 变化：
 	// 只有 GameClient 会从 0 跳成 2。这是动态验证，比静态模式匹配可靠。
 	void dumpGameClientProbe(const char* label) noexcept;
+
+	// 【2026-12-05】进程内测量 CharacterDataStack 字段偏移（实现见 stack_probe.cpp）。
+	// 返回 true 表示已有可用偏移（可能是原本就对，也可能是本次测出来的）。
+	bool probe_character_data_stack(AIBaseCommon* player) noexcept;
 private:
 	void update(bool gameClient = true) noexcept;
 
