@@ -10,6 +10,7 @@
 #include "CheatManager.hpp"
 #include "Memory.hpp"
 #include "Utils.hpp"
+#include "heartbeat.hpp"
 
 void Config::init() noexcept
 {
@@ -53,6 +54,9 @@ void Config::save() noexcept
 	config_json["heroName"] = this->heroName;
 	config_json["raibowText"] = this->rainbowText;
 	config_json["quickSkinChange"] = this->quickSkinChange;
+	// 【2026-12-06】保存版本号。load() 靠它判断是否需要做一次性迁移；
+	// 不写它的话每次启动都会重新迁移，用户手动关掉的快捷换肤会被反复打开。
+	config_json["configVersion"] = 1;
 	config_json["fontScale"] = this->fontScale;
 	config_json["current_combo_ward_index"] = this->current_combo_ward_index;
 	config_json["current_ward_skin_index"] = this->current_ward_skin_index;
@@ -84,6 +88,9 @@ void Config::load() noexcept
 	else
 		config_json = j;
 
+	// 【2026-12-06】本次 load 是否做了迁移；为 true 时末尾写回文件。
+	bool migrated{ false };
+
 	// 【2026-12-06 闪退修复】同上：load() 在 applyHotkey/Search 早期被调用，
 	// 那时字段偏移还没测出来，get_character_data_stack() 返回 nullptr。
 	// 原来无条件链式解引用 -> 启动阶段就踩空。
@@ -101,7 +108,37 @@ void Config::load() noexcept
 	this->previousSkinKey = KeyBind(config_json.value("previousSkinKey", "PAGE_DOWN").c_str());
 	this->heroName = config_json.value("heroName", true);
 	this->rainbowText = config_json.value("raibowText", false);
-	this->quickSkinChange = config_json.value("quickSkinChange", false);
+	// 【2026-12-06 按用户要求】快捷换肤默认开启：
+	//   PageUp   = 上一个皮肤
+	//   PageDown = 下一个皮肤
+	//
+	// 注意 default 参数只对**从未写过该键**的旧配置文件生效。
+	// 用户机器上已有的 R3nzSkin64 里存的是 "quickSkinChange": false，
+	// 光改默认值不会生效，因此下面做了显式迁移（见 configVersion）。
+	this->quickSkinChange = config_json.value("quickSkinChange", true);
+
+	// ---------- 配置迁移 ----------
+	// configVersion 缺省视为 0（本字段是 2026-12-06 才引入的）。
+	// v0 -> v1：把快捷换肤打开，并把键位校正为 PageUp / PageDown。
+	// 每台机器只执行一次；执行后会写回 v1，用户之后手动关掉也不会被覆盖。
+	{
+		const auto version{ config_json.value("configVersion", 0) };
+		if (version < 1) {
+			this->quickSkinChange = true;
+			this->nextSkinKey = KeyBind(KeyBind::PAGE_UP);
+			this->previousSkinKey = KeyBind(KeyBind::PAGE_DOWN);
+			config_json["configVersion"] = 1;
+			config_json["quickSkinChange"] = true;
+			config_json["nextSkinKey"] = this->nextSkinKey.toString();
+			config_json["previousSkinKey"] = this->previousSkinKey.toString();
+			r3nz_hb::log("config: migrated to v1 (quickSkinChange=on, PageUp/PageDown)");
+
+			// 立刻落盘。否则本进程内改了内存里的值，但文件里还是旧的
+			// "configVersion: 0" —— 下次启动又会迁移一遍，用户手动关掉的
+			// 快捷换肤会被反复打开。
+			migrated = true;
+		}
+	}
 	this->fontScale = config_json.value("fontScale", 1.0f);
 	this->current_combo_ward_index = config_json.value("current_combo_ward_index", 0);
 	this->current_ward_skin_index = config_json.value("current_ward_skin_index", -1);
@@ -123,6 +160,22 @@ void Config::load() noexcept
 			this->current_combo_jungle_mob_skin_index[std::stoull(it.key())] = it.value().get<std::int32_t>();
 
 	in.close();
+
+	// 【2026-12-06】迁移结果立刻落盘。
+	//
+	// 不能调 save()：save() 会去读 localPlayer 的模型名来写按英雄分开的
+	// skin index，而 load() 是在 Search 之前跑的，那时 player 通常为空。
+	// 直接写 config_json 即可 —— 迁移只关心 configVersion / quickSkinChange
+	// / 两个键位，这几个键在 config_json 里已经是最新值。
+	if (migrated) {
+		std::error_code ec;
+		std::filesystem::create_directory(this->path, ec);
+		auto out{ std::ofstream(this->path / u8"R3nzSkin64") };
+		if (out.good()) {
+			out << config_json.dump();
+			out.close();
+		}
+	}
 }
 
 void Config::reset() noexcept

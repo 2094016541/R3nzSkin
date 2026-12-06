@@ -23,7 +23,9 @@ public:
 	bool rainbowText{ false };
 	float fontScale{ 1.0f };
 	bool heroName{ true };
-	bool quickSkinChange{ false };
+	// 【2026-12-06 按用户要求】快捷换肤默认开启。
+	// 键位保持 PageUp = 上一个皮肤 / PageDown = 下一个皮肤。
+	bool quickSkinChange{ true };
 	// player
 	std::int32_t current_combo_skin_index{ 0 };
 
