@@ -81,17 +81,22 @@ std::uintptr_t CharacterDataStack::skin_addr() const noexcept
 	if (!bs)
 		return 0;
 
-	// 【2026-12-06】skin 偏移必须是**实测搜索出来**的，不能按 SDK 的 0x20 推算。
+	// 【2026-12-06 已由真机 dump 证实】skin 在 base_skin.model 之后 0x20。
 	//
-	// 真机 strOff=0x88 已经证明 SDK 的整块布局假设在本客户端不成立，
-	// 那么 "skin 在 model 之后 0x20" 同样没有依据。未测出时返回 0，
-	// 调用方 set_skin() 会据此拒绝写入 —— 往未证实的位置写 int32 会改坏
-	// 相邻字段，表现为游戏行为异常且没有任何报错，比不换肤糟糕得多。
-	const auto measured{ offsets::AIBaseCommon::CharacterDataStack_Skin };
-	if (measured == 0 || measured >= kMaxBlockSpan)
-		return 0;
-
-	return bs + measured;
+	// bs 指向的是 base_skin.model 这个 AString（块内 +0x18）。真机 dump 逐字段
+	// 核对结果（block 取 dump+0x70，即 player+0x3648）：
+	//
+	//   +0x18  AString str/len/cap = 0x26B10CB0 / 4 / 5   -> "Jinx"
+	//   +0x38  int32 skin          = 0                    -> 原皮
+	//   +0x9C  int8  gear          = -1                   -> 无炫彩
+	//
+	// 0x18 + 0x20 = 0x38 ✓，0x18 + 0x84 = 0x9C ✓。所以 SDK 的间距声明是对的。
+	//
+	// 上一版要求 CharacterDataStack_Skin 非零才返回地址，那是建立在
+	// "strOff=0x88、布局与 SDK 不同"这个**错误判断**之上的。现在基址已修正
+	// 为 0x3648、strOff=0x18，SDK 布局成立，间距可以直接用。
+	constexpr std::uint64_t kSkinFromAString{ 0x20 };
+	return bs + kSkinFromAString;
 }
 
 std::uintptr_t CharacterDataStack::gear_addr() const noexcept

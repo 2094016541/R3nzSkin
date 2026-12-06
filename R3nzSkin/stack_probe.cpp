@@ -72,15 +72,16 @@
 
 namespace stack_probe {
 
+	// -------------------------------------------------------------------
+	// 【2026-12-06 20:30 真机 BLOCK DUMP 定论的偏移】
+	//
+	// 这两个值是本轮唯一可靠的结论，来源是完整的十六进制 dump，
+	// 不是推理。见 verify_stack_layout() 上方注释里的逐字段核对。
+	// -------------------------------------------------------------------
+	static constexpr std::uint64_t kKnownStackOffset{ 0x3648 };  // player -> CharacterDataStack
+	static constexpr std::uint64_t kStrOffsetInBlock{ 0x18 };    // block  -> base_skin.model (AString)
+
 	// How far into the player object to look for the CharacterDataStack block.
-	//
-	// 【2026-12-06 真机实测修正】原来是 0x08..0x4000。真机测出来是 0x35D8，
-	// 已经接近 0x4000 的上界——只剩 0x428 的余量。不同英雄/不同对局阶段
-	// 对象布局可能略有差异，把上界抬到 0x6000 留足余量，避免"刚好超出范围"
-	// 这种最难排查的假阴性。
-	//
-	// 扫描是 8 字节步长 + VirtualQuery 逐次可读性检查，0x6000 也只有
-	// 3072 次迭代，代价可以忽略（真机实测整个探针 0.36 秒）。
 	static constexpr std::uint64_t kScanStart{ 0x08 };
 	static constexpr std::uint64_t kScanEnd{ 0x6000 };
 
@@ -282,153 +283,91 @@ namespace stack_probe {
 		return true;
 	}
 
-	// ---------------------------------------------------------------------
-	// Candidate block verification
-	// ---------------------------------------------------------------------
+	// -------------------------------------------------------------------
+	// 【2026-12-06 新增】结构自洽校验：判定 `block` 是否真的是
+	// CharacterDataStack 的起点。
 	//
-	// `block` is the presumed start of a CharacterDataStack (player + fieldOffset).
-	// Walk the first kBlockScanBytes for an AString that holds a champion name.
+	// 为什么必须换掉旧办法：旧 locate_in_block 只在一张固定的候选表
+	// （0x18, 0x00, 0x20, …, 0x88, 0x08）里试，命中即返回。由于扫描自低向高，
+	// 而 AString 的绝对地址是固定的，凡是 `B + k = AString`（k 在表内）的 B
+	// 都能通过 —— 于是取到的是**最小的**那个 B，也就是 k 最大的那个候选。
+	// 0x35D8/strOff=0x88 就是这样来的：它是"候选表里最大项 0x88"的产物，
+	// 而不是布局的实测值。真机 dump 证明真实起点在 AString-0x18。
 	//
-	// Field order inside the block is deliberately not assumed. Both plausible
-	// sub-layouts are accepted:
-	//   (a) base_skin.model sits somewhere in the block, AString at that offset
-	//   (b) the whole CharacterStackData starts at that offset, so skin/gear can
-	//       be derived from it at the SDK's documented spacings
-	// and the caller decides from strOffset which one applies.
-
-	static bool locate_in_block(std::uintptr_t block, hit_info& out) noexcept
+	// 新的判据不靠候选表，而是要求 SDK 声明的**整块结构同时成立**：
+	//   block+0x00  std::vector  begin/end/cap
+	//               -> 三者为 0（空）或 begin<=end<=cap 且都在可读堆上
+	//   block+0x18  base_skin.model AString -> str 可读且命中英雄名，len/cap 自洽
+	//   block+0x38  base_skin.skin  int32   -> 在 [0, 200]
+	//   block+0x9C  base_skin.gear  int8    -> 在 [-1, 15]
+	//
+	// 四者同时成立才算命中。这套约束在真机 dump 上逐项通过（见上方注释），
+	// 而在错误基址上不可能同时成立 —— 这就消除了"自洽但不唯一"的歧义。
+	// -------------------------------------------------------------------
+	static bool verify_stack_layout(std::uintptr_t block, char* modelOut,
+		int modelOutSize, std::uint64_t* lenOut, std::uint64_t* capOut) noexcept
 	{
-		if (!readable(block, kBlockScanBytes))
+		// SDK/CharacterStackData.hpp 的声明间距（相对块起始）：
+		//   base_skin 在 +0x18（std::vector 占 0x18）
+		//   块内偏移    字段
+		//   +0x18       base_skin.model.str / len / cap   (AString, 0x10)
+		//   +0x38       base_skin.skin                    (int32)
+		//   +0x9C       base_skin.gear                    (int8)
+		constexpr std::uint64_t kBaseSkin{ 0x18 };
+		constexpr std::uint64_t kSkinOff{ kBaseSkin + 0x20 };   // 0x38
+		constexpr std::uint64_t kGearOff{ kBaseSkin + 0x84 };   // 0x9C
+		constexpr std::uint64_t kBlockBytes{ kGearOff + 1 };
+
+		if (!readable(block, kBlockBytes))
 			return false;
 
-		// Prefer the widest-scan-excluded offsets first: base_skin in the
-		// documented layout starts at 0x18, and 0x18 is by far the most likely
-		// answer, so trying the cheap case first keeps the common path short.
-		static constexpr std::uint64_t kPreferred[]{
-			0x18, 0x00, 0x20, 0x10, 0x28, 0x30, 0x38, 0x40, 0x48, 0x50,
-			0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88, 0x08
-		};
+		__try {
+			// ---- 1) vector 三指针 ----
+			const auto vecBegin{ *reinterpret_cast<const std::uintptr_t*>(block + 0x00) };
+			const auto vecEnd{ *reinterpret_cast<const std::uintptr_t*>(block + 0x08) };
+			const auto vecCap{ *reinterpret_cast<const std::uintptr_t*>(block + 0x10) };
 
-		for (const auto strOff : kPreferred) {
-			if (strOff + 0x10 > kBlockScanBytes)
-				continue;
+			if (vecBegin == 0 && vecEnd == 0 && vecCap == 0) {
+				// 空 vector：合法。真机 dump 就是这种状态。
+			} else {
+				// 非空时三者必须递增且指向可读堆。
+				if (!(vecBegin <= vecEnd && vecEnd <= vecCap))
+					return false;
+				if (vecBegin != 0 && !readable(vecBegin, 0x10))
+					return false;
+				if (vecBegin > 0x00007FFFFFFFFFFFull)
+					return false;
+			}
 
+			// ---- 2) base_skin.model 这个 AString ----
 			char model[64]{};
 			std::uint64_t len{ 0 }, cap{ 0 };
-			if (verify_astring(block + strOff, model, sizeof(model), &len, &cap)) {
-				out.found = true;
-				out.str_offset = strOff;
-				out.model_inline = false;
-				std::memcpy(out.model, model, sizeof(out.model));
-				out.declared_len = len;
-				out.declared_cap = cap;
-				return true;
+			if (!verify_astring(block + kBaseSkin, model, sizeof(model), &len, &cap))
+				return false;
+
+			// ---- 3) skin ----
+			const auto skin{ *reinterpret_cast<const std::int32_t*>(block + kSkinOff) };
+			if (skin < 0 || skin > 200)
+				return false;
+
+			// ---- 4) gear ----
+			const auto gear{ *reinterpret_cast<const std::int8_t*>(block + kGearOff) };
+			if (gear < -1 || gear > 15)
+				return false;
+
+			if (modelOut && modelOutSize > 0) {
+				std::memcpy(modelOut, model, sizeof(model));
+				modelOut[modelOutSize - 1] = 0;
 			}
-
-			// Fallback: inline character array.
-			char inline_model[64]{};
-			if (verify_inline_model(block + strOff, inline_model, sizeof(inline_model))) {
-				out.found = true;
-				out.str_offset = strOff;
-				out.model_inline = true;
-				std::memcpy(out.model, inline_model, sizeof(out.model));
-				out.declared_len = static_cast<std::uint64_t>(name_len(inline_model));
-				out.declared_cap = out.declared_len;
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	// Derive skin / gear from the measured AString position.
-	//
-	// ===================================================================
-	// 【2026-12-06 20:04 真机日志：上一版的"搜索"策略已回退】
-	//
-	// 上一版在 AString 之后搜 [0,200] 的 int32，真机搜出 0x14 并被写进
-	// skin 字段，结果写坏相邻内存，1 毫秒后 GUI 渲染 0xC0000005、
-	// 随后热键路径同样 0xC0000005。
-	//
-	// 结论：**在未知布局里按数值范围搜索字段位置是不可行的**。
-	// 块内到处都有小整数，命中率极高而正确率极低，且错误的写入不会立刻报错，
-	// 只会让游戏在几百毫秒后崩 —— 这是最坏的一类缺陷。
-	//
-	// 现在只报告，不猜：
-	//   · strOff == 0x18（SDK 布局成立）-> 按声明的 +0x20 / +0x84 读
-	//   · 否则 skin/gear 一律置 -1，只用于日志展示
-	// 真正的偏移必须从指令层面取证（见文档 21）。
-	// ===================================================================
-	static void derive_ints(std::uintptr_t block, const hit_info& hit,
-		std::int32_t& skin, std::int32_t& gear) noexcept
-	{
-		skin = -1;
-		gear = -1;
-
-		if (hit.model_inline)
-			return;
-		if (hit.str_offset != 0x18)
-			return;              // 布局与 SDK 不同，不做任何猜测
-
-		__try {
-			const auto base{ block + hit.str_offset };
-			if (!readable(base + 0x20, 4))
-				return;
-			const auto s{ *reinterpret_cast<const std::int32_t*>(base + 0x20) };
-			if (s < 0 || s > 200)
-				return;
-			skin = s;
-
-			if (readable(base + 0x84, 1)) {
-				const auto g{ *reinterpret_cast<const std::int8_t*>(base + 0x84) };
-				if (g >= -1 && g <= 15)
-					gear = g;
-			}
+			if (lenOut) *lenOut = len;
+			if (capOut) *capOut = cap;
+			return true;
 		}
 		__except (EXCEPTION_EXECUTE_HANDLER) {
-			skin = -1;
-			gear = -1;
+			return false;
 		}
 	}
 
-	// skin 字段相对 **AString 起点** 的偏移。
-	//
-	// ===================================================================
-	// 【2026-12-06 20:04 真机日志：本函数上一版是错的，已回退】
-	//
-	// 上一版在 AString 之后 [0x10, 0x180) 里搜索"第一个落在 [0,200] 的 int32"，
-	// 真机搜出 skinOff=0x14 并写入了 skin=1。紧接着：
-	//
-	//   20:04:42.697  change_skin: writing base_skin.skin  skinOff=0x14 skin=1
-	//   20:04:42.698  GUI menu build SEH caught  (1ms 后)
-	//   20:04:57.517  keydown SEH caught  code=0xC0000005
-	//
-	// 0x14 不是 skin 字段。AString 自身占 0x00..0x0F（str 8B + len 4B + cap 4B），
-	// 0x10 之后是块内的其他数据，那里恰好有个小整数。把 1 写进去破坏了相邻结构，
-	// 于是 GUI 渲染与热键路径双双访问冲突。
-	//
-	// 教训：在未知布局里"搜索一个数值范围"会命中无关数据，而写入错误的 4 字节
-	// 比不写危险得多 —— 它不会报错，只会让游戏在几百毫秒后崩。所以这里回退为
-	// **必须由 layout_verified() 放行**，否则返回 0，set_skin() 拒绝写入。
-	//
-	// 要让国服真正能换肤，需要的是**从指令层面**确定 skin 字段的偏移
-	// （与 SIG_PLAYER 那条 add 同源的证据），而不是扫描数值范围。见文档 21。
-	// ===================================================================
-	static std::uint64_t find_skin_offset(std::uintptr_t block, std::uint64_t strOff) noexcept
-	{
-		// 只有 SDK 布局成立（strOff == 0x18）时，skin 在 AString 之后 0x20
-		// 才是有依据的 —— 那是 SDK/CharacterStackData.hpp 声明的排布。
-		// 实测 strOff=0x88 时整块布局与 SDK 不同，0x20 这个间距同样没有依据，
-		// 因此不提供任何猜测值。
-		if (strOff != 0x18)
-			return 0;
-
-		(void)block;
-		return 0x20;
-	}
-
-	// Scan the player object for an INLINE CharacterDataStack block that holds a
-	// real champion model name.
 	static hit_info locate(void* playerRaw) noexcept
 	{
 		hit_info best{};
@@ -437,28 +376,58 @@ namespace stack_probe {
 
 		const auto player{ reinterpret_cast<std::uintptr_t>(playerRaw) };
 
-		// ---- Phase 1: trust SIG_PLAYER's imm32 -----------------------------
+		// ---- Phase 1: 优先试用"已知正确"的偏移 ----
 		//
-		// The instruction `add rdi, imm32` at the SIG_PLAYER site is the game
-		// computing &player->CharacterDataStack itself. Try that offset first:
-		// when it verifies, we are done in a handful of reads.
+		// 0x3648 由 2026-12-06 20:30 的真机 BLOCK DUMP 定论得出，并逐字段核对：
+		// vector 三指针全 0、AString=Jinx(4/5)、skin=0、gear=-1。
+		// 先试它，命中就只读几十字节，不必扫全窗口。
+		{
+			hit_info h{};
+			const auto block{ player + kKnownStackOffset };
+			if (verify_stack_layout(block, h.model, sizeof(h.model), &h.declared_len, &h.declared_cap)) {
+				h.found = true;
+				h.field_offset = kKnownStackOffset;
+				h.str_offset = kStrOffsetInBlock;
+				h.block = block;
+				h.model_inline = false;
+				h.skin = 0;
+				h.gear = 0;
+				// 读回当前 skin / gear 供日志对照
+				if (readable(block + kStrOffsetInBlock + 0x20, 4)) {
+					const auto s{ *reinterpret_cast<const std::int32_t*>(block + kStrOffsetInBlock + 0x20) };
+					if (s >= 0 && s <= 200) h.skin = s;
+				}
+				if (readable(block + kStrOffsetInBlock + 0x84, 1)) {
+					const auto g{ *reinterpret_cast<const std::int8_t*>(block + kStrOffsetInBlock + 0x84) };
+					if (g >= -1 && g <= 15) h.gear = g;
+				}
+				// skin 字段相对 AString 起点的偏移 = 0x20（SDK 声明，已由 dump 核对）
+				h.skin_offset = 0x20;
+				r3nz_hb::log("stack probe: verified known offset 0x3648 (SDK layout confirmed)", "phase=1");
+				return h;
+			}
+		}
+
+		// ---- Phase 2: 其余已知候选（旧偏移，兼容性）----
 		{
 			const auto sigOff{ offsets::AIBaseCommon::CharacterDataStack };
-			if (sigOff >= kScanStart && sigOff < kScanEnd) {
+			if (sigOff != kKnownStackOffset && sigOff >= kScanStart && sigOff < kScanEnd) {
 				hit_info h{};
 				const auto block{ player + static_cast<std::uintptr_t>(sigOff) };
-				if (locate_in_block(block, h)) {
+				if (verify_stack_layout(block, h.model, sizeof(h.model), &h.declared_len, &h.declared_cap)) {
+					h.found = true;
 					h.field_offset = sigOff;
+					h.str_offset = kStrOffsetInBlock;
 					h.block = block;
-					derive_ints(block, h, h.skin, h.gear);
-					h.skin_offset = find_skin_offset(block, h.str_offset);
-					r3nz_hb::log("stack probe: verified SIG_PLAYER offset", "phase=1");
+					h.model_inline = false;
+					h.skin_offset = 0x20;
+					r3nz_hb::log("stack probe: verified prior offset", "phase=2");
 					return h;
 				}
 			}
 		}
 
-		// ---- Phase 2: sweep, treating every candidate as INLINE ------------
+		// ---- Phase 3: 全窗口扫描，用结构自洽校验 ----
 		bool anyReadable{ false };
 		for (std::uint64_t off{ kScanStart }; off < kScanEnd; off += 8) {
 			const auto block{ player + static_cast<std::uintptr_t>(off) };
@@ -467,13 +436,16 @@ namespace stack_probe {
 			anyReadable = true;
 
 			hit_info h{};
-			if (!locate_in_block(block, h))
+			if (!verify_stack_layout(block, h.model, sizeof(h.model), &h.declared_len, &h.declared_cap))
 				continue;
 
+			h.found = true;
 			h.field_offset = off;
+			h.str_offset = kStrOffsetInBlock;
 			h.block = block;
-			derive_ints(block, h, h.skin, h.gear);
-			h.skin_offset = find_skin_offset(block, h.str_offset);
+			h.model_inline = false;
+			h.skin_offset = 0x20;
+			r3nz_hb::log("stack probe: verified by layout scan", "phase=3");
 			return h;
 		}
 
@@ -578,18 +550,21 @@ bool Memory::verify_offset_by_model(std::uint64_t cand) const noexcept
 		return false;
 
 	const auto block{ player + static_cast<std::uintptr_t>(cand) };
-	stack_probe::hit_info h{};
-	if (!stack_probe::locate_in_block(block, h))
+	// 【2026-12-06】改用结构自洽校验，不再用"候选表 + 第一个命中"的旧判据。
+	// 旧判据会把 0x35D8 这种伪影判为有效 —— 它只是候选表最大项 0x88 的产物。
+	char model[64]{};
+	std::uint64_t len{ 0 }, cap{ 0 };
+	if (!stack_probe::verify_stack_layout(block, model, sizeof(model), &len, &cap))
 		return false;
 
 	// 命中即可，但把结论打进日志，便于与探针的结果对照。
 	char detail[200]{};
-	wsprintfA(detail, "cand=0x%I64X strOff=0x%I64X model=%s player=0x%I64X",
+	wsprintfA(detail, "cand=0x%I64X model=%s len=%ld cap=%ld player=0x%I64X",
 		static_cast<unsigned long long>(cand),
-		static_cast<unsigned long long>(h.str_offset),
-		h.model,
+		model,
+		static_cast<long>(len), static_cast<long>(cap),
 		static_cast<unsigned long long>(player));
-	r3nz_hb::log("offset verify: champion model found", detail);
+	r3nz_hb::log("offset verify: stack layout confirmed", detail);
 	return true;
 }
 
@@ -601,15 +576,18 @@ bool Memory::probe_character_data_stack(AIBaseCommon* player) noexcept
 	if (!player)
 		return false;
 
-	// 【2026-12-06】"已完成"的判据要三个偏移都拿到。
+	// 【2026-12-06】"已完成"的判据：**拿到 field 与 str 偏移即可**，不再要求
+	// skin 偏移非零。
 	//
-	// 原来只看 stackOffsetProbe != 0。但换肤真正需要的是 field + baseSkin +
-	// skin 三个值：field 决定块在哪，baseSkin 决定 model 在哪，skin 决定往哪写。
-	// 只测到 field 就提前返回，会让 skin 偏移永远为 0，set_skin() 因此拒绝写入，
-	// 表现就是"探针 FOUND 了但换肤还是不生效"。
+	// 上一版要求三个偏移都非零才算完成，但 find_skin_offset() 在 strOff != 0x18
+	// 时返回 0 —— 真机 strOff 恰好是 0x88 之外的值时它就永远是 0，于是探针
+	// 每 2 秒重扫一次重导一次。20:30 那一局因此产生 453 行重复的 BLOCK DUMP、
+	// 日志从 73 KB 涨到 597 KB。这属于自己制造的噪声，会淹掉真正的证据。
+	//
+	// 现在：layout_verified()（strOff==0x18）时 skin 偏移一定可用；否则本来
+	// 也不允许直接写 skin，探针重跑没有意义。所以判据只看前两项。
 	if (this->stackOffsetProbed && this->stackOffsetProbe != 0
-		&& this->baseSkinOffsetProbe != 0
-		&& offsets::AIBaseCommon::CharacterDataStack_Skin != 0)
+		&& this->baseSkinOffsetProbe != 0)
 		return true;
 
 	// Do not latch on failure: the player object is only fully built once the

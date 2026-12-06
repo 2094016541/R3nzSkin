@@ -192,23 +192,19 @@ void AIBaseCommon::change_skin(const char* model, const std::int32_t skin) noexc
 		reinterpret_cast<xor_value<std::int32_t>*>(std::uintptr_t(this) + skinIdOff)->encrypt(skin);
 
 	// ===================================================================
-	// 【2026-12-06 重要修正】换肤下发的两条路径，按可行性降级
+	// 【2026-12-06 20:30 修正：基址已证实，改为直接写 base_skin.skin】
 	//
-	// 路径 A（首选）：push(model, skin) —— 让游戏自己往 stack(vector) 里压一条
-	//   记录。这是外服原版最可靠的做法，而且**不需要我们知道块内布局**：
-	//   push 是游戏自己的函数，它按真实布局操作对象，我们只提供 this 和参数。
+	// 真机 BLOCK DUMP 定论：CharacterDataStack 在 player+0x3648，base_skin.model
+	// 在块内 +0x18，skin 在 +0x38，gear 在 +0x9C。SDK 布局**完全正确**。
 	//
-	// 路径 B（兜底）：直接写 base_skin.skin —— 只有当我们**确定** base_skin
-	//   在块内的位置时才安全。注意：探针测出的 0x88 是 **model 这个 AString**
-	//   的偏移，不是 base_skin 的起始偏移。把 0x88 当 base_skin 用是错的，
-	//   会写到 model 的容量字段上去（0x88+8/0x88+0xC 是 len/cap）。
-	//   所以这条路径只在 layout_verified()（strOff==0x18，SDK 布局成立）
-	//   时才走，否则完全跳过。
+	// 所以路径选择反过来了：
+	//   首选：直接写 base_skin.skin + update(true)  —— 位置已证实，且
+	//         SIG_DATASTACK_UPDATE 在国服 resolved=1（0x2214D0），可用。
+	//   兜底：push(model, skin)                     —— SIG_DATASTACK_PUSH
+	//         在国服 hits=0，实际调不到；保留代码以便特征码补齐后自动生效。
 	//
-	// 之前两个问题叠加导致"写了但没效果"：
-	//   · layout_verified() 拦掉了 push（明明安全）
-	//   · 又用错误的基址写 base_skin.skin（明明不安全）
-	//   正好把安全的路堵死、把危险的路打开。
+	// 上一版把 push 当首选，但 push 根本不可用；而直接写又被 layout_verified()
+	// 拦住（因为 falsly 认为 strOff=0x88、布局不符）。两条路都堵死。
 	// ===================================================================
 	{
 		static bool once{ false };
@@ -216,36 +212,26 @@ void AIBaseCommon::change_skin(const char* model, const std::int32_t skin) noexc
 			once = true;
 			char detail[240]{};
 			wsprintfA(detail,
-				"stackOff=0x%I64X aStringOff=0x%I64X skinOff=0x%I64X skin=%ld model=%s pushOk=%d",
+				"stackOff=0x%I64X aStringOff=0x%I64X skinAddr=%d skin=%ld model=%s layoutOk=%d",
 				static_cast<unsigned long long>(stackOff),
 				static_cast<unsigned long long>(base_skin_offset()),
-				static_cast<unsigned long long>(offsets::AIBaseCommon::CharacterDataStack_Skin),
+				stack->skin_addr() != 0 ? 1 : 0,
 				static_cast<long>(skin), model ? model : "(null)",
 				CharacterDataStack::layout_verified() ? 1 : 0);
 			r3nz_hb::log("change_skin: dispatch", detail);
 		}
 	}
 
-	// 路径 A：始终优先 push。model 为空时无法 push（需要模型名）。
-	bool pushed{ false };
-	if (model && model[0]) {
-		stack->push(model, skin);
-		pushed = true;
-	}
+	// 首选：直接写 base_skin.skin。skin_addr() 现在总是返回有效地址
+	// （基址已证实，间距由 dump 核对）。
+	stack->set_skin(skin);
 
-	// 路径 B：仅在 SDK 布局成立时直接写 base_skin.skin。
-	// 这是 push 之外的一致性保障；布局不成立时写它等于写坏 model 的 AString。
-	if (CharacterDataStack::layout_verified())
-		stack->set_skin(skin);
+	// 同时写 stack(vector) 里的记录：把模型名一起更新，
+	// 这样游戏重建材质时能拿到正确的 model + skin 组合。
+	// push 在国服不可用（SIG hits=0），所以它只是"如果可用就更完整"的补充。
+	if (model && model[0])
+		stack->push(model, skin);
 
 	if (!this->checkSpecialSkins(model, skin))
 		stack->update(true);
-
-	if (!pushed) {
-		static bool once{ false };
-		if (!once) {
-			once = true;
-			r3nz_hb::log("change_skin: no model name, push skipped (update only)");
-		}
-	}
 }
