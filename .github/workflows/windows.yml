@@ -22,6 +22,46 @@ jobs:
     - name: Add msbuild to PATH
       uses: microsoft/setup-msbuild@v2
 
+    # Fail early and legibly when the image lacks the toolset the project
+    # declares. MSB8020 is what actually breaks the build in that case, but it
+    # arrives buried in MSBuild output; this step prints the installed MSVC
+    # versions and the requested toolset side by side.
+    #
+    # vswhere is NOT on PATH on GitHub runners, so it is resolved from the
+    # documented Installer location rather than invoked by name.
+    - name: Report toolset
+      shell: pwsh
+      run: |
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found at $vswhere" }
+
+        $vsArgs = @(
+            '-latest', '-products', '*',
+            '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            '-property', 'installationPath'
+        )
+        $vs = & $vswhere @vsArgs
+        if (-not $vs) { throw "no Visual Studio with C++ tools on this image" }
+        Write-Host "VS: $vs"
+
+        $msvcDir = Join-Path $vs 'VC\Tools\MSVC'
+        $tools = @()
+        if (Test-Path $msvcDir) {
+            $tools = Get-ChildItem $msvcDir -Directory | Select-Object -ExpandProperty Name
+        }
+        Write-Host ("MSVC toolchains: " + ($tools -join ', '))
+
+        $proj = 'R3nzSkin\R3nzSkin.vcxproj'
+        $requested = @()
+        if (Test-Path $proj) {
+            $requested = Select-String -Path $proj -Pattern '<PlatformToolset>(.+?)</PlatformToolset>' -AllMatches |
+                         ForEach-Object { $_.Matches } |
+                         ForEach-Object { $_.Groups[1].Value } |
+                         Select-Object -Unique
+        }
+        Write-Host ("project requests: " + ($requested -join ', '))
+        Write-Host ("OS: " + [Environment]::OSVersion.VersionString)
+
     # Build via the repository's own build.bat so CI and local builds agree.
     # Passing OutDir explicitly matters: the vcxproj uses $(SolutionDir),
     # which is empty when a single .vcxproj is built directly and would make

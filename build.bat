@@ -68,13 +68,19 @@ REM ---------- 3. 检查 v145 工具集是否已安装 ----------
 set "MSVCROOT=%VSPATH%\VC\Tools\MSVC"
 set "HAS145="
 for /d %%d in ("%MSVCROOT%\14.5*") do set "HAS145=%%d"
+REM v145 (MSVC 14.5x) matches <PlatformToolset>v145</PlatformToolset> in the vcxproj.
+REM A missing toolset used to abort here, which made CI depend on the runner image
+REM happening to ship that exact minor version. Report it and let MSBuild decide
+REM instead: if the toolset really is absent, MSBuild fails with MSB8020, which is
+REM a far more actionable error than a bare exit 1 from this script.
 if "%HAS145%"=="" (
-    echo [错误] 未检测到 MSVC 14.5x 工具集（v145）
-    echo        请在 VS Installer 的「单个组件」中勾选
-    echo        「MSVC v145 - VS 2026 C++ x64/x86 生成工具」
-    exit /b 1
+    echo [警告] 未检测到 MSVC 14.5x 工具集（v145）
+    echo        工程声明的是 v145；若 MSBuild 报 MSB8020，请在 VS Installer 的
+    echo        「单个组件」中勾选「MSVC v145 - VS 2026 C++ x64/x86 生成工具」
+    echo        继续尝试构建...
+) else (
+    echo [2/5] 工具集: %HAS145%
 )
-echo [2/5] 工具集: %HAS145%
 
 REM ---------- 4. 编译 DLL ----------
 if not exist "%OUTDIR%" mkdir "%OUTDIR%"
