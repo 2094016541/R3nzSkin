@@ -70,7 +70,7 @@ if ($entries.Count -eq 0) {
     exit 1
 }
 
-$keyPattern = 'FIRST CALL|FIRST DRAW|self_hook|Hooks::install|Hooks::init|SIG_PLAYER|playerVerified|reachability|shape fallback|SEH caught|GUI menu build|load_generated_table|DllAttach|StartWorker|stack probe|hotkey|wait loop|refresh_'
+$keyPattern = 'FIRST CALL|FIRST DRAW|self_hook|Hooks::install|Hooks::init|SIG_PLAYER|playerVerified|reachability|shape fallback|SEH caught|GUI menu build|load_generated_table|DllAttach|StartWorker|stack probe|hotkey|wait loop|refresh_|change_skin|list probe'
 
 $totalNew = 0
 $filesRead = 0
@@ -149,9 +149,16 @@ Write-Host ("SIG_PLAYER resolved=1        : {0}" -f (Has '\[SIG_PLAYER\].*resolv
 Write-Host ("SIG_PLAYER hits>=1           : {0}" -f (Has '48 8B 3D.*hits=[1-9]'))
 Write-Host ("--- stack offset ---")
 Write-Host ("  recovered from SIG_PLAYER  : {0}" -f (Has 'offset from SIG_PLAYER imm'))
-Write-Host ("  imm report section written : {0}" -f (Has 'SIG_PLAYER -> CharacterDataStack'))
-Write-Host ("  probe ACCEPTED             : {0}" -f (Has 'stack probe: ACCEPTED'))
-Write-Host ("  imm unusable (reason=)     : {0}" -f (Has 'SIG_PLAYER imm not usable'))
+Write-Host ("  probe FOUND                : {0}" -f (Has 'stack probe: FOUND'))
+Write-Host ("  probe verified SIG_PLAYER  : {0}" -f (Has 'stack probe: verified SIG_PLAYER offset'))
+Write-Host ("  probe no champion model    : {0}" -f (Has 'stack probe: no champion model found'))
+Write-Host ("  probe WARNING (layout)     : {0}" -f (Has 'stack probe: WARNING'))
+Write-Host ("  player object unreadable   : {0}" -f (Has 'player object not readable'))
+Write-Host ("  retried with fresh player  : {0}" -f (Has 'stack probe: retrying with refreshed player'))
+Write-Host ("  change_skin wrote skin     : {0}" -f (Has 'change_skin: writing base_skin.skin'))
+Write-Host ("  change_skin SKIPPED         : {0}" -f (Has 'change_skin SKIPPED'))
+Write-Host ("  set_skin SEH caught        : {0}" -f (Has 'CharacterDataStack::set_skin SEH caught'))
+Write-Host ("  push SKIPPED (layout)      : {0}" -f (Has 'CharacterDataStack::push SKIPPED'))
 Write-Host ("--- player ---")
 Write-Host ("reachability player v=1      : {0}" -f (Has 'reachability player\s+v=1'))
 Write-Host ("playerVerified v=1           : {0}" -f (Has 'playerVerified\s+v=1'))

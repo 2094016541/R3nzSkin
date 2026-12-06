@@ -66,18 +66,21 @@ static bool handle_hotkey_impl(WPARAM wParam) noexcept
 			return true;
 
 		const auto playerHash{ fnv::hash_runtime(playerModel) };
+		// 【2026-12-06】gear 走实测偏移读，不再直接访问 base_skin.gear。
+		const auto curSkin{ stack->get_skin() };
 		if (const auto it{ std::ranges::find_if(cheatManager.database->specialSkins,
-			[&skin = stack->base_skin.skin, &ph = playerHash](const SkinDatabase::specialSkin& x) noexcept -> bool
+			[&skin = curSkin, &ph = playerHash](const SkinDatabase::specialSkin& x) noexcept -> bool
 			{
 				return x.champHash == ph && (x.skinIdStart <= skin && x.skinIdEnd >= skin);
 			}) }; it != cheatManager.database->specialSkins.end())
 		{
 			if (it->gears.empty())
 				return true;
-			if (stack->base_skin.gear < static_cast<std::int8_t>(it->gears.size()) - 1)
-				++stack->base_skin.gear;
+			const auto curGear{ stack->get_gear() };
+			if (curGear < static_cast<std::int8_t>(it->gears.size()) - 1)
+				stack->set_gear(static_cast<std::int8_t>(curGear + 1));
 			else
-				stack->base_skin.gear = static_cast<std::int8_t>(0);
+				stack->set_gear(static_cast<std::int8_t>(0));
 			stack->update(true);
 		}
 		return true;
@@ -950,10 +953,14 @@ static void changeModelForObject(const AIBaseCommon* obj, const char* model, con
 	if (!stack)
 		return;
 
-	if (stack->base_skin.skin != skin) {
-		stack->base_skin.skin = skin;
-		stack->stack.clear();
-		stack->push(model, skin);
+	if (stack->get_skin() != skin) {
+		stack->set_skin(skin);
+		// stack 是 std::vector<CharacterStackData>，只有在实测布局与 SDK 声明
+		// 一致时它的位置才可信。不一致时 clear()/push() 会操作错位内存。
+		if (CharacterDataStack::layout_verified()) {
+			stack->stack.clear();
+			stack->push(model, skin);
+		}
 	}
 }
 
@@ -967,8 +974,8 @@ static void changeSkinForObject(const AIBaseCommon* obj, const std::int32_t skin
 	if (!stack)
 		return;
 
-	if (stack->base_skin.skin != skin) {
-		stack->base_skin.skin = skin;
+	if (stack->get_skin() != skin) {
+		stack->set_skin(skin);
 		stack->update(true);
 	}
 }
@@ -1028,7 +1035,7 @@ static AIBaseCommon* verify_player_object(AIBaseCommon* player, std::uintptr_t b
 		if (len < 3 || len >= 40)
 			return nullptr;
 
-		const auto skin{ stack->base_skin.skin };
+		const auto skin{ stack->get_skin() };
 		if (skin < 0 || skin > 200)
 			return nullptr;
 
@@ -1242,13 +1249,14 @@ void Hooks::init() noexcept
 		if (!heroStack)
 			continue;
 
-		if (!heroStack->stack.empty()) {
+		if (CharacterDataStack::layout_verified() && !heroStack->stack.empty()) {
 			// Viego transforms into another champion as 2nd form, our own skin's id may not match for every champion. (same problem exists in sylas) 
 			if (const auto championName{ fnv::hash_runtime(hero->get_model_str() ? hero->get_model_str() : "") }; championName == FNV("Viego") || championName == FNV("Sylas"))
 				continue;
 
-			if (auto& stack{ heroStack->stack.front() }; stack.skin != heroStack->base_skin.skin) {
-				stack.skin = heroStack->base_skin.skin;
+			const auto baseSkin{ heroStack->get_skin() };
+			if (auto& stack{ heroStack->stack.front() }; stack.skin != baseSkin) {
+				stack.skin = baseSkin;
 				heroStack->update(true);
 			}
 		}
@@ -1284,14 +1292,14 @@ void Hooks::init() noexcept
 			if (hash == FNV("JammerDevice") || hash == FNV("SightWard") || hash == FNV("YellowTrinket") || hash == FNV("VisionWard") || hash == FNV("BlueTrinket") || hash == FNV("TestCubeRender10Vision")) {
 				if (!player || owner == player) {
 					if (hash == FNV("TestCubeRender10Vision") && playerHash == FNV("Yone"))
-						changeModelForObject(minion, "Yone", ownerStack->base_skin.skin);
+						changeModelForObject(minion, "Yone", ownerStack->get_skin());
 					else if (hash == FNV("TestCubeRender10Vision"))
 						changeSkinForObject(minion, 0);
 					else
 						changeSkinForObject(minion, cheatManager.config->current_ward_skin_index);
 				}
 			} else if (hash != FNV("SRU_Jungle_Companions") && hash != FNV("DominationScout"))
-				changeSkinForObject(minion, ownerStack->base_skin.skin);
+				changeSkinForObject(minion, ownerStack->get_skin());
 			continue;
 		}
 
@@ -1306,7 +1314,7 @@ void Hooks::init() noexcept
 			&& ((hash == FNV("NunuSnowball") && playerHash == FNV("Nunu"))
 				|| (hash == FNV("KindredWolf") && playerHash == FNV("Kindred"))
 				|| (hash == FNV("QuinnValor") && playerHash == FNV("Quinn"))))
-			changeSkinForObject(minion, playerStack->base_skin.skin);
+			changeSkinForObject(minion, playerStack->get_skin());
 	}
 }
 

@@ -72,15 +72,12 @@ public:
 	std::uint64_t stackOffsetProbe{ 0 };      // 选中的候选（0 = 未选出）
 	bool stackOffsetProbed{ false };          // 是否已经跑过测量
 
-	// 【2026-12-06 新增】model.str 在 CharacterDataStack 内部的实测偏移。
+	// 【2026-12-06 新增】base_skin 相对 CharacterDataStack 块起始的实测偏移。
 	//
 	// 之前硬编码 0x18（假设 CharacterDataStack = { vector(0x18); base_skin }）。
-	// 真机三次探测全部失败（2081 个候选，shaped=0），说明这个布局假设对国服
-	// 不成立。新版探针会就地找到模型名，并记录它相对 block 的真实偏移，
-	// 存到这里供 get_character_data_stack() 的调用方使用。
-	//
-	// 0 表示尚未测出（此时退回 SDK 的默认布局）。
-	std::uint64_t modelStrOffsetProbe{ 0 };
+	// 新版探针在 block 内就地找到 AString 并记录它相对 block 的真实偏移，
+	// 存到这里供 base_skin_offset() 使用。0 表示尚未测出（此时退回 0x18）。
+	std::uint64_t baseSkinOffsetProbe{ 0 };
 
 	// 【2026-12-06】列表指针测量的状态。与 stackOffsetProbe 同构：
 	// listProbed 保证每个进程只扫一次（数据节遍历不便宜），

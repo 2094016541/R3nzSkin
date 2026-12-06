@@ -51,6 +51,7 @@
 #include "fnv_hash.hpp"
 #include "heartbeat.hpp"
 #include "memory.hpp"
+#include "SDK/AIBaseCommon.hpp"
 
 namespace list_probe {
 
@@ -89,22 +90,27 @@ namespace list_probe {
 	// Read a model string out of an AIBaseCommon-like object and classify it.
 	// Returns 0 when the object does not expose a model-shaped string.
 	//
-	// CharacterDataStack layout (see SDK/CharacterStackData.hpp):
-	//   stack+0x18 model.str, +0x20 len, +0x24 cap
-	// The stack pointer itself is read from object+stackOff.
+	// 【2026-12-06 关键修正】CharacterDataStack 是对象的**内联字段**：
+	//   块地址 = obj + stackOff        （SIG_PLAYER 的 add rdi,imm32 算的就是这个）
+	//   块内 base_skin 位置 = baseSkinOff（探针实测，SDK 默认 0x18）
+	//   块内 model 的 AString = { str, len, cap }，str 指向模型名
+	//
+	// 旧实现写死 stack+0x18，且把 obj+stackOff 的第一个字段当指针再解引用。
+	// 现在两处都按实测值走。
 	static int classify_object(std::uint8_t* obj, std::uint64_t stackOff,
-		char* out, std::size_t outSize) noexcept
+		std::uint64_t baseSkinOff, char* out, std::size_t outSize) noexcept
 	{
 		if (!obj || outSize < 8)
 			return 0;
 
 		__try {
 			// Object must at least be readable far enough to hold the field.
-			if (!readable(reinterpret_cast<std::uintptr_t>(obj) + stackOff, 0x28))
+			if (!readable(reinterpret_cast<std::uintptr_t>(obj) + stackOff,
+				baseSkinOff + 0x30))
 				return 0;
 
 			const auto stack{ obj + stackOff };
-			const auto str{ *reinterpret_cast<const char* const*>(stack + 0x18) };
+			const auto str{ *reinterpret_cast<const char* const*>(stack + baseSkinOff) };
 			if (!str)
 				return 0;
 			const auto sp{ reinterpret_cast<std::uintptr_t>(str) };
@@ -144,7 +150,7 @@ namespace list_probe {
 
 	// Validate a ManagerTemplate candidate. Pure SEH body, POD locals only.
 	static bool check_manager(void* objectRaw, std::uint64_t stackOff,
-		list_info& info) noexcept
+		std::uint64_t baseSkinOff, list_info& info) noexcept
 	{
 		if (!objectRaw)
 			return false;
@@ -182,7 +188,7 @@ namespace list_probe {
 			// First element decides the kind and proves the layout.
 			char model[64]{};
 			const int kind{ classify_object(static_cast<std::uint8_t*>(items[0]),
-				stackOff, model, sizeof(model)) };
+				stackOff, baseSkinOff, model, sizeof(model)) };
 			if (kind == 0)
 				return false;
 
@@ -252,13 +258,16 @@ bool Memory::probe_manager_lists(AIBaseCommon* player) noexcept
 	this->listProbed = true;
 
 	const auto stackOff{ offsets::AIBaseCommon::CharacterDataStack };
-	if (stackOff == 0 || stackOff >= 0x1000ull) {
+	if (stackOff == 0 || stackOff >= 0x4000ull) {
 		r3nz_hb::logv("list probe: skipped, stack offset unusable", "off",
 			static_cast<long long>(stackOff));
 		// Leave listProbed set: retrying without a usable stack offset cannot
 		// succeed and would rescan the whole data section every frame.
 		return false;
 	}
+
+	// 块内 base_skin 位置：探针实测值，未测出时用 SDK 默认 0x18。
+	const auto baseSkinOff{ AIBaseCommon::base_skin_offset() };
 
 	list_probe::range ranges[16]{};
 	const int rangeCount{ list_probe::data_ranges(ranges, 16) };
@@ -300,7 +309,7 @@ bool Memory::probe_manager_lists(AIBaseCommon* player) noexcept
 			++scanned;
 
 			list_probe::list_info info{};
-			if (!list_probe::check_manager(candidate, stackOff, info))
+			if (!list_probe::check_manager(candidate, stackOff, baseSkinOff, info))
 				continue;
 
 			info.global_slot = reinterpret_cast<void*>(slot);

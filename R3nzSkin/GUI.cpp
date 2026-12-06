@@ -39,15 +39,18 @@ static void changeTurretSkin(const std::int32_t skinId, const std::int32_t team)
 	const auto playerTeam{ player->get_team() };
 
 	for (auto i{ 0u }; i < turrets->length; ++i) {
-		if (const auto turret{ turrets->list[i] }; turret->get_team() == team) {
-			if (playerTeam == team) {
-				turret->get_character_data_stack()->base_skin.skin = skinId * 2;
-				turret->get_character_data_stack()->update(true);
-			} else {
-				turret->get_character_data_stack()->base_skin.skin = skinId * 2 + 1;
-				turret->get_character_data_stack()->update(true);
-			}
-		}
+		const auto turret{ turrets->list[i] };
+		if (!turret || turret->get_team() != team)
+			continue;
+
+		// 【2026-12-06】stack 可能为空（偏移不可用），每帧路径必须判空；
+		// 字段写入走实测偏移访问器，不再直接访问 base_skin.skin。
+		const auto stack{ turret->get_character_data_stack() };
+		if (!stack)
+			continue;
+
+		stack->set_skin(playerTeam == team ? skinId * 2 : skinId * 2 + 1);
+		stack->update(true);
 	}
 }
 
@@ -129,7 +132,7 @@ void GUI::render() noexcept
 	const bool playerUsable{ playerModel != nullptr && probe_player_usable(player) };
 	const bool heroListOk{ stackFieldsOk && heroes && heroes->list && heroes->length > 0 };
 	const int my_team{ playerUsable ? player->get_team() : 100 };
-	int gear{ playerStack ? playerStack->base_skin.gear : 0 };
+	int gear{ playerStack ? playerStack->get_gear() : 0 };
 
 	// 所有 "player->get_character_data_stack()" 的调用点都改成这个缓存值；
 	// 为空则整段玩家相关 UI 不渲染（见下面的 playerUsable 分支）。
@@ -294,7 +297,7 @@ void GUI::render() noexcept
 									const auto gear{
 										cIdx <= 0 ? static_cast<std::int8_t>(-1)
 										          : static_cast<std::int8_t>(cIdx - 1) };
-									stackSafe->base_skin.gear = gear;
+									stackSafe->set_gear(gear);
 									r3nz_hb::logv("global tab: applying chroma gear", "v", gear);
 									stackSafe->update(true);
 									cheatManager.config->save();

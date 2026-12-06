@@ -13,16 +13,22 @@
 
 class AIBaseCommon : public GameObject {
 public:
-	// 【2026-12-05 崩溃修复】这里的偏移必须当**字段偏移**用，所以必须落在对象内。
+	// 【2026-12-06 关键修正】CharacterDataStack 是**内联字段**，不是指针。
 	//
-	// 事故：SIG_CHARDATASTACK 那条码命中的是 `lea r8,[rbp+0x3648]` 一条**栈上局部
-	// 变量**的 lea。memory.cpp 把它当 RVA 处理（该条目 sub_base=false），于是
-	// offsets::AIBaseCommon::CharacterDataStack 得到 0x1402D0F1A —— 一个**绝对地址**。
-	// 旧实现无条件执行 this + 该值，得到 player+5.4GB 的野指针；真机按 Insert 后
-	// 每帧一次访问冲突，表现为明显卡顿，随后把 ImGui 帧状态搞坏 -> 游戏闪退重连。
+	// 依据：SIG_PLAYER 命中的国服指令序列
+	//     48 8B 3D <disp32>   mov  rdi,[rip+disp32]   ; rdi = 全局玩家对象
+	//     48 85 FF            test rdi,rdi
+	//     74 15               je   +0x15
+	//     48 81 C7 <imm32>    add  rdi,imm32          ; rdi = &CharacterDataStack
+	// 游戏自己就在算 `玩家对象 + imm32`。所以那个 imm32（真机 = 0x1C0）就是
+	// 字段偏移，块地址 = this + imm32。
 	//
-	// 现在：偏移超出合理字段范围就返回 nullptr，由调用方判空放弃。
-	// 换肤不生效可以接受，踩野指针崩游戏不可接受。
+	// 教训：之前四轮探针在 player+off 处取**内容**再当指针解引用，多跳了一层，
+	// 导致 2081 个候选全部 shaped=0。这不是"偏移找得不够远"，是模型错了。
+	//
+	// 【2026-12-05 崩溃事故】这里的偏移必须当字段偏移用，所以要落在对象内。
+	// SIG_CHARDATASTACK 命中的是 `lea r8,[rbp+0x3648]`（栈上局部变量），
+	// 曾被当成 RVA 算出绝对地址 0x1402D0F1A。超出合理范围一律返回 nullptr。
 	//
 	// 【2026-12-06】禁止把返回值当"一定非空"用。调用方必须判空 ——
 	// 这条约定现在由 28 处调用点遵守，新代码也必须遵守。
@@ -41,19 +47,21 @@ public:
 		return off != 0 && off < kMaxFieldOffset;
 	}
 
-	// 【2026-12-06 关键】按**实测**偏移读出模型名指针。
+	// 【2026-12-06】base_skin 在 CharacterDataStack 块内的实测偏移。
 	//
-	// 为什么需要它：SDK/CharacterDataStack.hpp 的结构体假设 base_skin.model
-	// 位于 stack+0x18。真机三次探测（125 / 2081 / imm=0x1C0）全部失败，
-	// 说明国服的这个布局与假设不同。新版探针会在 block 内就地找到模型名，
-	// 并把真实偏移记进 cheatManager.memory->modelStrOffsetProbe。
-	//
-	// 实现放在 .cpp：它需要 __try/__except，而 SEH 不适合写在头文件的内联
-	// 函数里（需要 Windows.h，且不同 TU 的编译选项可能不同）。
-	[[nodiscard]] const char* get_model_str() const noexcept;
+	// SDK 的结构体假设它是 0x18（std::vector 占 24 字节）。探针不假设这一点，
+	// 而是在 block 内就地找到真实 AString 并记录位置。未测出时退回 0x18。
+	[[nodiscard]] static std::uint64_t base_skin_offset() noexcept;
 
-	// 实测的 model.str 在 block 内的偏移；未测出时用结构体默认的 0x18。
-	[[nodiscard]] static std::uint64_t model_str_offset() noexcept;
+	// 按实测偏移读出模型名字符串。
+	//
+	// 为什么需要它：热键路径原来写 stack->base_skin.model.str，走的是未经
+	// 证实的结构体布局。布局不对时每次按键都在 SEH 内触发一次访问冲突 ——
+	// 异常分发本身就要几十微秒，连按几次就是肉眼可见的卡顿，最终可能把
+	// ImGui 帧状态搞坏导致闪退。
+	//
+	// 现在：读不到就返回 nullptr，不需要靠异常兜底。
+	[[nodiscard]] const char* get_model_str() const noexcept;
 
 	// 【2026-12-06 防复发】偏移不可用时的原因归类，供界面与日志区分
 	// "还没测出来" 与 "测出来是错的"。
@@ -74,9 +82,10 @@ public:
 	}
 
 private:
-	// 0x1000 = 4 KiB。任何游戏对象字段都不可能落在这个范围之外；
-	// 一旦超出，说明特征码命中的不是字段偏移（栈 lea / 代码地址 / 未解析）。
-	static constexpr std::uint64_t kMaxFieldOffset{ 0x1000 };
+	// 0x4000 = 16 KiB。CharacterDataStack 实测在 0x1C0，而任何游戏对象字段都
+	// 不会超过 16 KiB（探针的扫描上界也是 0x4000）。一旦超出，说明特征码命中
+	// 的不是字段偏移（栈 lea / 代码地址 / 未解析）。
+	static constexpr std::uint64_t kMaxFieldOffset{ 0x4000 };
 
 public:
 
