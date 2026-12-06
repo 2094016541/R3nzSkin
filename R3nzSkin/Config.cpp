@@ -41,7 +41,7 @@ void Config::save() noexcept
 	// 现在：先取 stack，判空再解引用；拿不到就不写这个键（其余设置照常保存）。
 	if (player) {
 		if (const auto stack{ player->get_character_data_stack() }; stack) {
-			const auto model{ stack->base_skin.model.str };
+			const auto model{ player->get_model_str() };
 			if (model && model[0])
 				config_json[std::string(model) + ".current_combo_skin_index"] = this->current_combo_skin_index;
 		}
@@ -89,7 +89,7 @@ void Config::load() noexcept
 	// 原来无条件链式解引用 -> 启动阶段就踩空。
 	if (player) {
 		if (const auto stack{ player->get_character_data_stack() }; stack) {
-			const auto model{ stack->base_skin.model.str };
+			const auto model{ player->get_model_str() };
 			if (model && model[0])
 				this->current_combo_skin_index =
 					config_json.value(std::string(model) + ".current_combo_skin_index", 0);

@@ -62,7 +62,7 @@ static bool probe_player_usable(void* playerRaw) noexcept
 	__try {
 		const auto stack{ player->get_character_data_stack() };
 		if (!stack) return false;
-		const char* model{ stack->base_skin.model.str };
+		const char* model{ static_cast<const AIBaseCommon*>(playerRaw)->get_model_str() };
 		if (!model) return false;
 		const volatile char probe{ model[0] };
 		(void)probe;
@@ -123,7 +123,10 @@ void GUI::render() noexcept
 	// （每帧重取一次成本可忽略，而且必须重取：英雄可能在局内变身）。
 	const bool stackFieldsOk{ AIBaseCommon::stack_offset_usable() };
 	const auto playerStack{ (stackFieldsOk && player) ? player->get_character_data_stack() : nullptr };
-	const bool playerUsable{ playerStack != nullptr && probe_player_usable(player) };
+	// 【2026-12-06】模型名走实测偏移读取，不再依赖
+	// stack->base_skin.model.str 这个结构体假设（真机已证明该假设不成立）。
+	const char* playerModel{ (player && playerStack) ? player->get_model_str() : nullptr };
+	const bool playerUsable{ playerModel != nullptr && probe_player_usable(player) };
 	const bool heroListOk{ stackFieldsOk && heroes && heroes->list && heroes->length > 0 };
 	const int my_team{ playerUsable ? player->get_team() : 100 };
 	int gear{ playerStack ? playerStack->base_skin.gear : 0 };
@@ -196,120 +199,12 @@ void GUI::render() noexcept
 	{
 		ImGui::rainbowText();
 		if (ImGui::BeginTabBar("TabBar", ImGuiTabBarFlags_Reorderable | ImGuiTabBarFlags_FittingPolicyScroll | ImGuiTabBarFlags_NoTooltip)) {
-			if (playerUsable) {
-				if (ImGui::BeginTabItem("本人")) {
-					auto& values{ cheatManager.database->champions_skins[fnv::hash_runtime(stackSafe->base_skin.model.str)] };
-					ImGui::Text("本人皮肤设置:");
-
-					if (ImGui::Combo("当前皮肤", &cheatManager.config->current_combo_skin_index, vector_getter_skin, static_cast<void*>(&values), values.size() + 1))
-						if (cheatManager.config->current_combo_skin_index > 0)
-							player->change_skin(values[cheatManager.config->current_combo_skin_index - 1].model_name, values[cheatManager.config->current_combo_skin_index - 1].skin_id);
-
-					const auto playerHash{ fnv::hash_runtime(stackSafe->base_skin.model.str) };
-					if (const auto it{ std::ranges::find_if(cheatManager.database->specialSkins,
-					[&skin = stackSafe->base_skin.skin, &ph = playerHash](const SkinDatabase::specialSkin& x) noexcept -> bool
-						{
-						   return x.champHash == ph && (x.skinIdStart <= skin && x.skinIdEnd >= skin);
-						})
-						}; it != cheatManager.database->specialSkins.end())
-					{
-						gear = stackSafe->base_skin.gear;
-
-						if (ImGui::Combo("当前形态", &gear, vector_getter_gear, static_cast<void*>(&it->gears), it->gears.size())) {
-							stackSafe->base_skin.gear = static_cast<std::int8_t>(gear);
-							stackSafe->update(true);
-						}
-						ImGui::Separator();
-					}
-
-					if (ImGui::Combo("当前饰品皮肤", &cheatManager.config->current_combo_ward_index, vector_getter_ward_skin, static_cast<void*>(&cheatManager.database->wards_skins), cheatManager.database->wards_skins.size() + 1))
-						cheatManager.config->current_ward_skin_index = cheatManager.config->current_combo_ward_index == 0 ? -1 : cheatManager.database->wards_skins.at(cheatManager.config->current_combo_ward_index - 1).first;
-					footer();
-					ImGui::EndTabItem();
-				}
-			}
-
-			static std::int32_t temp_heroes_length = 0;
-			if (heroListOk) temp_heroes_length = heroes->length;
-			if (heroListOk && temp_heroes_length > 1)
-			{
-				if (ImGui::BeginTabItem("其他英雄")) {
-					ImGui::Text("其他英雄皮肤设置:");
-					std::int32_t last_team{ 0 };
-					for (auto i{ 0u }; i < heroes->length; ++i) {
-						const auto hero{ heroes->list[i] };
-
-						// 【2026-12-06 崩溃修复】heroes->list[i] 可能为空（列表长度
-						// 与实际元素数不同步是常见的瞬时状态）。原实现直接解引用
-						// hero->get_character_data_stack()，空指针立刻踩空。
-						if (!hero || hero == player)
-						{
-							continue;
-						}
-
-						// 每个 hero 的 stack 单独取、单独判空。偏移不可用时
-						// get_character_data_stack() 返回 nullptr，这里直接跳过，
-						// 绝不把 nullptr 交给下面的链式解引用。
-						const auto heroStack{ hero->get_character_data_stack() };
-						if (!heroStack)
-							continue;
-
-						const auto champion_name_hash{ fnv::hash_runtime(heroStack->base_skin.model.str) };
-						if (champion_name_hash == FNV("PracticeTool_TargetDummy"))
-						{
-							temp_heroes_length = heroes->length - 1;
-							continue;
-						}
-
-						const auto hero_team{ hero->get_team() };
-						const auto is_enemy{ hero_team != my_team };
-
-						if (last_team == 0 || hero_team != last_team) {
-							if (last_team != 0)
-								ImGui::Separator();
-							if (is_enemy)
-								ImGui::Text(" 敌方英雄");
-							else
-								ImGui::Text(" 友方英雄");
-							last_team = hero_team;
-						}
-
-						auto& config_array{ is_enemy ? cheatManager.config->current_combo_enemy_skin_index : cheatManager.config->current_combo_ally_skin_index };
-						const auto [fst, snd] { config_array.insert({ champion_name_hash, 0 }) };
-
-						// 【2026-12-05 修 0xC0000005】原实现无条件调 get_name()->c_str()。
-						// get_name() 是 CLASS_GETTER_P，返回 const std::string*，
-						// 内部读 offsets::GameObject::Name 这个偏移。国服该偏移
-						// 未经验证，返回的可能不是有效 std::string —— 直接 ->c_str()
-						// 就是访问冲突。真机 17:12:00 记录的 code=0xC0000005 正是此处。
-						//
-						// 现在优先用 model.str（来自 CharacterDataStack，已验证可用），
-						// 只有在用户明确选择"按玩家名显示"且 get_name() 非空时才用玩家名。
-						const char* display_name{ nullptr };
-						if (cheatManager.config->heroName) {
-							display_name = heroStack->base_skin.model.str;
-						} else {
-							const auto name_obj{ hero->get_name() };
-							display_name = (name_obj && !name_obj->empty())
-								? name_obj->c_str()
-								: heroStack->base_skin.model.str;
-						}
-						if (!display_name)
-							display_name = "?";
-
-						std::snprintf(this->str_buffer, sizeof(this->str_buffer),
-							cheatManager.config->heroName ? "HeroName: [ %s ]##%X" : "PlayerName: [ %s ]##%X",
-							display_name, reinterpret_cast<std::uintptr_t>(hero));
-
-						auto& values{ cheatManager.database->champions_skins[champion_name_hash] };
-						if (ImGui::Combo(str_buffer, &fst->second, vector_getter_skin, static_cast<void*>(&values), values.size() + 1))
-							if (fst->second > 0)
-								hero->change_skin(values[fst->second - 1].model_name, values[fst->second - 1].skin_id);
-					}
-					footer();
-					ImGui::EndTabItem();
-				}
-			}
+			// 【2026-12-06 按用户要求重做】
+			// 删掉「本人」与「其他英雄」两个标签页：
+			//   · 用户只要改**自己**的皮肤，不需要改队友/敌人的
+			//   · 少两个标签页 = 少两处会解引用 heroList 的地方
+			//     （heroList 的特征码在国服 resolved=0，本来也用不了）
+			// 现在只剩一个「全局皮肤」页，它就是"改我自己的皮肤"。
 
 			if (ImGui::BeginTabItem("全局皮肤")) {
 				ImGui::Text("全局皮肤设置:");
@@ -348,7 +243,7 @@ void GUI::render() noexcept
 					ImGui::TextDisabled("若持续出现，请查看日志里的 stack probe 行。");
 				} else {
 					const auto champHash{
-						fnv::hash_runtime(stackSafe->base_skin.model.str) };
+						fnv::hash_runtime(playerModel ? playerModel : "") };
 					auto& values{ cheatManager.database->champions_skins[champHash] };
 
 					if (values.empty()) {
@@ -368,7 +263,7 @@ void GUI::render() noexcept
 								cheatManager.config->save();
 							} else {
 								// 选回"默认"：用英雄自身模型名 + skin 0
-								const auto model{ stackSafe->base_skin.model.str };
+								const auto model{ playerModel };
 								if (model)
 									player->change_skin(model, 0);
 							}
@@ -451,65 +346,26 @@ void GUI::render() noexcept
 					ImGui::Separator();
 				}
 
-				// C8/M8: "Change Nick" 已移除。
-				// 该功能经 AString__Assign 改写游戏自有字符串（指针+长度+容量三处），
-				// 与换肤无关，却把写入面从 model/skin/gear 扩散到对象名字段。
-				// 为收窄可检测面，此处不再提供入口。
-
-				// 【2026-12-06 崩溃修复】这两个按钮原来完全不判 heroListOk：
-				// 即使 heroes 为 nullptr 也照样执行 `for (i < heroes->length)`，
-				// 打开「其它设置」标签页点一下就是访问冲突。
-				// 另外每个 hero 的 stack 也要单独判空。
-				if (ImGui::Button("除本人外全部恢复默认")) {
-					for (auto& val : cheatManager.config->current_combo_enemy_skin_index | std::views::values)
-						val = 1;
-
-					for (auto& val : cheatManager.config->current_combo_ally_skin_index | std::views::values)
-						val = 1;
-
-					for (auto i{ 0u }; heroListOk && i < heroes->length; ++i) {
-						const auto hero{ heroes->list[i] };
-						if (!hero || hero == player)
-							continue;
-						if (const auto st{ hero->get_character_data_stack() }; st)
-							hero->change_skin(st->base_skin.model.str, 0);
-					}
-				} ImGui::hoverInfo("把所有英雄（本人除外）的皮肤恢复为默认。");
-
-				if (ImGui::Button("随机皮肤")) {
-					for (auto i{ 0u }; heroListOk && i < heroes->length; ++i) {
-						const auto hero{ heroes->list[i] };
-						if (!hero)
-							continue;
-
-						const auto st{ hero->get_character_data_stack() };
-						if (!st)
-							continue;
-
-						const auto championHash{ fnv::hash_runtime(st->base_skin.model.str) };
-
-						if (championHash == FNV("PracticeTool_TargetDummy"))
-							continue;
-
-						const auto skinCount{ cheatManager.database->champions_skins[championHash].size() };
-						// 【2026-12-06】空表时 skinCount==0，random(1,0) 返回 0，
-						// 随后 skinDatabase[-1] 越界。必须先判空表。
-						if (skinCount == 0)
-							continue;
-
-						auto& skinDatabase{ cheatManager.database->champions_skins[championHash] };
-						auto& config{ (hero->get_team() != my_team) ? cheatManager.config->current_combo_enemy_skin_index : cheatManager.config->current_combo_ally_skin_index };
-
-						if (hero == player) {
-							cheatManager.config->current_combo_skin_index = random(1ull, skinCount);
-							hero->change_skin(skinDatabase[cheatManager.config->current_combo_skin_index - 1].model_name, skinDatabase[cheatManager.config->current_combo_skin_index - 1].skin_id);
-						} else {
-							auto& data{ config[championHash] };
-							data = random(1ull, skinCount);
-							hero->change_skin(skinDatabase[data - 1].model_name, skinDatabase[data - 1].skin_id);
+				// 【2026-12-06 按用户要求删除】
+				// 原来这里有两个按钮：「除本人外全部恢复默认」与「随机皮肤」。
+				// 两者都要遍历 heroList 才能改别人的皮肤，而用户明确说
+				// "我不需要修改其他人的皮肤"。删掉之后：
+				//   · 少了一条会解引用 heroList 的路径（国服该特征码 resolved=0）
+				//   · 少了 random(1,0) -> 下标 -1 的越界风险
+				//   · 界面只剩"改我自己"这一件事，符合需求
+				//
+				// 保留一个只作用于自己的随机按钮：需求是"改自己的皮肤"，
+				// 这个功能仍然属于该范围。
+				if (playerUsable) {
+					if (ImGui::Button("随机我的皮肤")) {
+						if (const auto& vals{ cheatManager.database->champions_skins[fnv::hash_runtime(playerModel)] };
+							!vals.empty()) {
+							const auto pick{ random(1ull, vals.size()) };
+							cheatManager.config->current_combo_skin_index = static_cast<std::int32_t>(pick);
+							player->change_skin(vals[pick - 1].model_name, vals[pick - 1].skin_id);
 						}
-					}
-				} ImGui::hoverInfo("随机更换所有英雄的皮肤。");
+					} ImGui::hoverInfo("只随机更换你自己英雄的皮肤。");
+				}
 
 				ImGui::SliderFloat("字体缩放", &cheatManager.config->fontScale, 1.0f, 2.0f, "%.3f");
 				if (ImGui::GetIO().FontGlobalScale != cheatManager.config->fontScale) {

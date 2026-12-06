@@ -1062,15 +1062,20 @@ void Memory::refresh_runtime_pointers() noexcept
 		}
 	};
 
-	// 只在原本为空时补齐，不覆盖已有值（精确结果永远优先）。
-	if (!this->localPlayer)
-		this->localPlayer = static_cast<AIBaseCommon*>(rd(offsets::global::Player));
-	if (!this->heroList)
-		this->heroList = static_cast<ManagerTemplate<AIHero>*>(rd(offsets::global::ManagerTemplate_AIHero_));
-	if (!this->minionList)
-		this->minionList = static_cast<ManagerTemplate<AIMinionClient>*>(rd(offsets::global::ManagerTemplate_AIMinionClient_));
-	if (!this->turretList)
-		this->turretList = static_cast<ManagerTemplate<AITurret>*>(rd(offsets::global::ManagerTemplate_AITurret_));
+	// 【2026-12-06 修正】原来只在"原本为空"时补齐，这留下了一个死角：
+	//
+	//   localPlayer 一旦被赋成一个**非空但已失效**的指针（例如选人阶段的
+	//   对象，进对局后被释放/换成另一个），`if (!this->localPlayer)` 就再也
+	//   不会更新它。真机日志里 player=0x93B24020 的 RAW DUMP 全是浮点矩阵
+	//   数据，正是这种"非空但错了"的情形 —— 探针在这个地址上扫 0x4000
+	//   字节当然找不到模型名。
+	//
+	//   槽位读取是 O(1)，每 3 秒一次的成本可以忽略，所以这里改成**每次重读**。
+	//   以槽位内容为准，而不是以手里的旧指针为准。
+	this->localPlayer     = static_cast<AIBaseCommon*>(rd(offsets::global::Player));
+	this->heroList        = static_cast<ManagerTemplate<AIHero>*>(rd(offsets::global::ManagerTemplate_AIHero_));
+	this->minionList      = static_cast<ManagerTemplate<AIMinionClient>*>(rd(offsets::global::ManagerTemplate_AIMinionClient_));
+	this->turretList      = static_cast<ManagerTemplate<AITurret>*>(rd(offsets::global::ManagerTemplate_AITurret_));
 	if (!this->championManager)
 		this->championManager = static_cast<ChampionManager*>(rd(offsets::global::ChampionManager));
 }

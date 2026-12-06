@@ -21,25 +21,12 @@
 
 LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-static inline void testFunc() noexcept
-{
-	// The codes you write here are executed when you press the F7 key in the game.
-	
-	// Example Func
-	const auto minions{ cheatManager.memory->minionList };
-	for (auto i{ 0u }; i < minions->length; ++i) {
-		const auto minion{ minions->list[i] };
-		const auto owner{ minion->getGoldRedirectTarget() };
-		cheatManager.logger->addLog("小兵: %s\n\t模型名: %s\n\t", minion->get_name()->c_str(), minion->get_character_data_stack()->base_skin.model.str);
-		if (owner)
-			cheatManager.logger->addLog("归属者: %s\n\t\t模型名: %s\n\t", owner->get_name()->c_str(), owner->get_character_data_stack()->base_skin.model.str);
-		cheatManager.logger->addLog("是否线上小兵: %d\n\t", minion->isLaneMinion());
-		cheatManager.logger->addLog("是否大型野怪: %d\n\t", minion->isEliteMinion());
-		cheatManager.logger->addLog("是否史诗野怪: %d\n\t", minion->isEpicMinion());
-		cheatManager.logger->addLog("是否小兵: %d\n\t", minion->isMinion());
-		cheatManager.logger->addLog("是否野怪: %d\n\n", minion->isJungle());
-	}
-}
+// 【2026-12-06 删除】testFunc() 原本是 F7 触发的调试输出。
+//
+// 它没有任何判空：minions 为 nullptr 时 `minions->length` 立刻访问冲突；
+// get_name()->c_str() 也就没有验证过（国服 SIG_* 全部未命中，偏移不可信）。
+// 真机上按 F7 就是一次崩溃，而它与换肤功能无关，因此整段删除，
+// 同时把 F7 键位一起释放，避免留下一个"能按但会崩"的空入口。
 
 // 【2026-12-05 闪退修复】快捷键的实际处理体。
 //
@@ -57,16 +44,28 @@ static bool handle_hotkey_impl(WPARAM wParam) noexcept
 {
 	const auto player{ cheatManager.memory->localPlayer };
 
-	// Ctrl+5：切换形态（gear）。唯一不依赖 config 开关的按键。
+	// 【2026-12-06 卡顿/闪退修复】
+	// 这里原来用 stack->base_skin.model.str 取模型名，走的是未经证实的
+	// 结构体布局（真机三次探测都失败）。布局不对时每次按键都在 SEH 内
+	// 触发一次访问冲突 —— 异常分发本身就要几十微秒，连按几次就是
+	// 肉眼可见的卡顿，最终可能把 ImGui 帧状态搞坏导致闪退。
+	//
+	// 现在统一走 AIBaseCommon::get_model_str()：它按实测偏移读，读不到
+	// 就返回 nullptr，不需要靠异常来兜底。
+	const char* playerModel{ player ? player->get_model_str() : nullptr };
+	if (!playerModel)
+		return true;
+
+	// Ctrl+5：切换形态（gear）。
 	if (wParam == 0x35) {
-		if (!(::GetAsyncKeyState(VK_LCONTROL) & 0x8000) || !player)
+		if (!(::GetAsyncKeyState(VK_LCONTROL) & 0x8000))
 			return true;
 
 		const auto stack{ player->get_character_data_stack() };
 		if (!stack)
 			return true;
 
-		const auto playerHash{ fnv::hash_runtime(stack->base_skin.model.str) };
+		const auto playerHash{ fnv::hash_runtime(playerModel) };
 		if (const auto it{ std::ranges::find_if(cheatManager.database->specialSkins,
 			[&skin = stack->base_skin.skin, &ph = playerHash](const SkinDatabase::specialSkin& x) noexcept -> bool
 			{
@@ -84,20 +83,13 @@ static bool handle_hotkey_impl(WPARAM wParam) noexcept
 		return true;
 	}
 
-	// 快捷换肤：PageUp / PageDown。必须有 player 且 stack 可用才动。
+	// 快捷换肤：PageUp / PageDown。
 	if (cheatManager.config->quickSkinChange
 		&& (wParam == cheatManager.config->nextSkinKey.getKey()
 			|| wParam == cheatManager.config->previousSkinKey.getKey()))
 	{
-		if (!player)
-			return true;
-
-		const auto stack{ player->get_character_data_stack() };
-		if (!stack)
-			return true;
-
 		const auto& values{
-			cheatManager.database->champions_skins[fnv::hash_runtime(stack->base_skin.model.str)] };
+			cheatManager.database->champions_skins[fnv::hash_runtime(playerModel)] };
 		if (values.empty())
 			return true;
 
@@ -113,16 +105,13 @@ static bool handle_hotkey_impl(WPARAM wParam) noexcept
 		}
 
 		const auto idx{ cheatManager.config->current_combo_skin_index };
-		if (idx > 0 && idx <= count)
+		if (idx > 0 && idx <= count) {
+			r3nz_hb::logv("hotkey: change_skin", "idx", idx);
 			player->change_skin(values[idx - 1].model_name, values[idx - 1].skin_id);
+		}
 
 		cheatManager.hooks->requestForceApply();
 		cheatManager.config->save();
-		return true;
-	}
-
-	if (wParam == VK_F7) {
-		testFunc();
 		return true;
 	}
 
@@ -1016,7 +1005,7 @@ static AIBaseCommon* verify_player_object(AIBaseCommon* player, std::uintptr_t b
 		const auto stack{ player->get_character_data_stack() };
 		if (!stack)
 			return nullptr;
-		const char* model{ stack->base_skin.model.str };
+		const char* model{ player->get_model_str() };
 		if (!model)
 			return nullptr;
 
@@ -1170,7 +1159,7 @@ void Hooks::init() noexcept
 	const auto playerStack{ player ? player->get_character_data_stack() : nullptr };
 
 	static const auto playerHash{
-		playerStack ? fnv::hash_runtime(playerStack->base_skin.model.str) : 0u };
+		playerStack ? fnv::hash_runtime(player->get_model_str() ? player->get_model_str() : "") : 0u };
 
 	// 【2026-12-04 修复】原实现是 std::call_once(change_skins, ...)，
 	// 这意味着"给自己和队友/敌人下发皮肤"这段逻辑在整个进程生命周期里**只会执行一次**。
@@ -1195,7 +1184,7 @@ void Hooks::init() noexcept
 
 		if (player && playerStack) {
 			if (cheatManager.config->current_combo_skin_index > 0) {
-				const auto& values{ cheatManager.database->champions_skins[fnv::hash_runtime(playerStack->base_skin.model.str)] };
+				const auto& values{ cheatManager.database->champions_skins[fnv::hash_runtime(player->get_model_str() ? player->get_model_str() : "")] };
 				const auto idx{ cheatManager.config->current_combo_skin_index - 1 };
 				if (idx >= 0 && static_cast<std::size_t>(idx) < values.size()) {
 					r3nz_hb::log("Hooks::init -> player->change_skin (self)");
@@ -1221,7 +1210,7 @@ void Hooks::init() noexcept
 			if (!heroStack)
 				continue;
 
-			const auto champion_name_hash{ fnv::hash_runtime(heroStack->base_skin.model.str) };
+			const auto champion_name_hash{ fnv::hash_runtime(hero->get_model_str() ? hero->get_model_str() : "") };
 			if (champion_name_hash == FNV("PracticeTool_TargetDummy"))
 				continue;
 
@@ -1255,7 +1244,7 @@ void Hooks::init() noexcept
 
 		if (!heroStack->stack.empty()) {
 			// Viego transforms into another champion as 2nd form, our own skin's id may not match for every champion. (same problem exists in sylas) 
-			if (const auto championName{ fnv::hash_runtime(heroStack->base_skin.model.str) }; championName == FNV("Viego") || championName == FNV("Sylas"))
+			if (const auto championName{ fnv::hash_runtime(hero->get_model_str() ? hero->get_model_str() : "") }; championName == FNV("Viego") || championName == FNV("Sylas"))
 				continue;
 
 			if (auto& stack{ heroStack->stack.front() }; stack.skin != heroStack->base_skin.skin) {
@@ -1284,7 +1273,7 @@ void Hooks::init() noexcept
 		if (!minionStack)
 			continue;
 
-		const auto hash{ fnv::hash_runtime(minionStack->base_skin.model.str) };
+		const auto hash{ fnv::hash_runtime(minion->get_model_str() ? minion->get_model_str() : "") };
 
 		if (const auto owner{ minion->getGoldRedirectTarget() }; owner) {
 			// 【2026-12-06】owner 的 stack 同样要判空。

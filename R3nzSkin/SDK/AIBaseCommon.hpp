@@ -41,6 +41,20 @@ public:
 		return off != 0 && off < kMaxFieldOffset;
 	}
 
+	// 【2026-12-06 关键】按**实测**偏移读出模型名指针。
+	//
+	// 为什么需要它：SDK/CharacterDataStack.hpp 的结构体假设 base_skin.model
+	// 位于 stack+0x18。真机三次探测（125 / 2081 / imm=0x1C0）全部失败，
+	// 说明国服的这个布局与假设不同。新版探针会在 block 内就地找到模型名，
+	// 并把真实偏移记进 cheatManager.memory->modelStrOffsetProbe。
+	//
+	// 实现放在 .cpp：它需要 __try/__except，而 SEH 不适合写在头文件的内联
+	// 函数里（需要 Windows.h，且不同 TU 的编译选项可能不同）。
+	[[nodiscard]] const char* get_model_str() const noexcept;
+
+	// 实测的 model.str 在 block 内的偏移；未测出时用结构体默认的 0x18。
+	[[nodiscard]] static std::uint64_t model_str_offset() noexcept;
+
 	// 【2026-12-06 防复发】偏移不可用时的原因归类，供界面与日志区分
 	// "还没测出来" 与 "测出来是错的"。
 	enum class stack_offset_state {
