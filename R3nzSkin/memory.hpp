@@ -83,6 +83,21 @@ public:
 	// 因此命中情况只能从进程内部导出，再离线分析。
 	void dumpSignatureReport() const noexcept;
 
+	// 【2026-12-06 新增】从 SIG_PLAYER 的命中指令里解出
+	// AIBaseCommon::CharacterDataStack 的字段偏移。
+	//
+	// 命中的国服码是
+	//     48 8B 3D <disp32>   mov  rdi,[rip+disp32]
+	//     48 85 FF            test rdi,rdi
+	//     74 15               je   +0x15
+	//     48 81 C7 <imm32>    add  rdi,imm32        <- rdi = &CharacterDataStack
+	// 游戏代码自己就在用 `玩家对象 + imm32`，所以 imm32 就是字段偏移。
+	// 这是唯一不需要扫描、不需要猜的来源。
+	//
+	// 成功时写入 offsets::AIBaseCommon::CharacterDataStack 并返回该值；
+	// 返回 0 表示没取到。fp 可为 nullptr（只写心跳，不写报告）。
+	std::uint64_t recover_stack_offset_from_player_sig(FILE* fp) const noexcept;
+
 	// 【2026-12-04】轻量刷新 GameClient：只读已解析的槽位，不做任何特征码扫描。
 	//
 	// 为什么需要它：DllAttach 的等待循环原来靠重复调 Search(true) 来"再试一次"，

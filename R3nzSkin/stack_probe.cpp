@@ -338,6 +338,25 @@ bool Memory::probe_character_data_stack(AIBaseCommon* player) noexcept
 
 	this->stackOffsetProbed = true;
 
+	// ===================================================================
+	// 【2026-12-06 关键修复】先从 SIG_PLAYER 的指令里直接解出偏移。
+	//
+	// 这一步必须排在所有扫描之前：它不需要扫、不需要猜，直接读游戏
+	// 自己在用的 `add rdi, imm32`。真机 14:32 的日志证明扫描法彻底走不通：
+	//     tried=2081 shaped=0 r1_unreadable=0 r2_nullstr=1843 r3_badchars=238 r4_notintable=0
+	// 2081 个候选里没有一个能读出模型名，说明真实的 CharacterDataStack
+	// 不在 [0, 0x2000) 这个窗口里 —— 继续扩大窗口只是换一个猜法。
+	// ===================================================================
+	{
+		const auto recovered{ this->recover_stack_offset_from_player_sig(nullptr) };
+		if (recovered != 0) {
+			r3nz_hb::logv("stack probe: offset from SIG_PLAYER imm", "off",
+				static_cast<long long>(recovered));
+		} else {
+			r3nz_hb::log("stack probe: SIG_PLAYER imm unavailable, will sweep");
+		}
+	}
+
 	const auto current{ offsets::AIBaseCommon::CharacterDataStack };
 
 	// ---- Stage 1: raw dump, so the layout becomes evidence ----------------
@@ -350,8 +369,15 @@ bool Memory::probe_character_data_stack(AIBaseCommon* player) noexcept
 	}
 
 	{
-		static constexpr std::uint64_t kDumpOffsets[]{ 0x30, 0x38, 0x40, 0x48, 0x50, 0x58 };
-		const auto d{ stack_probe::raw_dump(player, kDumpOffsets, 6) };
+		// Dump the regions most likely to hold CharacterDataStack. The previous
+		// list only covered 0x30..0x58, which is why a real offset outside that
+		// window could never be observed. The SIG_PLAYER imm is applied first
+		// (above), so this dump is diagnostic evidence rather than the search.
+		static constexpr std::uint64_t kDumpOffsets[]{
+			0x30, 0x38, 0x40, 0x48, 0x50, 0x58,
+			0x100, 0x200, 0x300, 0x400, 0x500, 0x600,
+		};
+		const auto d{ stack_probe::raw_dump(player, kDumpOffsets, 12) };
 		char head[96]{};
 		wsprintfA(head, "dumped=%ld (see following lines)", static_cast<long>(d.dumped));
 		r3nz_hb::log("stack probe: RAW DUMP", head);
@@ -374,15 +400,33 @@ bool Memory::probe_character_data_stack(AIBaseCommon* player) noexcept
 		}
 	}
 
-	// ---- Sanity: is the signature offset even usable? ---------------------
-	if (current != 0 && current < 0x1000ull) {
+	// ---- 优先验证刚从 SIG_PLAYER 指令里解出的偏移 ------------------------
+	//
+	// 这个偏移来自游戏自己的代码，可信度远高于任何扫描结果。因此校验标准
+	// 放宽到"模型名形状合法"即可，不再强制命中编译进来的皮肤表 ——
+	// 皮肤表可能因大小写/前缀差异而 miss，那不该否决一个由游戏指令
+	// 直接给出的偏移。
+	if (current != 0 && current < 0x100000ull) {
 		const auto v{ stack_probe::check_candidate(player, current) };
-		if (v.reason == 4 && stack_probe::model_matches_table_row(v.model)) {
+		if (v.reason == 4) {
 			this->stackOffsetProbe = current;
-			r3nz_hb::logv("stack probe: signature offset verified", "off",
-				static_cast<long long>(current));
+			char detail[192]{};
+			wsprintfA(detail, "off=0x%I64X model=%s len=%ld skin=%ld (from SIG_PLAYER imm)",
+				static_cast<unsigned long long>(current), v.model,
+				static_cast<long>(v.len), static_cast<long>(v.skin));
+			r3nz_hb::log("stack probe: ACCEPTED", detail);
+
+			// 顺带记录它是否也在皮肤表里，便于判断后续匹配问题。
+			r3nz_hb::logv("stack probe: model in skin table", "v",
+				stack_probe::model_matches_table_row(v.model) ? 1 : 0);
 			return true;
 		}
+
+		// reason 1/2/3 说明这个偏移读不出模型名，记录下来继续扫描兜底。
+		char miss[128]{};
+		wsprintfA(miss, "off=0x%I64X reason=%d",
+			static_cast<unsigned long long>(current), v.reason);
+		r3nz_hb::log("stack probe: SIG_PLAYER imm not usable", miss);
 	}
 
 	r3nz_hb::logv("stack probe: sweeping candidates", "sigOff", static_cast<long long>(current));

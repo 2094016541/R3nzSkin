@@ -220,6 +220,95 @@ void Memory::update(bool gameClient) noexcept
 	}
 }
 
+// ===================================================================
+// 【2026-12-06 新增】从 SIG_PLAYER 的命中指令里直接读出
+// AIBaseCommon::CharacterDataStack 的字段偏移。
+//
+// 这是**唯一权威来源**，不需要扫描、不需要猜：
+//
+//   命中的国服码（SIG_PLAYER 第一条）：
+//       48 8B 3D <disp32>   mov  rdi, [rip+disp32]   ; rdi = 全局玩家对象
+//       48 85 FF            test rdi, rdi
+//       74 15               je   +0x15
+//       48 81 C7 <imm32>    add  rdi, imm32           ; rdi = &CharacterDataStack
+//
+//   游戏自己的代码在用 `玩家对象 + imm32` 当 CharacterDataStack 用，
+//   所以 imm32 就是那个字段偏移。
+//
+// 为什么之前的扫描全部失败（真机 14:32 那局）：
+//   · SIG_CHARDATASTACK 命中的是 `lea r8,[rbp+0x3648]` —— 栈上局部变量，
+//     算出来是绝对地址 0x1402D0F1A，不是字段偏移；
+//   · 探针在 [0, 0x2000) 漫扫 2081 个候选，结果 shaped=0、r2_nullstr=1843，
+//     说明真实的 CharacterDataStack 根本不在这个窗口内；
+//   · 而 SIG_PLAYER 的 imm32 就在指令里明写着。
+//
+// 返回值：取到的偏移（已写入 offsets 并返回），0 表示没取到。
+// 参数 fp 可以为 nullptr（此时不写详细报告，只写心跳）。
+std::uint64_t Memory::recover_stack_offset_from_player_sig(FILE* fp) const noexcept
+{
+	// 找到 Player 那一条特征码
+	const offset_signature* playerSig{ nullptr };
+	for (const auto& s : this->sigs) {
+		if (s.offset == &offsets::global::Player) {
+			playerSig = &s;
+			break;
+		}
+	}
+	if (!playerSig)
+		return 0;
+
+	for (const auto& pattern : playerSig->pattern) {
+		const auto hits{ find_signature_all(nullptr, pattern.c_str()) };
+		for (size_t k = 0; k < hits.size(); ++k) {
+			const auto hit{ reinterpret_cast<const std::uint8_t*>(hits[k]) };
+
+			// 命中点 = 48 8B 3D <disp32>（7 字节）
+			// 之后 = 48 85 FF (3) + 74 xx (2) = 12 字节，然后才是 add
+			const auto add{ hit + 12 };
+
+			const auto rva{ static_cast<unsigned long long>(
+				reinterpret_cast<std::uintptr_t>(hit)
+				- static_cast<std::uintptr_t>(this->base)) };
+
+			if (add[0] != 0x48 || add[1] != 0x81 || add[2] != 0xC7) {
+				if (fp) {
+					std::fprintf(fp,
+						"  hit[%zu] rva=0x%llX  add-pattern mismatch at +12: %02X %02X %02X\n",
+						k, rva, add[0], add[1], add[2]);
+				}
+				continue;
+			}
+
+			std::int32_t imm{ 0 };
+			std::memcpy(&imm, add + 3, sizeof(imm));
+
+			if (fp) {
+				std::fprintf(fp,
+					"  hit[%zu] rva=0x%llX  add-bytes: %02X %02X %02X %02X %02X %02X %02X\n",
+					k, rva, add[0], add[1], add[2], add[3], add[4], add[5], add[6]);
+				std::fprintf(fp, "  >>> immediate = 0x%X (%d)\n", imm, imm);
+			}
+
+			// 只接受正的、落在合理字段范围内的偏移。
+			// 上界 0x100000 (1 MiB) 远大于任何实际对象字段，同时能挡住
+			// "imm 被当成绝对地址"这类误读。
+			if (imm > 0 && static_cast<std::uint64_t>(imm) < 0x100000ull) {
+				offsets::AIBaseCommon::CharacterDataStack =
+					static_cast<std::uint64_t>(imm);
+				r3nz_hb::logv("stack offset recovered from SIG_PLAYER imm", "off",
+					static_cast<long long>(imm));
+				return static_cast<std::uint64_t>(imm);
+			}
+
+			if (fp)
+				std::fprintf(fp, "  >>> REJECTED (out of plausible field range)\n");
+		}
+	}
+
+	r3nz_hb::log("stack offset: SIG_PLAYER imm not recovered");
+	return 0;
+}
+
 void Memory::dumpSignatureReport() const noexcept
 {
 	// P4: 进程内扫描结果的唯一出口。
@@ -366,6 +455,28 @@ void Memory::dumpSignatureReport() const noexcept
 	// 这是既有语义，不改；报告里用 group 字段让读者自己区分。
 	dump_group("main", this->gameClientSig);
 	dump_group("runtime", this->sigs);
+
+	// ===================================================================
+	// 【2026-12-06 新增】从 SIG_PLAYER 的命中指令里直接读出
+	// AIBaseCommon::CharacterDataStack 的字段偏移。
+	//
+	// 实现已抽成 Memory::recover_stack_offset_from_player_sig()（见下方），
+	// 因为探针也要用它 —— 探针运行时 dumpSignatureReport 可能还没被调用。
+	// ===================================================================
+	{
+		std::fprintf(fp, "\n# ===== SIG_PLAYER -> CharacterDataStack 偏移（从指令解析）=====\n");
+
+		const auto off{ this->recover_stack_offset_from_player_sig(nullptr) };
+		if (off > 0) {
+			std::fprintf(fp, "  >>> CharacterDataStack offset = 0x%llX (%lld)  [APPLIED]\n",
+				static_cast<unsigned long long>(off),
+				static_cast<long long>(off));
+			std::fprintf(fp, "  >>> offsets::AIBaseCommon::CharacterDataStack is now 0x%llX\n",
+				static_cast<unsigned long long>(offsets::AIBaseCommon::CharacterDataStack));
+		} else {
+			std::fprintf(fp, "  (no usable imm32 recovered; see per-hit detail below)\n");
+		}
+	}
 
 	// 【2026-12-04 新增】GameClient 没找到时，把"可能藏着它的地方"一并导出。
 	//

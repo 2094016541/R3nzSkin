@@ -108,16 +108,45 @@ void GUI::render() noexcept
 	//
 	// 现在：入口处取一次 stack，判空后交给下面所有分支复用（stackSafe），
 	// 并且所有 hero 侧访问都走 hero_stack_usable() 守卫。
+	// 【2026-12-06 第二处崩溃修复】
+	//
+	// 上一版在这里写的是
+	//     const auto playerStack{ stackFieldsOk ? player->get_character_data_stack() : nullptr };
+	// 两个问题：
+	//   1. player 本身可能是 nullptr，此时仍调用它的成员函数是未定义行为
+	//      （即使当前实现不访问 this，也不能依赖这一点）；
+	//   2. my_team / gear 是 static，用 playerUsable 初始化后**永久锁定**。
+	//      首帧 playerUsable=false 时它们会一直是 100 / 0，后续即使玩家对象
+	//      可用了也不会更新 —— 队伍判断错误，敌方/友方分组全乱。
+	//
+	// 现在：先判 player，再把 my_team / gear 从 static 改成普通局部变量
+	// （每帧重取一次成本可忽略，而且必须重取：英雄可能在局内变身）。
 	const bool stackFieldsOk{ AIBaseCommon::stack_offset_usable() };
-	const auto playerStack{ stackFieldsOk ? player->get_character_data_stack() : nullptr };
+	const auto playerStack{ (stackFieldsOk && player) ? player->get_character_data_stack() : nullptr };
 	const bool playerUsable{ playerStack != nullptr && probe_player_usable(player) };
 	const bool heroListOk{ stackFieldsOk && heroes && heroes->list && heroes->length > 0 };
-	static const auto my_team{ playerUsable ? player->get_team() : 100 };
-	static int gear{ playerStack ? playerStack->base_skin.gear : 0 };
+	const int my_team{ playerUsable ? player->get_team() : 100 };
+	int gear{ playerStack ? playerStack->base_skin.gear : 0 };
 
 	// 所有 "player->get_character_data_stack()" 的调用点都改成这个缓存值；
 	// 为空则整段玩家相关 UI 不渲染（见下面的 playerUsable 分支）。
 	const auto stackSafe{ playerStack };
+
+	// 【2026-12-06 可观测性】玩家对象不可用时，把三个关键前提各自的状态
+	// 写一次日志。之前 GUI 侧 SEH 每帧触发却无法定位，就是因为缺这层信息。
+	{
+		static bool logged{ false };
+		if (!logged) {
+			logged = true;
+			r3nz_hb::logv("GUI: player nonnull", "v", player ? 1 : 0);
+			r3nz_hb::logv("GUI: stack offset usable", "v", stackFieldsOk ? 1 : 0);
+			r3nz_hb::logv("GUI: playerStack nonnull", "v", playerStack ? 1 : 0);
+			r3nz_hb::logv("GUI: playerUsable", "v", playerUsable ? 1 : 0);
+			r3nz_hb::logv("GUI: heroListOk", "v", heroListOk ? 1 : 0);
+			r3nz_hb::logv("GUI: stack offset", "off",
+				static_cast<long long>(offsets::AIBaseCommon::CharacterDataStack));
+		}
+	}
 
 	std::call_once(set_font_scale, [&]
 	{
