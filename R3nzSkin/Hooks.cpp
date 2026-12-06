@@ -1057,6 +1057,53 @@ static void changeModelForObject(const AIBaseCommon* obj, const char* model, con
 	}
 }
 
+// 【2026-12-07 闪退兜底】把"调用游戏代码"这一步单独包进 SEH。
+//
+// 为什么需要（真机事故）：pid=7088 / pid=3044 两局都在 Hooks::init() 第一次
+// 真正执行后约 20 秒内闪退，无 WER、无异常记录。已定位其中一条：
+//   [SIG_GOLDREDIRECT] resolved=0  ->  offsets::functions::GetGoldRedirectTarget == 0
+//   旧 getGoldRedirectTarget() 直接 call base+0（PE 头）-> 0xC0000005
+// 这条已在 AIMinionClient.cpp 修掉。但同类风险不止一处：
+//   · isLaneMinion() 走虚表索引 0xEB，索引值来自外服，国服布局未验证
+//   · 将来任何"call 进游戏"的路径都可能因特征码未命中而指向垃圾
+//
+// 规则：**循环里只允许纯读取 + 这两个包装**。包装内部只做一次调用，
+// 不含需要对象展开的局部对象（MSVC 的 C2712 限制），异常就地吞掉并限流记日志。
+//
+// 语义约定：拿不准就返回 false / nullptr，让调用方走"这一路不可用"的降级分支。
+// 宁可这一帧少换一个小兵，也不要让整局消失。
+static bool safe_is_lane_minion(const AIMinionClient* minion) noexcept
+{
+	if (!minion)
+		return false;
+	__try {
+		return minion->isLaneMinion();
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		static int n{ 0 };
+		if (++n <= 3)
+			r3nz_hb::logv("Hooks::init isLaneMinion SEH caught", "n",
+				static_cast<long long>(n));
+		return false;
+	}
+}
+
+static AIBaseCommon* safe_gold_redirect_target(const AIMinionClient* minion) noexcept
+{
+	if (!minion)
+		return nullptr;
+	__try {
+		return minion->getGoldRedirectTarget();
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		static int n{ 0 };
+		if (++n <= 3)
+			r3nz_hb::logv("Hooks::init goldRedirect SEH caught", "n",
+				static_cast<long long>(n));
+		return nullptr;
+	}
+}
+
 static void changeSkinForObject(const AIBaseCommon* obj, const std::int32_t skin) noexcept
 {
 	// 【2026-12-07 修复】负值一律视为"未选择"，不能写。
@@ -1392,12 +1439,24 @@ void Hooks::init() noexcept
 
 	// 【2026-12-05】minionList 在国服是 optional 特征码，可能解析不到。
 	// 为空时整段跳过：换肤主体（自己的英雄）不依赖它。
+	//
+	// 【2026-12-07 闪退兜底】危险的**跨模块调用**单独包 SEH，见
+	// safe_is_lane_minion() / safe_gold_redirect_target()。
+	//
+	// 为什么不在这一层包 __try：本函数内有 std::map 迭代器等需要展开的对象，
+	// MSVC 直接报 C2712（"无法在要求对象展开的函数中使用 __try"）。
+	// 包在 POD-only 的小函数里既满足编译器，粒度也更准：
+	// 真正可能崩的是"调用游戏自己的虚函数/函数指针"这两处，而不是纯读取。
 	for (auto i{ 0u }; haveMinions && i < minions->length; ++i) {
 		const auto minion{ minions->list[i] };
 		if (!minion)
 			continue;
 
-		if (minion->isLaneMinion()) {
+		// 遍历期间游戏可能释放对象（换线、小兵死亡），先验可读再解引用。
+		if (!is_readable_pointer(minion, 0x40))
+			continue;
+
+		if (safe_is_lane_minion(minion)) {
 			// 【2026-12-07 修正】小兵皮肤编号 = 索引 * 2（红蓝方 +1）。
 			//
 			// 索引默认是 -1（表示"默认/未选择"）。原写法直接算 *2 → -2，
@@ -1421,7 +1480,7 @@ void Hooks::init() noexcept
 
 		const auto hash{ fnv::hash_runtime(minion->get_model_str() ? minion->get_model_str() : "") };
 
-		if (const auto owner{ minion->getGoldRedirectTarget() }; owner) {
+		if (const auto owner{ safe_gold_redirect_target(minion) }; owner) {
 			// 【2026-12-06】owner 的 stack 同样要判空。
 			const auto ownerStack{ owner->get_character_data_stack() };
 			if (!ownerStack)

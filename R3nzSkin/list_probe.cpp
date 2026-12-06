@@ -87,6 +87,48 @@ namespace list_probe {
 		return p + n <= end;
 	}
 
+	// 【2026-12-07】守卫/饰品/特效对象识别。
+	//
+	// 为什么需要单独一步：`SRU_` 是野怪前缀，但守卫类对象同样以 `SRU_` 开头
+	// （真机实测 `SRU_FaeLightWardPad`）。只用前缀判定会把整个守卫与饰品体系
+	// 都当成"野怪列表"装进 minionList，进而对着眼位去写小兵皮肤。
+	//
+	// 判定依据全部来自本项目日志里**真实出现过**的样本名，不臆造：
+	//   SRU_FaeLightWardPad      守卫眼位底座（pid=15052 / 7088 / 3044 均出现）
+	//   TestCubeRender           训练模式假人（pid=15052 / 7088 / 3044）
+	//   TestCubeRender10Vision   训练模式视野方块（Hooks.cpp 中已有同名 FNV 分支）
+	//   post_distortion          后处理对象（pid=15052，len=1）
+	//   AlphaTestReferenceValue  材质参数块（pid=3044，len=1）
+	//
+	// 形态判据（兜底，覆盖尚未观察到的同类对象）：
+	//   含 "Ward" / "Trinket" / "Sight" / "Vision" -> 饰品与视野类
+	//   以 "TestCube" 开头                          -> 训练模式物体
+	//   不含 '_' 且首字母小写                       -> 引擎/后处理参数（非游戏单位）
+	//
+	// 注意：这里只做**排除**。是否真正列入小兵/野怪仍由后面的 Minion/SRU_ 前缀
+	// 决定 —— 绝不放宽成"排除完剩下的都算小兵"，那正是上一轮修掉的缺陷。
+	static bool is_ward_or_effect(const char* name) noexcept
+	{
+		if (!name || !name[0])
+			return true;
+
+		static const char* const kBadSubstrings[]{
+			"Ward", "Trinket", "Sight", "Vision",
+			"distortion", "AlphaTest", "TestCube",
+		};
+		for (const auto bad : kBadSubstrings) {
+			if (std::strstr(name, bad))
+				return true;
+		}
+
+		// 引擎/后处理参数对象：全小写驼峰且不含下划线（如 post_distortion）。
+		// 真实单位名一定含下划线（Minion_* / SRU_* / Turret_*）。
+		if (!std::strchr(name, '_') && name[0] >= 'a' && name[0] <= 'z')
+			return true;
+
+		return false;
+	}
+
 	// Read a model string out of an AIBaseCommon-like object and classify it.
 	// Returns 0 when the object does not expose a model-shaped string.
 	//
@@ -369,6 +411,35 @@ bool Memory::probe_manager_lists(AIBaseCommon* player) noexcept
 				// `rejected unknown kind=2 sample=...`，届时按实际样本改这里即可 ——
 				// 日志已经把样本名打出来了，不需要再猜。
 				if (info.kind == 2) {
+					// 【2026-12-07 二次修复】SRU_ 不能整片当野怪。
+					//
+					// 事故：真机 pid=7088 / pid=3044 两局都装出了
+					//   list probe: INSTALLED MINIONLIST len=8 rva=0x1CD41C8
+					// 其首元素是 `SRU_FaeLightWardPad` —— 这是**守卫眼位的底座**，
+					// 不是野怪。它之所以被接收，只因为 `SRU_` 前缀被整片放行。
+					//
+					// 结果：minionList 指向"场景/特效对象列表"。与此同时
+					//   WARN no minion/jungle list installed = False
+					// 让上一轮的验证看起来是**成功**的 —— 这是比装错列表更糟的
+					// 假安全：判据说好，实际全是无关对象。
+					//
+					// 排除项按"已经在本项目日志里真实出现过"的名字与形态来写，
+					// 不臆造未观察到的模型名：
+					//   SRU_*WardPad / *Ward*    眼位底座、真眼、侦查守卫
+					//   *Trinket*                饰品（蓝/黄/红）
+					//   TestCubeRender*          训练模式假人与课程方块
+					//   post_distortion 等        后处理/特效对象（无 _ 的驼峰名）
+					if (list_probe::is_ward_or_effect(info.sample)) {
+						static int skippedWard{ 0 };
+						if (++skippedWard <= 8) {
+							char sk[160]{};
+							wsprintfA(sk, "rejected ward/effect sample=%s len=%ld",
+								info.sample, static_cast<long>(info.length));
+							r3nz_hb::log("list probe: candidate rejected", sk);
+						}
+						continue;
+					}
+
 					const bool isMinionModel{ std::strncmp(info.sample, "Minion", 6) == 0 };
 					const bool isJungleModel{ std::strncmp(info.sample, "SRU_", 4) == 0 };
 					if (!isMinionModel && !isJungleModel) {
@@ -456,11 +527,33 @@ bool Memory::probe_manager_lists(AIBaseCommon* player) noexcept
 	// 一定不生效 —— 之前这条信息只在 DONE 行的 minions=0(0) 里，很容易被
 	// 当成"扫到了但数量为 0"。现在单独打一行，下一轮一看就知道该改哪里。
 	//
-	// 若这条出现，配合上面的 `candidate rejected sample=...` 就能定位：
-	// 是候选列表被判成"未知对象"（前缀不匹配），还是根本没找到候选列表。
+	// 【2026-12-07 二次修复】判据不能只看 length != 0。
+	//
+	// 事故：pid=7088 / 3044 装上了 len=8 的列表，首元素是 `SRU_FaeLightWardPad`
+	// （守卫眼位底座），于是这条 WARN 保持 False —— 上一轮验证被读成"成功"，
+	// 实际 minionList 指向的是场景/特效对象。假安全比直接失败更贵：
+	// 它会让人去改根本没错的地方。
+	//
+	// 现在：装上了但样本名仍属守卫/特效类，同样要 WARN，并把样本名打出来。
+	// 真正的小兵模型名一定以 `Minion` 开头（`Minion_BlueMelee` 之类）。
 	if (bestMinion.length == 0) {
 		r3nz_hb::log("list probe: WARNING no minion/jungle list installed",
 			"minion skin will NOT work; check rejected sample names above");
+	} else {
+		const bool sampleIsRealMinion{ std::strncmp(bestMinion.sample, "Minion", 6) == 0 };
+		const bool sampleIsRealJungle{ std::strncmp(bestMinion.sample, "SRU_", 4) == 0
+			&& !list_probe::is_ward_or_effect(bestMinion.sample) };
+		if (!sampleIsRealMinion && !sampleIsRealJungle) {
+			char d[220]{};
+			wsprintfA(d, "sample=%s len=%ld -- installed list is NOT minions/jungle",
+				bestMinion.sample, static_cast<long>(bestMinion.length));
+			r3nz_hb::log("list probe: WARNING minion list looks wrong", d);
+		} else {
+			char d[220]{};
+			wsprintfA(d, "sample=%s len=%ld kind=%s",
+				bestMinion.sample, static_cast<long>(bestMinion.length),
+				sampleIsRealMinion ? "minion" : "jungle");
+			r3nz_hb::log("list probe: minion list OK", d);		}
 	}
 	if (bestTurret.length == 0) {
 		r3nz_hb::log("list probe: WARNING no turret list installed",
