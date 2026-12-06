@@ -18,8 +18,16 @@ public:
 	void reset() noexcept;
 
 	KeyBind menuKey{ KeyBind(KeyBind::INSERT) };
-	KeyBind nextSkinKey{ KeyBind(KeyBind::PAGE_UP) };
-	KeyBind previousSkinKey{ KeyBind(KeyBind::PAGE_DOWN) };
+	// 【2026-12-06 按用户要求校正方向】
+	//
+	// 用户要求：PageUp = 上一个皮肤，PageDown = 下一个皮肤。
+	//
+	// 此前默认值写反了（nextSkinKey = PAGE_UP），于是 PageUp 触发"下一个"，
+	// 而 GUI 又把 nextSkinKey 标成「下一个皮肤按键」——显示与实际都是反的。
+	// 现在 nextSkinKey 绑 PAGE_DOWN、previousSkinKey 绑 PAGE_UP，
+	// GUI 标签语义（next=下一个 / previous=上一个）与按键方向一致。
+	KeyBind nextSkinKey{ KeyBind(KeyBind::PAGE_DOWN) };
+	KeyBind previousSkinKey{ KeyBind(KeyBind::PAGE_UP) };
 	bool rainbowText{ false };
 	float fontScale{ 1.0f };
 	bool heroName{ true };

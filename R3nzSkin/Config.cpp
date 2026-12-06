@@ -104,38 +104,53 @@ void Config::load() noexcept
 	}
 
 	this->menuKey = KeyBind(config_json.value("menuKey", "INSERT").c_str());
-	this->nextSkinKey = KeyBind(config_json.value("nextSkinKey", "PAGE_UP").c_str());
-	this->previousSkinKey = KeyBind(config_json.value("previousSkinKey", "PAGE_DOWN").c_str());
+	// 【2026-12-06】这两行的 fallback 必须与 Config.hpp 的成员默认值和 v2 迁移
+	// 保持一致：nextSkinKey = PAGE_DOWN（下一个）、previousSkinKey = PAGE_UP
+	// （上一个）。此前 fallback 写的是反向值，配置文件里缺这两个键时方向就错了。
+	this->nextSkinKey = KeyBind(config_json.value("nextSkinKey", "PAGE_DOWN").c_str());
+	this->previousSkinKey = KeyBind(config_json.value("previousSkinKey", "PAGE_UP").c_str());
 	this->heroName = config_json.value("heroName", true);
 	this->rainbowText = config_json.value("raibowText", false);
-	// 【2026-12-06 按用户要求】快捷换肤默认开启：
-	//   PageUp   = 上一个皮肤
-	//   PageDown = 下一个皮肤
+	// 【2026-12-06 按用户要求】快捷换肤默认开启，方向为：
+	//   PageUp   = 上一个皮肤  (previousSkinKey)
+	//   PageDown = 下一个皮肤  (nextSkinKey)
 	//
 	// 注意 default 参数只对**从未写过该键**的旧配置文件生效。
-	// 用户机器上已有的 R3nzSkin64 里存的是 "quickSkinChange": false，
-	// 光改默认值不会生效，因此下面做了显式迁移（见 configVersion）。
+	// 用户机器上已有的 R3nzSkin64 里存的是 "quickSkinChange": false 和
+	// 反向的键位，光改默认值不会生效，因此下面做了显式迁移（见 configVersion）。
 	this->quickSkinChange = config_json.value("quickSkinChange", true);
 
 	// ---------- 配置迁移 ----------
 	// configVersion 缺省视为 0（本字段是 2026-12-06 才引入的）。
-	// v0 -> v1：把快捷换肤打开，并把键位校正为 PageUp / PageDown。
-	// 每台机器只执行一次；执行后会写回 v1，用户之后手动关掉也不会被覆盖。
+	//
+	// v0 -> v1：把快捷换肤打开。
+	// v1 -> v2：**校正按键方向**。
+	//
+	// 为什么必须有 v2：v1 把 nextSkinKey 绑成了 PAGE_UP，方向是反的
+	// （PageUp 触发"下一个"）。只改默认值救不了已经写进文件的值 ——
+	// 用户机器上已经有 "configVersion": 1 + 反向键位，必须显式再迁一次。
+	//
+	// 每个版本只执行一次；执行后写回，用户之后手动改键位不会被覆盖。
 	{
 		const auto version{ config_json.value("configVersion", 0) };
 		if (version < 1) {
 			this->quickSkinChange = true;
-			this->nextSkinKey = KeyBind(KeyBind::PAGE_UP);
-			this->previousSkinKey = KeyBind(KeyBind::PAGE_DOWN);
 			config_json["configVersion"] = 1;
 			config_json["quickSkinChange"] = true;
+			r3nz_hb::log("config: migrated to v1 (quickSkinChange=on)");
+			migrated = true;
+		}
+		if (version < 2) {
+			// v2 才是最终方向：PageUp = 上一个，PageDown = 下一个。
+			this->nextSkinKey = KeyBind(KeyBind::PAGE_DOWN);
+			this->previousSkinKey = KeyBind(KeyBind::PAGE_UP);
+			config_json["configVersion"] = 2;
 			config_json["nextSkinKey"] = this->nextSkinKey.toString();
 			config_json["previousSkinKey"] = this->previousSkinKey.toString();
-			r3nz_hb::log("config: migrated to v1 (quickSkinChange=on, PageUp/PageDown)");
+			r3nz_hb::log("config: migrated to v2 (PageUp=previous, PageDown=next)");
 
 			// 立刻落盘。否则本进程内改了内存里的值，但文件里还是旧的
-			// "configVersion: 0" —— 下次启动又会迁移一遍，用户手动关掉的
-			// 快捷换肤会被反复打开。
+			// configVersion，下次启动又会迁移一遍，用户手动改动会被覆盖。
 			migrated = true;
 		}
 	}
@@ -181,11 +196,11 @@ void Config::load() noexcept
 void Config::reset() noexcept
 {
 	this->menuKey = KeyBind(KeyBind::INSERT);
-	this->nextSkinKey = KeyBind(KeyBind::PAGE_UP);
-	this->previousSkinKey = KeyBind(KeyBind::PAGE_DOWN);
+	this->nextSkinKey = KeyBind(KeyBind::PAGE_DOWN);
+	this->previousSkinKey = KeyBind(KeyBind::PAGE_UP);
 	this->heroName = true;
 	this->rainbowText = true;
-	this->quickSkinChange = false;
+	this->quickSkinChange = true;
 	this->fontScale = 1.0f;
 	this->current_combo_skin_index = 0;
 	this->current_combo_ward_index = 0;
