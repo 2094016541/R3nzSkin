@@ -82,8 +82,36 @@ public:
 	// 【2026-12-06】列表指针测量的状态。与 stackOffsetProbe 同构：
 	// listProbed 保证每个进程只扫一次（数据节遍历不便宜），
 	// listProbeFound 记录本次装上了几个（0 = 全部失败，保持原样）。
+	//
+	// 【2026-12-07 卡顿修复】扫描改成**后台线程异步执行**。
+	//
+	// 事故：真机 pid=3044 日志
+	//     21:47:11.188  list probe: BEGIN
+	//     21:47:12.072  最后一条 candidate
+	//     21:47:15.069  list probe: DONE
+	// 整段 3.7 秒，且跑在渲染线程 tid=8280 上 —— 这就是"非常明显的卡顿"。
+	// 97823 个槽位 × 37.86us，其中几乎全部耗时是每个候选的 VirtualQuery。
+	//
+	// 现在：渲染线程只做一次"要不要启动"的判断，真正扫描在独立线程。
+	// 渲染线程不再被阻塞，菜单与画面保持流畅。
+	//
+	// 线程安全：probe_manager_lists() 可能被渲染线程和后台线程同时调用。
+	//   · listProbeRunning 由 InterlockedCompareExchange 抢占，只有一个线程真正扫描
+	//   · 写入的 offsets::global::* 是 64 位对齐整数，单次写是原子的
+	//   · refresh_runtime_pointers() 在扫描线程里调用一次，渲染线程每 3 秒也会调，
+	//     两者都只是重读槽位，读到旧值最多晚一帧生效
+	//   · listProbed 只在扫描完成时置位，且先写 listProbeFound 再写 listProbed
+	//     （释放语义靠 InterlockedExchange 保证）
 	bool listProbed{ false };
 	std::int32_t listProbeFound{ 0 };
+	// 0 = 空闲，1 = 已有线程在扫描。用 InterlockedCompareExchange 抢占。
+	volatile long listProbeRunning{ 0 };
+	// 已发起的扫描次数（含失败）。失败允许有限次重试，见 finish_list_probe()。
+	std::int32_t listProbeAttempts{ 0 };
+	static constexpr std::int32_t kMaxProbeAttempts{ 3 };
+	// 上一次扫描结束的时刻（GetTickCount64）。用于重试间隔门控。
+	std::uint64_t listProbeLastEnd{ 0 };
+	static constexpr std::uint64_t kProbeRetryMs{ 5000 };
 
 	// P4: 把每条特征码的扫描结果写入 %TEMP%\r3nz_sig.log
 	// 外部无法读取游戏内存（ACE 内核拦截 0xC0000022），
@@ -152,6 +180,9 @@ public:
 	// 且首元素的模型名必须是模型形状（英雄还需命中编译进来的皮肤表）。
 	// 找不到就保持 0，绝不让换肤循环拿着猜来的指针跑。
 	bool probe_manager_lists(AIBaseCommon* player) noexcept;
+
+	// 【2026-12-07】扫描线程完成后的状态落定，由渲染线程调用（O(1)）。
+	void finish_list_probe() noexcept;
 private:
 	void update(bool gameClient = true) noexcept;
 

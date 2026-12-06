@@ -688,6 +688,13 @@ namespace d3d_vtable {
 		// 它靠 CharacterDataStack 读元素的模型名来判断"这个列表装的是不是英雄"。
 		// SIG_HEROLIST / SIG_MINIONLIST / SIG_TURRETLIST 在国服全部 resolved=0，
 		// 没有这一步，其他英雄 / 小兵 / 防御塔 / 野怪四类换肤永远是死代码。
+		//
+		// 【2026-12-07 卡顿修复】probe_manager_lists() 现在是**非阻塞**的：
+		// 它只负责起一个后台线程，自己立刻返回。
+		//
+		// 真机 pid=3044 实测旧实现同步扫描 97823 个槽位、耗时 3.7 秒，
+		// 全部发生在渲染线程 tid=8280 上 —— 这就是"非常明显的卡顿"。
+		// 扫描期间游戏画面与菜单一起冻结，而那正是玩家刚进对局的时刻。
 		if (player && cheatManager.memory->stackOffsetProbe != 0
 			&& !cheatManager.memory->listProbed) {
 			const auto ok{ cheatManager.memory->probe_manager_lists(player) };
@@ -695,6 +702,9 @@ namespace d3d_vtable {
 			r3nz_hb::logv("render: list probe installed", "n",
 				static_cast<long long>(cheatManager.memory->listProbeFound));
 		}
+		// 扫描线程结束后把状态落定（O(1)，不阻塞）。
+		if (cheatManager.memory->listProbeRunning == 0)
+			cheatManager.memory->finish_list_probe();
 
 		if (inMatch) {
 			// M4: 旧实现每帧都调 init()，对每个 hero/minion 反复下发同一皮肤，

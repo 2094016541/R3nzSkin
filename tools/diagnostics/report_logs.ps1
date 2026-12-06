@@ -237,6 +237,19 @@ Write-Host ("isLaneMinion SEH caught      : {0}  (must be False)" -f (Has 'isLan
 Write-Host ("goldRedirect SEH caught      : {0}  (must be False)" -f (Has 'goldRedirect SEH caught'))
 Write-Host ("SIG_GOLDREDIRECT resolved    : {0}  (0 = owner path disabled by design)" -f (-not (Has 'SIG_GOLDREDIRECT.*resolved=0')))
 Write-Host ("game survived full match     : {0}  (last line age, see below)" -f (Has 'wait loop|DllAttach'))
+Write-Host ("--- list probe latency (2026-12-07 async fix) ---")
+$begin = @($allLines | Where-Object { $_ -match 'list probe: BEGIN' } | Select-Object -First 1)
+$done  = @($allLines | Where-Object { $_ -match 'list probe: DONE' }  | Select-Object -First 1)
+if ($begin.Count -gt 0 -and $done.Count -gt 0) {
+    $t1 = [datetime]::ParseExact(($begin[0] -replace '^(\d{2}:\d{2}:\d{2}\.\d{3}).*','$1'), 'HH:mm:ss.fff', $null)
+    $t2 = [datetime]::ParseExact(($done[0]  -replace '^(\d{2}:\d{2}:\d{2}\.\d{3}).*','$1'), 'HH:mm:ss.fff', $null)
+    $ms = ($t2 - $t1).TotalMilliseconds
+    Write-Host ("list probe duration          : {0:N0} ms  (was 3704 ms, must be off render thread)" -f $ms)
+} else {
+    Write-Host ("list probe duration          : n/a  (no BEGIN/DONE in scope)")
+}
+Write-Host ("probe ran async (tid differs) : {0}  (should be True)" -f (Has 'stackOff=0x\w+ \(async tid='))
+Write-Host ("list probe retry gave up     : {0}" -f (Has 'giving up after attempts'))
 Write-Host ("--- faults ---")
 Write-Host ("GUI menu build SEH caught    : {0}" -f (Has 'GUI menu build SEH caught'))
 Write-Host ("keydown SEH caught           : {0}" -f (Has 'keydown SEH caught'))

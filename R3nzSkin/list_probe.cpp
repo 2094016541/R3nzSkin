@@ -305,41 +305,33 @@ namespace list_probe {
 
 } // namespace list_probe
 
-// Entry point. Called once from the render path when the player is known, so
-// the CharacterDataStack offset needed to read element models is available.
-bool Memory::probe_manager_lists(AIBaseCommon* player) noexcept
+// 【2026-12-07 卡顿修复】真正的扫描体，跑在**后台线程**上。
+//
+// 为什么必须离开渲染线程：真机 pid=3044 实测这段耗时 3.7 秒
+// （21:47:11.188 BEGIN -> 21:47:15.069 DONE），期间游戏画面完全卡住。
+// 它原本被 render() 直接同步调用。
+//
+// 这里只做扫描 + 写 offsets::global::*，不碰 ImGui / D3D 的任何状态，
+// 因此可以安全地脱离渲染线程运行。
+static void run_list_probe_async() noexcept
 {
-	if (!player)
-		return false;
-
-	if (this->listProbed)
-		return this->listProbeFound != 0;
-
-	this->listProbed = true;
-
+	auto& mem{ *cheatManager.memory };
 	const auto stackOff{ offsets::AIBaseCommon::CharacterDataStack };
-	if (stackOff == 0 || stackOff >= 0x4000ull) {
-		r3nz_hb::logv("list probe: skipped, stack offset unusable", "off",
-			static_cast<long long>(stackOff));
-		// Leave listProbed set: retrying without a usable stack offset cannot
-		// succeed and would rescan the whole data section every frame.
-		return false;
-	}
-
-	// 块内 base_skin 位置：探针实测值，未测出时用 SDK 默认 0x18。
 	const auto baseSkinOff{ AIBaseCommon::base_skin_offset() };
 
 	list_probe::range ranges[16]{};
 	const int rangeCount{ list_probe::data_ranges(ranges, 16) };
 	if (rangeCount == 0) {
 		r3nz_hb::log("list probe: no writable data sections found");
-		return false;
+		::InterlockedExchange(&mem.listProbeRunning, 0);
+		return;
 	}
 
 	{
 		char detail[128]{};
-		wsprintfA(detail, "ranges=%d stackOff=0x%I64X",
-			rangeCount, static_cast<unsigned long long>(stackOff));
+		wsprintfA(detail, "ranges=%d stackOff=0x%I64X (async tid=%lu)",
+			rangeCount, static_cast<unsigned long long>(stackOff),
+			static_cast<unsigned long>(::GetCurrentThreadId()));
 		r3nz_hb::log("list probe: BEGIN", detail);
 	}
 
@@ -492,7 +484,7 @@ bool Memory::probe_manager_lists(AIBaseCommon* player) noexcept
 		if (!info.object || !info.global_slot)
 			return;
 		const auto rva{ reinterpret_cast<std::uintptr_t>(info.global_slot)
-			- this->base };
+			- mem.base };
 		target = rva;
 		++installed;
 		char detail[160]{};
@@ -506,10 +498,10 @@ bool Memory::probe_manager_lists(AIBaseCommon* player) noexcept
 	install(bestMinion, offsets::global::ManagerTemplate_AIMinionClient_, "MINIONLIST");
 	install(bestTurret, offsets::global::ManagerTemplate_AITurret_, "TURRETLIST");
 
-	this->listProbeFound = installed;
+	mem.listProbeFound = installed;
 
 	// Re-read the pointers now that the offsets exist.
-	this->refresh_runtime_pointers();
+	mem.refresh_runtime_pointers();
 
 	char detail[220]{};
 	wsprintfA(detail,
@@ -560,5 +552,108 @@ bool Memory::probe_manager_lists(AIBaseCommon* player) noexcept
 			"turret skin will NOT work");
 	}
 
-	return installed > 0;
+	// 记录结束时刻（重试门控用），再释放"正在扫描"标志。
+	mem.listProbeLastEnd = ::GetTickCount64();
+	::InterlockedExchange(&mem.listProbeRunning, 0);
+}
+
+// 【2026-12-07 卡顿修复】线程入口。只做一次扫描，然后退出。
+static unsigned long __stdcall list_probe_thread(void*) noexcept
+{
+	run_list_probe_async();
+	return 0;
+}
+
+// Entry point. Called from the render path when the player is known.
+//
+// 【2026-12-07 卡顿修复】这个函数现在**只负责发起**，不再自己扫描。
+//
+// 真机 pid=3044 实测：旧实现在渲染线程同步扫描 97823 个槽位，耗时 3.7 秒，
+// 期间画面完全冻结（"非常明显的卡顿"）。扫描必须离开渲染线程。
+//
+// 返回值语义保持向后兼容：已知结果时返回是否装上了列表；
+// 首次（或仍在扫描）返回 false，调用方据此跳过本次下发，但**不会**阻塞。
+bool Memory::probe_manager_lists(AIBaseCommon* player) noexcept
+{
+	if (!player)
+		return false;
+
+	if (this->listProbed)
+		return this->listProbeFound != 0;
+
+	const auto stackOff{ offsets::AIBaseCommon::CharacterDataStack };
+	if (stackOff == 0 || stackOff >= AIBaseCommon::max_field_offset()) {
+		r3nz_hb::logv("list probe: skipped, stack offset unusable", "off",
+			static_cast<long long>(stackOff));
+		// 没有可用 stack 偏移时重扫不可能成功，直接标记完成，避免每帧再试。
+		this->listProbed = true;
+		return false;
+	}
+
+	// 抢占：只有一个线程能真正开始扫描。
+	if (::InterlockedCompareExchange(const_cast<long*>(&this->listProbeRunning), 1, 0) != 0)
+		return false; // 已在扫描中
+
+	// 【2026-12-07】重试间隔门控。
+	//
+	// 失败后 listProbed 保持 false 以便重试，但渲染线程是每帧调用的、
+	// 每秒上百次 —— 没有门控就会变成"每帧起一个扫描线程"，比原来的
+	// 3.7 秒卡顿糟糕得多。
+	//
+	// 只在"上一次扫描结束之后至少 kProbeRetryMs 毫秒"才允许再次发起。
+	// 首次扫描（listProbeAttempts == 0）不受门控。
+	if (this->listProbeAttempts > 0) {
+		const auto now{ ::GetTickCount64() };
+		if (this->listProbeLastEnd != 0
+			&& now - this->listProbeLastEnd < kProbeRetryMs) {
+			::InterlockedExchange(const_cast<long*>(&this->listProbeRunning), 0);
+			return false;
+		}
+	}
+
+	++this->listProbeAttempts;
+
+	HANDLE h{ ::CreateThread(nullptr, 0, &list_probe_thread, nullptr, 0, nullptr) };
+	if (!h) {
+		// 线程创建失败：退化为同步执行。会卡一次，但功能不能因此丢掉。
+		r3nz_hb::log("list probe: CreateThread failed, falling back to sync scan");
+		run_list_probe_async();
+		this->listProbed = true;
+		return this->listProbeFound != 0;
+	}
+	::CloseHandle(h);
+
+	return false;
+}
+
+// 【2026-12-07】扫描线程完成后由渲染线程调用，把"已完成"状态落定。
+//
+// 【必须无条件置位】扫描失败（installed == 0）时同样要置 listProbed，
+// 否则渲染线程每帧都会看到 !listProbed 并再起一个线程 —— 那是比原来
+// 3.7 秒卡顿更糟的持续性开销。
+//
+// 但"一次就彻底放弃"也有风险：进对局的极早期，player 可能已存在而
+// ManagerTemplate 还没建好，此时扫描必然 installed=0。所以失败允许重试，
+// 上限 kMaxProbeAttempts 次、每次间隔至少 kProbeRetryMs 毫秒。
+void Memory::finish_list_probe() noexcept
+{
+	// 还有线程在跑：什么都别定，等它结束。
+	if (this->listProbeRunning != 0)
+		return;
+
+	if (this->listProbed)
+		return;
+
+	if (this->listProbeFound > 0) {
+		this->listProbed = true;
+		return;
+	}
+
+	// 失败路径：限次重试。
+	if (this->listProbeAttempts >= kMaxProbeAttempts) {
+		this->listProbed = true;
+		r3nz_hb::logv("list probe: giving up after attempts", "n",
+			static_cast<long long>(this->listProbeAttempts));
+		return;
+	}
 }
