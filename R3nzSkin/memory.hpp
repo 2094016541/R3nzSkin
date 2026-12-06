@@ -72,6 +72,12 @@ public:
 	std::uint64_t stackOffsetProbe{ 0 };      // 选中的候选（0 = 未选出）
 	bool stackOffsetProbed{ false };          // 是否已经跑过测量
 
+	// 【2026-12-06】列表指针测量的状态。与 stackOffsetProbe 同构：
+	// listProbed 保证每个进程只扫一次（数据节遍历不便宜），
+	// listProbeFound 记录本次装上了几个（0 = 全部失败，保持原样）。
+	bool listProbed{ false };
+	std::int32_t listProbeFound{ 0 };
+
 	// P4: 把每条特征码的扫描结果写入 %TEMP%\r3nz_sig.log
 	// 外部无法读取游戏内存（ACE 内核拦截 0xC0000022），
 	// 因此命中情况只能从进程内部导出，再离线分析。
@@ -106,6 +112,15 @@ public:
 	// 【2026-12-05】进程内测量 CharacterDataStack 字段偏移（实现见 stack_probe.cpp）。
 	// 返回 true 表示已有可用偏移（可能是原本就对，也可能是本次测出来的）。
 	bool probe_character_data_stack(AIBaseCommon* player) noexcept;
+
+	// 【2026-12-06】进程内测量 heroList / minionList / turretList 三个全局
+	// （实现见 list_probe.cpp）。SIG_HEROLIST / SIG_MINIONLIST / SIG_TURRETLIST
+	// 在国服全部 resolved=0，没有这一步小兵、防御塔、野怪换肤永远是死代码。
+	//
+	// 判据是结构化的：全局槽位 -> ManagerTemplate -> list/length/capacity 自洽，
+	// 且首元素的模型名必须是模型形状（英雄还需命中编译进来的皮肤表）。
+	// 找不到就保持 0，绝不让换肤循环拿着猜来的指针跑。
+	bool probe_manager_lists(AIBaseCommon* player) noexcept;
 private:
 	void update(bool gameClient = true) noexcept;
 

@@ -172,6 +172,27 @@ void Memory::update(bool gameClient) noexcept
 		this->turretList      = static_cast<ManagerTemplate<AITurret>*>(rd(offsets::global::ManagerTemplate_AITurret_));
 		this->championManager = static_cast<ChampionManager*>(rd(offsets::global::ChampionManager));
 
+		// 【2026-12-06】列表探针（list_probe.cpp）会在运行期把
+		// ManagerTemplate_* 三个偏移改写成实测值。上面的 rd() 已经用的是
+		// 改写后的偏移，所以这里不需要额外处理 —— 但必须保证 update()
+		// 不会在探针之前把它们清成 0 之后又不再重读。
+		// 实际上 update() 每次都会重读，所以只要 offsets 已被探针写入，
+		// 下一次 update()/refresh_runtime_pointers() 就会取到正确指针。
+		// 这里仅记录一次状态，便于日志核对时序。
+		{
+			static bool logged{ false };
+			if (!logged && this->listProbeFound > 0) {
+				logged = true;
+				char detail[160]{};
+				wsprintfA(detail, "installed=%ld heroList=0x%I64X minionList=0x%I64X turretList=0x%I64X",
+					static_cast<long>(this->listProbeFound),
+					static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(this->heroList)),
+					static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(this->minionList)),
+					static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(this->turretList)));
+				r3nz_hb::log("memory::update picked up probed lists", detail);
+			}
+		}
+
 		// 函数指针同理：未解析时不能拿 base + 0 去调用
 		this->materialRegistry = 0;
 		if (const auto fnOff{ offsets::functions::Riot__Renderer__MaterialRegistry__GetSingletonPtr };

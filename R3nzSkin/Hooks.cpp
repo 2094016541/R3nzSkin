@@ -631,6 +631,18 @@ namespace d3d_vtable {
 				static_cast<long long>(offsets::AIBaseCommon::CharacterDataStack));
 		}
 
+		// 【2026-12-06】列表指针探针，必须在 stack 偏移确定**之后**跑：
+		// 它靠 CharacterDataStack 读元素的模型名来判断"这个列表装的是不是英雄"。
+		// SIG_HEROLIST / SIG_MINIONLIST / SIG_TURRETLIST 在国服全部 resolved=0，
+		// 没有这一步，其他英雄 / 小兵 / 防御塔 / 野怪四类换肤永远是死代码。
+		if (player && cheatManager.memory->stackOffsetProbe != 0
+			&& !cheatManager.memory->listProbed) {
+			const auto ok{ cheatManager.memory->probe_manager_lists(player) };
+			r3nz_hb::logv("render: list probe", "ok", ok ? 1 : 0);
+			r3nz_hb::logv("render: list probe installed", "n",
+				static_cast<long long>(cheatManager.memory->listProbeFound));
+		}
+
 		if (inMatch) {
 			// M4: 旧实现每帧都调 init()，对每个 hero/minion 反复下发同一皮肤，
 			// 产生大量重复的内存写入（可被观测的写入热点）。

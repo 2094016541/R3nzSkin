@@ -52,35 +52,34 @@
 
 namespace stack_probe {
 
-	// Candidates probed, in the order they are tried.
+	// ------------------------------------------------------------------
+	// Candidate sweep: FULL range, not a guessed window.
 	//
-	// Block 1 -- values R3nzSkin-family clients have shipped with for this field.
-	// Block 2 -- dense 4-byte stride over the low object area.
-	// Block 3 -- coarser stride further out.
+	// History: the first version tried a hand-picked list (0x08..0x600) and
+	// reported readable=0 across 125 candidates. 0 readable is not a plausible
+	// result for a correct player pointer -- either the window missed the field
+	// or the struct layout was wrong. Guessing a window again would repeat the
+	// same dead end, so this version sweeps the whole plausible object extent at
+	// 4-byte stride and lets the champion-key gate do the filtering.
 	//
-	// Nothing is accepted without the champion-key check, so a wide sweep costs
-	// time but cannot corrupt state.
+	// Cost: 0x2000/4 = 2048 candidates. Each one is a VirtualQuery plus a few
+	// reads, so the worst case is a few milliseconds -- negligible, and it runs
+	// once per process (stackOffsetProbed latches).
+	//
+	// Safety: nothing is written to the game. A candidate is only ever read,
+	// and only accepted if the model name hashes onto one of the 173 compiled
+	// champion keys. A wrong candidate therefore cannot alter game state.
+	static constexpr std::uint64_t kSweepStart{ 0x08 };
+	static constexpr std::uint64_t kSweepEnd{ 0x2000 };
+	static constexpr std::uint64_t kSweepStride{ 4 };
+
+	// A short list of high-probability offsets tried first, so the common case
+	// finishes before the sweep. Values seen across R3nzSkin-family clients.
 	static constexpr std::uint64_t kPriority[]{
-		// block 1: known family values
 		0x2C, 0x30, 0x34, 0x38, 0x3C, 0x40, 0x44, 0x48,
 		0x4C, 0x50, 0x54, 0x58, 0x5C, 0x60, 0x64, 0x68, 0x70,
-
-		// block 2: dense 4-byte stride, 0x08 .. 0x200
-		0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28,
-		0x74, 0x78, 0x7C, 0x80, 0x84, 0x88, 0x8C, 0x90, 0x94, 0x98, 0x9C,
-		0xA0, 0xA4, 0xA8, 0xAC, 0xB0, 0xB4, 0xB8, 0xBC,
-		0xC0, 0xC4, 0xC8, 0xCC, 0xD0, 0xD4, 0xD8, 0xDC,
-		0xE0, 0xE4, 0xE8, 0xEC, 0xF0, 0xF4, 0xF8, 0xFC,
-		0x100, 0x104, 0x108, 0x10C, 0x110, 0x114, 0x118, 0x11C,
-		0x120, 0x124, 0x128, 0x12C, 0x130, 0x134, 0x138, 0x13C,
-		0x140, 0x148, 0x150, 0x158, 0x160, 0x168, 0x170, 0x178,
-		0x180, 0x188, 0x190, 0x198, 0x1A0, 0x1A8, 0x1B0, 0x1B8,
-		0x1C0, 0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1E8, 0x1F0, 0x1F8,
-
-		// block 3: coarse 0x20 stride, 0x200 .. 0x600
-		0x200, 0x220, 0x240, 0x260, 0x280, 0x2A0, 0x2C0, 0x2E0,
-		0x300, 0x320, 0x340, 0x360, 0x380, 0x3A0, 0x3C0, 0x3E0,
-		0x400, 0x440, 0x480, 0x4C0, 0x500, 0x540, 0x580, 0x5C0,
+		0x80, 0x88, 0x90, 0xA0, 0xA8, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0,
+		0x100, 0x110, 0x120, 0x140, 0x160, 0x180, 0x1A0, 0x1C0,
 	};
 
 	// Is a 64-bit value plausibly a pointer into this process' readable memory?
@@ -392,27 +391,28 @@ bool Memory::probe_character_data_stack(AIBaseCommon* player) noexcept
 	int reasonCount[5]{ 0, 0, 0, 0, 0 };   // 1..4 used
 	int shaped{ 0 };
 
-	for (const auto off : stack_probe::kPriority) {
+	// One candidate evaluation shared by the priority pass and the full sweep.
+	auto try_offset = [&](std::uint64_t off) -> bool {
 		const auto v{ stack_probe::check_candidate(player, off) };
 		++tried;
 		if (v.reason >= 1 && v.reason <= 4)
 			++reasonCount[v.reason];
 
 		if (v.reason != 4)
-			continue;
+			return false;
 		++shaped;
 
 		if (!stack_probe::model_matches_table_row(v.model)) {
 			// Log the first few shaped-but-unmatched models: these are exactly
 			// the strings that tell us whether the struct layout is right.
-			if (shaped <= 10) {
+			if (shaped <= 12) {
 				char seen[176]{};
 				wsprintfA(seen, "off=0x%I64X model=%s len=%ld skin=%ld",
 					static_cast<unsigned long long>(off), v.model,
 					static_cast<long>(v.len), static_cast<long>(v.skin));
 				r3nz_hb::log("stack probe: shaped but not in table", seen);
 			}
-			continue;
+			return false;
 		}
 
 		offsets::AIBaseCommon::CharacterDataStack = off;
@@ -424,15 +424,37 @@ bool Memory::probe_character_data_stack(AIBaseCommon* player) noexcept
 			static_cast<long>(v.len), static_cast<long>(v.skin));
 		r3nz_hb::log("stack probe: ACCEPTED", detail);
 		return true;
+	};
+
+	// Pass 1: high-probability offsets (fast path).
+	for (const auto off : stack_probe::kPriority) {
+		if (try_offset(off))
+			return true;
+	}
+
+	// Pass 2: exhaustive sweep over the whole plausible object extent.
+	//
+	// The priority list is only a shortcut. Restricting the search to a guessed
+	// window is what produced the uninformative "readable=0" result earlier, so
+	// the sweep covers everything and the champion-key gate does the filtering.
+	r3nz_hb::log("stack probe: entering full sweep");
+	for (std::uint64_t off{ stack_probe::kSweepStart };
+		off < stack_probe::kSweepEnd;
+		off += stack_probe::kSweepStride)
+	{
+		if (try_offset(off))
+			return true;
 	}
 
 	// Failure histogram: this is what turns "readable=0" into an actionable
 	// clue next round (wrong offset vs wrong struct layout).
-	char detail[200]{};
-	wsprintfA(detail, "tried=%ld shaped=%ld r1_unreadable=%ld r2_nullstr=%ld r3_badchars=%ld r4_notintable=%ld",
+	char detail[220]{};
+	wsprintfA(detail,
+		"tried=%ld shaped=%ld r1_unreadable=%ld r2_nullstr=%ld r3_badchars=%ld r4_notintable=%ld sweepEnd=0x%I64X",
 		static_cast<long>(tried), static_cast<long>(shaped),
 		static_cast<long>(reasonCount[1]), static_cast<long>(reasonCount[2]),
-		static_cast<long>(reasonCount[3]), static_cast<long>(reasonCount[4]));
+		static_cast<long>(reasonCount[3]), static_cast<long>(reasonCount[4]),
+		static_cast<unsigned long long>(stack_probe::kSweepEnd));
 	r3nz_hb::log("stack probe: no candidate matched the skin table", detail);
 	this->stackOffsetProbe = 0;
 	return false;
