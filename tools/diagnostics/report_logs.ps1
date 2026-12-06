@@ -109,17 +109,55 @@ foreach ($e in $entries) {
     $totalNew += $lines.Count
 }
 
-# --- verdict: scan every candidate file in full, line by line -------------
+# --- verdict basis: the MOST RECENT run only -----------------------------
 #
-# Whole-file scan on purpose: a run may have started before the snapshot was
-# taken, so "new lines" is not the right basis for a pass/fail verdict.
+# HISTORY (2026-12-06): this used to scan every candidate file in full.
+# That is wrong, and it actively misled two rounds of debugging.
+#
+# r3nz_dll.log is appended to across every game launch and is never truncated.
+# A "stack probe: no champion model found" line written during an old build's
+# session therefore stayed in the verdict forever, so a later run that DID find
+# the offset still reported "no champion model: True". The verdict block has to
+# describe the run you just did, not the history of the file.
+#
+# A new run is identified by its process id: DllAttach enter always precedes
+# everything else and nothing else in the log carries a fresh pid first.
+# We find the LAST "DllAttach enter" line and keep only lines from that pid.
 $allLines = New-Object System.Collections.Generic.List[string]
+$rawLines = New-Object System.Collections.Generic.List[string]
+
 foreach ($e in $entries) {
     if (-not (Test-Path -LiteralPath $e.path)) { continue }
     $txt = [System.IO.File]::ReadAllText($e.path, $utf8)
     foreach ($ln in ($txt -split "`r`n|`n")) {
-        if ($ln -ne '') { $allLines.Add($ln) }
+        if ($ln -ne '') { $rawLines.Add($ln) }
     }
+}
+
+# Locate the last run boundary and extract its pid.
+$lastPid = $null
+for ($i = $rawLines.Count - 1; $i -ge 0; $i--) {
+    if ($rawLines[$i] -match 'DllAttach enter') {
+        if ($rawLines[$i] -match 'pid=(\d+)') { $lastPid = $matches[1] }
+        break
+    }
+}
+
+if ($lastPid) {
+    foreach ($ln in $rawLines) {
+        if ($ln -match ('pid=' + [regex]::Escape($lastPid) + '\b')) { $allLines.Add($ln) }
+    }
+    # Lines without a pid= field (multi-line dumps, separators) belong to
+    # whichever run surrounds them; keep the ones after the boundary too.
+    $keep = $false
+    foreach ($ln in $rawLines) {
+        if ($ln -match ('pid=' + [regex]::Escape($lastPid) + '\b')) { $keep = $true; continue }
+        if ($ln -match 'DllAttach enter') { $keep = $false; continue }
+        if ($keep -and ($ln -notmatch 'pid=\d+')) { $allLines.Add($ln) }
+    }
+} else {
+    # No run boundary found (e.g. only the signature report exists).
+    foreach ($ln in $rawLines) { $allLines.Add($ln) }
 }
 
 function Has([string]$pat) {
@@ -131,7 +169,13 @@ function Has([string]$pat) {
 
 Write-Host ''
 Write-Host ('-' * 78)
-Write-Host ("VERDICT   (files read: {0}, total lines: {1})" -f $filesRead, $allLines.Count)
+Write-Host ("VERDICT   files read: {0}   lines in scope: {1}   (of {2} total)" -f $filesRead, $allLines.Count, $rawLines.Count)
+if ($lastPid) {
+    Write-Host ("          scope: last run only, pid={0}" -f $lastPid)
+} else {
+    Write-Host  "          scope: WHOLE FILE (no 'DllAttach enter' boundary found)"
+    Write-Host  "                 -- results may mix several game launches"
+}
 Write-Host ('-' * 78)
 
 if ($filesRead -eq 0) {
@@ -171,3 +215,7 @@ Write-Host ("keydown SEH caught           : {0}" -f (Has 'keydown SEH caught'))
 Write-Host ("hotkey SEH caught (legacy)   : {0}" -f (Has 'hotkey SEH caught'))
 Write-Host ("shape fallback enabled       : {0}" -f (Has 'shape fallback: (SIG_PLAYER candidate|rip-load slots)'))
 Write-Host ("shape fallback disabled      : {0}" -f (Has 'shape fallback: disabled'))
+
+# Exit non-zero when nothing ran in this scope: callers gate on this.
+if (-not (Has 'DllAttach enter|StartWorker')) { exit 1 }
+exit 0
