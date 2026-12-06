@@ -155,15 +155,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "artifacts\_probe\retest_rea
 > 现在已改为由 `forceApply` 显式驱动，并在 GUI 的每个选择点与快捷换肤键上都补了调用。
 > 详见 `docs/05-问题与修复记录.md` 的 #14 条目。
 
-> **2026-12-06 修复（换肤一直不生效的两个根因）**：
+> **2026-12-06 修复（换肤失败的四个根因）**：
 > 1. `CharacterDataStack` 是玩家对象的**内联字段**，不是指针——此前探测多解了
->    一层，2081 个候选全部零命中。真机实测 `fieldOff=0x35D8`、`baseSkinOff=0x88`。
-> 2. 探针测对之后，`SIG_PLAYER` 的 `imm32=0x1C0` 又把它**覆盖**回去了
->    （`Search` 尾声与 wait loop 各覆盖一次）。现在实证偏移优先，`imm` 必须
->    通过英雄名校验才能安装。
+>    一层，2081 个候选全部零命中。真机实测 `fieldOff=0x35D8`。
+> 2. 探针测对之后，`SIG_PLAYER` 的 `imm32=0x1C0` 又把它**覆盖**回去了。
+>    现在实证偏移优先，`imm` 必须通过英雄名校验才能安装。
+> 3. skin 字段位置一度改为"在块内搜索小整数"，结果写坏内存导致游戏崩溃
+>    （`0xC0000005`）。已回退为：未测出就**拒绝写入**，宁可换肤不生效。
+> 4. 皮肤名显示成「？？狂花」是字体缺字形，已改为从皮肤表自动收集全部用字。
 >
-> 详见 `docs/19-CharacterDataStack定位-根因与实现.md` 与
-> `docs/20-真机首测-偏移覆盖与键位方向.md`。
+> **当前阻塞点**：`skin` 字段的真实偏移仍无证据（`SIG_DATASTACK_PUSH` 在国服
+> `hits=0`，push 路径也不可用）。下一轮靠 `stack probe: BLOCK DUMP` 直接读出。
+> 详见 `docs/19`、`docs/20`、`docs/21`。
 
 ---
 
