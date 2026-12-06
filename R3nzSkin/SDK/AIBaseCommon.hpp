@@ -82,12 +82,14 @@ public:
 	}
 
 private:
-	// 0x4000 = 16 KiB。CharacterDataStack 实测在 0x1C0，而任何游戏对象字段都
-	// 不会超过 16 KiB（探针的扫描上界也是 0x4000）。一旦超出，说明特征码命中
-	// 的不是字段偏移（栈 lea / 代码地址 / 未解析）。
+	// 0x4000 = 16 KiB。CharacterDataStack 真机实测在 0x35D8，而任何游戏对象
+	// 字段都不会超过 16 KiB（探针的扫描上界也是 0x4000）。一旦超出，说明
+	// 命中/解析的不是字段偏移（栈 lea / 绝对地址 / 未解析）。
 	static constexpr std::uint64_t kMaxFieldOffset{ 0x4000 };
 
 public:
+	// 供 memory.cpp 的实证校验与探针共用同一上限，避免两处写不同的魔数。
+	static constexpr std::uint64_t max_field_offset() noexcept { return kMaxFieldOffset; }
 
 	void change_skin(const char* model, const std::int32_t skin) noexcept;
 private:

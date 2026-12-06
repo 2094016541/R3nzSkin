@@ -179,11 +179,12 @@ void AIBaseCommon::change_skin(const char* model, const std::int32_t skin) noexc
 		static bool once{ false };
 		if (!once) {
 			once = true;
-			char detail[192]{};
+			char detail[220]{};
 			wsprintfA(detail,
-				"stackOff=0x%I64X baseSkinOff=0x%I64X skin=%ld model=%s",
+				"stackOff=0x%I64X baseSkinOff=0x%I64X skinOff=0x%I64X skin=%ld model=%s",
 				static_cast<unsigned long long>(stackOff),
 				static_cast<unsigned long long>(base_skin_offset()),
+				static_cast<unsigned long long>(offsets::AIBaseCommon::CharacterDataStack_Skin),
 				static_cast<long>(skin), model ? model : "(null)");
 			r3nz_hb::log("change_skin: writing base_skin.skin", detail);
 		}

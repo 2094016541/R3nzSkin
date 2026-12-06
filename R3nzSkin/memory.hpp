@@ -131,7 +131,16 @@ public:
 	// 只有 GameClient 会从 0 跳成 2。这是动态验证，比静态模式匹配可靠。
 	void dumpGameClientProbe(const char* label) noexcept;
 
-	// 【2026-12-05】进程内测量 CharacterDataStack 字段偏移（实现见 stack_probe.cpp）。
+	// 【2026-12-06 新增】实证校验某个候选偏移是否真的是 CharacterDataStack。
+	//
+	// 判据与 stack_probe 完全一致：在当前玩家对象上试读 player+cand，
+	// 在块内找长度自洽且命中皮肤表的英雄模型名。任何"看起来像偏移"的
+	// 数值（例如 SIG_PLAYER 那条 add 的 imm32=0x1C0）都必须过这一关才能安装。
+	//
+	// 为什么必须有它：真机上 0x1C0 曾被无条件当作答案安装，把探针实测到的
+	// 0x35D8 覆盖掉，换肤因此整局无效。只按"数值范围合理"判定是不够的。
+	bool verify_offset_by_model(std::uint64_t cand) const noexcept;
+	// 进程内测量 CharacterDataStack 字段偏移（实现见 stack_probe.cpp）。
 	// 返回 true 表示已有可用偏移（可能是原本就对，也可能是本次测出来的）。
 	bool probe_character_data_stack(AIBaseCommon* player) noexcept;
 

@@ -616,11 +616,19 @@ namespace d3d_vtable {
 		// init() 只有在"对象数量变化或 forceApply"时才被调用，而国服上
 		// SIG_CHARDATASTACK 给出的是绝对地址，第一次进 init() 就已经被守卫拒绝。
 		// 放到 render() 里，只要 player 一出现就会测一次，不依赖任何调用顺序。
-		if (player && !cheatManager.memory->stackOffsetProbed) {
+		// 【2026-12-06】守卫改成"三个偏移是否齐全"，与 probe_character_data_stack
+		// 内部的完成判据保持一致。只判 stackOffsetProbed 的话，探针第一次
+		// 只拿到 field/baseSkin 就置位 true，这里就再也不调它了 ——
+		// skin 偏移永远是 0，set_skin() 拒绝写入，换肤看着"测到了"却不生效。
+		if (player && (cheatManager.memory->stackOffsetProbe == 0
+			|| cheatManager.memory->baseSkinOffsetProbe == 0
+			|| offsets::AIBaseCommon::CharacterDataStack_Skin == 0)) {
 			const auto ok{ cheatManager.memory->probe_character_data_stack(player) };
 			r3nz_hb::logv("render: stack offset probe", "ok", ok ? 1 : 0);
 			r3nz_hb::logv("render: stack offset final", "off",
 				static_cast<long long>(offsets::AIBaseCommon::CharacterDataStack));
+			r3nz_hb::logv("render: stack skin offset", "off",
+				static_cast<long long>(offsets::AIBaseCommon::CharacterDataStack_Skin));
 		}
 
 		// 【2026-12-06】列表指针探针，必须在 stack 偏移确定**之后**跑：

@@ -47,11 +47,18 @@ namespace offsets {
 		// 【2026-12-06 新增】base_skin 相对 block 起始的实测偏移。
 		//
 		// offsetof(CharacterDataStack, base_skin) 在 SDK 的假设里是 0x18
-		// （std::vector = 24 字节）。探针不假设这一点，而是在 block 内就地
-		// 找到真实 AString 并记下位置。若实测 != 0x18，说明结构体布局与本
-		// 客户端不一致，后续所有字段都必须按这个偏移重新推导
-		// （见 AIBaseCommon::base_skin_offset()）。
+		// （std::vector = 24 字节）。真机实测是 **0x88**，说明这个假设不成立。
+		// 探针在 block 内就地找到真实 AString 并记下位置，替换此值。
 		inline std::uint64_t CharacterDataStack_BaseSkin{ 0 };
+
+		// 【2026-12-06 新增】skin 字段相对 **AString 起点** 的实测偏移。
+		//
+		// SDK 假设 skin 在 model 之后 0x20。真机 strOff=0x88 已经证明整块
+		// 布局假设不成立，那么 0x20 同样不可信。探针在 AString 之后搜索第一个
+		// 落在 [0,200] 的 int32 作为 skin，并把它的相对偏移记到这里。
+		//
+		// 0 表示未测出 —— 此时 skin_addr() 拒绝写入，绝不按猜的偏移写内存。
+		inline std::uint64_t CharacterDataStack_Skin{ 0 };
 
 		inline std::uint64_t SkinId{ 0 };
 	};

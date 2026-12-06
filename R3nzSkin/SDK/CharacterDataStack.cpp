@@ -25,13 +25,9 @@
 
 namespace {
 
-	// 字段相对 base_skin 起始的间距，来自 SDK/CharacterStackData.hpp：
-	//   AString model  +0x00 (0x10 bytes)
-	//   PAD(0x10)      +0x10
-	//   int32  skin    +0x20
-	//   PAD(0x60)      +0x24
-	//   int8   gear    +0x84
-	constexpr std::uint64_t kSkinFieldFromBaseSkin{ 0x20 };
+	// gear 相对 **AString 起点** 的偏移。与 skin 不同，gear 目前仍按 SDK 的
+	// 0x84 推算 —— 但只有布局已验证（strOff == 0x18）时才允许使用，
+	// 否则返回 0 让调用方跳过。炫彩只影响外观细节，不值得为它冒写错内存的风险。
 	constexpr std::uint64_t kGearFieldFromBaseSkin{ 0x84 };
 
 	// 块内任何字段都必须落在块起始后 0xC00 以内。
@@ -80,11 +76,30 @@ std::uintptr_t CharacterDataStack::base_skin_addr() const noexcept
 std::uintptr_t CharacterDataStack::skin_addr() const noexcept
 {
 	const auto bs{ base_skin_addr() };
-	return bs ? bs + kSkinFieldFromBaseSkin : 0;
+	if (!bs)
+		return 0;
+
+	// 【2026-12-06】skin 偏移必须是**实测搜索出来**的，不能按 SDK 的 0x20 推算。
+	//
+	// 真机 strOff=0x88 已经证明 SDK 的整块布局假设在本客户端不成立，
+	// 那么 "skin 在 model 之后 0x20" 同样没有依据。未测出时返回 0，
+	// 调用方 set_skin() 会据此拒绝写入 —— 往未证实的位置写 int32 会改坏
+	// 相邻字段，表现为游戏行为异常且没有任何报错，比不换肤糟糕得多。
+	const auto measured{ offsets::AIBaseCommon::CharacterDataStack_Skin };
+	if (measured == 0 || measured >= kMaxBlockSpan)
+		return 0;
+
+	return bs + measured;
 }
 
 std::uintptr_t CharacterDataStack::gear_addr() const noexcept
 {
+	// 只有布局已验证（测出 strOff == 0x18）时才敢按 0x84 推算 gear。
+	// 真机 strOff=0x88 时这里返回 0，set_gear() 静默跳过 —— 炫彩是次要
+	// 功能，不能为它冒写坏相邻字段的风险。
+	if (!layout_verified())
+		return 0;
+
 	const auto bs{ base_skin_addr() };
 	return bs ? bs + kGearFieldFromBaseSkin : 0;
 }
@@ -109,12 +124,44 @@ void CharacterDataStack::set_skin(std::int32_t skin) const noexcept
 	if (!addr_ok(a))
 		return;
 
+	// 【2026-12-06】写入后立刻回读，确认真的写进去了。
+	//
+	// 为什么要回读：skin 偏移是探针"搜索"出来的（找 AString 之后第一个落在
+	// [0,200] 的 int32），不是从指令里解出来的。搜索有可能命中相邻字段。
+	// 回读能把"写到了但写错位置"与"确实写入成功"区分开。
+	//
+	// 日志刻意放在 __try **之外**：SEH 块里带 static 局部变量 + 变参函数
+	// 会被 MSVC 判为需要栈展开（C2712），之前那版因此整段被优化掉，
+	// 二进制里连字符串都没有 —— 看起来"加了日志"，实际一条也打不出来。
+	std::int32_t echo{ -1 };
+	bool ok{ false };
+
 	__try {
-		*reinterpret_cast<std::int32_t*>(a) = skin;
+		auto* const p{ reinterpret_cast<std::int32_t*>(a) };
+		*p = skin;
+		echo = *p;
+		ok = true;
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
+		ok = false;
+	}
+
+	if (!ok) {
 		static bool once{ false };
 		if (!once) { once = true; r3nz_hb::log("CharacterDataStack::set_skin SEH caught"); }
+		return;
+	}
+
+	if (echo != skin) {
+		static bool once{ false };
+		if (!once) {
+			once = true;
+			char detail[128]{};
+			wsprintfA(detail, "addr=0x%I64X want=%ld got=%ld",
+				static_cast<unsigned long long>(a),
+				static_cast<long>(skin), static_cast<long>(echo));
+			r3nz_hb::log("set_skin read-back MISMATCH (skin offset likely wrong)", detail);
+		}
 	}
 }
 

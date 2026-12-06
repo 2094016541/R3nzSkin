@@ -246,6 +246,49 @@ void Memory::update(bool gameClient) noexcept
 // 参数 fp 可以为 nullptr（此时不写详细报告，只写心跳）。
 std::uint64_t Memory::recover_stack_offset_from_player_sig(FILE* fp) const noexcept
 {
+	// ===================================================================
+	// 【2026-12-06 真机日志揭示的第二处致命缺陷】
+	//
+	// 这个函数曾无条件把 SIG_PLAYER 的 imm32（= 0x1C0）写进
+	// offsets::AIBaseCommon::CharacterDataStack。而真机日志证明 0x1C0 不是
+	// CharacterDataStack 的偏移：
+	//
+	//   19:29:11.063  stack probe: FOUND  fieldOff=0x35D8 ... model=Jinx
+	//   19:29:14.106  stack offset recovered from SIG_PLAYER imm  off=448
+	//   19:29:21.888  stack offset recovered from SIG_PLAYER imm  off=448
+	//
+	// 探针在 19:29:11 用实证找到了 0x35D8（并在块内 0x88 处读出了真实模型名
+	// Jinx），随后 Search 尾声和 wait loop 各调用一次本函数，把它覆盖回 0x1C0。
+	// 于是堆栈探针"测对了但保存不下来"，换肤必然不生效。
+	//
+	// 0x35D8 的可信度还有独立佐证：list_probe 用 stackOff=0x35D8 +
+	// baseSkinOff=0x88 成功读取了 46 个英雄、13 个小兵、24 个防御塔对象
+	// （INSTALLED 三份 list）。若 0x35D8 是误报，46 个不同对象在同一偏移上
+	// 不可能同时读出合法模型名。
+	//
+	// 为什么 SIG_PLAYER 的 imm 不是 CharacterDataStack：
+	//   那条指令是 `add rdi,imm32`，游戏用它算某个内联字段的地址，但**不是**
+	//   CharacterDataStack。它是同一个函数里另一处字段访问。第 3 轮把这个值
+	//   当作答案，是因为当时只有它看起来"像"偏移 —— 属于缺乏实证的误判。
+	//
+	// 现在的规则（三条，缺一不可）：
+	//   1. 探针已经测出实证偏移 → 本函数直接让位，绝不覆盖
+	//   2. 否则先做实证校验（verify_offset_by_model），通过才采用
+	//   3. 校验不通过就把值记进报告但**不安装**，让探针继续找
+	// ===================================================================
+
+	// ---- 规则 1：实证偏移优先，imm 不得覆盖 ----
+	if (offsets::AIBaseCommon::CharacterDataStack_BaseSkin != 0
+		&& AIBaseCommon::stack_offset_usable()) {
+		if (fp) {
+			std::fprintf(fp,
+				"  (probe already measured fieldOff=0x%llX baseSkinOff=0x%llX; SIG_PLAYER imm ignored)\n",
+				static_cast<unsigned long long>(offsets::AIBaseCommon::CharacterDataStack),
+				static_cast<unsigned long long>(offsets::AIBaseCommon::CharacterDataStack_BaseSkin));
+		}
+		return offsets::AIBaseCommon::CharacterDataStack;
+	}
+
 	// 找到 Player 那一条特征码
 	const offset_signature* playerSig{ nullptr };
 	for (const auto& s : this->sigs) {
@@ -290,22 +333,38 @@ std::uint64_t Memory::recover_stack_offset_from_player_sig(FILE* fp) const noexc
 			}
 
 			// 只接受正的、落在合理字段范围内的偏移。
-			// 上界 0x100000 (1 MiB) 远大于任何实际对象字段，同时能挡住
-			// "imm 被当成绝对地址"这类误读。
-			if (imm > 0 && static_cast<std::uint64_t>(imm) < 0x100000ull) {
+			if (imm <= 0 || static_cast<std::uint64_t>(imm) >= AIBaseCommon::max_field_offset()) {
+				if (fp)
+					std::fprintf(fp, "  >>> REJECTED (out of plausible field range)\n");
+				continue;
+			}
+
+			// ---- 规则 2/3：必须通过实证校验才安装 ----
+			//
+			// 校验方式与探针一致：拿当前玩家对象试一下，看 player+imm 处能否
+			// 读出一个长度自洽、且命中皮肤表的英雄模型名。不能只看"偏移像不像"。
+			if (this->verify_offset_by_model(static_cast<std::uint64_t>(imm))) {
 				offsets::AIBaseCommon::CharacterDataStack =
 					static_cast<std::uint64_t>(imm);
-				r3nz_hb::logv("stack offset recovered from SIG_PLAYER imm", "off",
+				r3nz_hb::logv("stack offset accepted from SIG_PLAYER imm (model verified)", "off",
 					static_cast<long long>(imm));
+				if (fp) {
+					std::fprintf(fp,
+						"  >>> ACCEPTED: imm 0x%X verified against a real champion model\n", imm);
+				}
 				return static_cast<std::uint64_t>(imm);
 			}
 
-			if (fp)
-				std::fprintf(fp, "  >>> REJECTED (out of plausible field range)\n");
+			r3nz_hb::logv("stack offset: SIG_PLAYER imm NOT installed (model check failed)", "off",
+				static_cast<long long>(imm));
+			if (fp) {
+				std::fprintf(fp,
+					"  >>> NOT INSTALLED: no champion model at player+0x%X -- imm is a different field\n", imm);
+			}
 		}
 	}
 
-	r3nz_hb::log("stack offset: SIG_PLAYER imm not recovered");
+	r3nz_hb::log("stack offset: SIG_PLAYER imm not usable");
 	return 0;
 }
 

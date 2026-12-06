@@ -70,7 +70,7 @@ if ($entries.Count -eq 0) {
     exit 1
 }
 
-$keyPattern = 'FIRST CALL|FIRST DRAW|self_hook|Hooks::install|Hooks::init|SIG_PLAYER|playerVerified|reachability|shape fallback|SEH caught|GUI menu build|load_generated_table|DllAttach|StartWorker|stack probe|hotkey|wait loop|refresh_|change_skin|list probe'
+$keyPattern = 'FIRST CALL|FIRST DRAW|self_hook|Hooks::install|Hooks::init|SIG_PLAYER|playerVerified|reachability|shape fallback|SEH caught|GUI menu build|load_generated_table|DllAttach|StartWorker|stack probe|hotkey|wait loop|refresh_|change_skin|list probe|offset verify|set_skin|migrated to v'
 
 $totalNew = 0
 $filesRead = 0
@@ -192,17 +192,25 @@ Write-Host ("skin table loaded            : {0}" -f (Has 'load_generated_table e
 Write-Host ("SIG_PLAYER resolved=1        : {0}" -f (Has '\[SIG_PLAYER\].*resolved=1'))
 Write-Host ("SIG_PLAYER hits>=1           : {0}" -f (Has '48 8B 3D.*hits=[1-9]'))
 Write-Host ("--- stack offset ---")
-Write-Host ("  recovered from SIG_PLAYER  : {0}" -f (Has 'offset from SIG_PLAYER imm'))
+Write-Host ("  recovered from SIG_PLAYER  : {0}  (legacy log line)" -f (Has 'offset from SIG_PLAYER imm'))
+Write-Host ("  imm ACCEPTED by model check: {0}  (should stay False)" -f (Has 'accepted from SIG_PLAYER imm'))
+Write-Host ("  imm REJECTED by model check: {0}  (this is correct behaviour)" -f (Has 'NOT installed \(model check failed\)'))
 Write-Host ("  probe FOUND                : {0}" -f (Has 'stack probe: FOUND'))
 Write-Host ("  probe verified SIG_PLAYER  : {0}" -f (Has 'stack probe: verified SIG_PLAYER offset'))
 Write-Host ("  probe no champion model    : {0}" -f (Has 'stack probe: no champion model found'))
 Write-Host ("  probe WARNING (layout)     : {0}" -f (Has 'stack probe: WARNING'))
 Write-Host ("  player object unreadable   : {0}" -f (Has 'player object not readable'))
 Write-Host ("  retried with fresh player  : {0}" -f (Has 'stack probe: retrying with refreshed player'))
+Write-Host ("  offset verify hit model    : {0}" -f (Has 'offset verify: champion model found'))
 Write-Host ("  change_skin wrote skin     : {0}" -f (Has 'change_skin: writing base_skin.skin'))
 Write-Host ("  change_skin SKIPPED         : {0}" -f (Has 'change_skin SKIPPED'))
-Write-Host ("  set_skin SEH caught        : {0}" -f (Has 'CharacterDataStack::set_skin SEH caught'))
+Write-Host ("  set_skin SEH caught        : {0}" -f (Has 'set_skin SEH caught'))
+Write-Host ("  set_skin read-back MISMATCH: {0}  (skin offset likely wrong)" -f (Has 'read-back MISMATCH'))
 Write-Host ("  push SKIPPED (layout)      : {0}" -f (Has 'CharacterDataStack::push SKIPPED'))
+Write-Host ("--- config / hotkey ---")
+Write-Host ("  migrated to v2 (direction) : {0}" -f (Has 'migrated to v2'))
+Write-Host ("  migrated to v1 (quick on)  : {0}" -f (Has 'migrated to v1'))
+Write-Host ("  hotkey change_skin fired   : {0}" -f (Has 'hotkey: change_skin'))
 Write-Host ("--- player ---")
 Write-Host ("reachability player v=1      : {0}" -f (Has 'reachability player\s+v=1'))
 Write-Host ("playerVerified v=1           : {0}" -f (Has 'playerVerified\s+v=1'))
