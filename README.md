@@ -155,18 +155,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "artifacts\_probe\retest_rea
 > 现在已改为由 `forceApply` 显式驱动，并在 GUI 的每个选择点与快捷换肤键上都补了调用。
 > 详见 `docs/05-问题与修复记录.md` 的 #14 条目。
 
-> **2026-12-06 修复（换肤失败的四个根因）**：
-> 1. `CharacterDataStack` 是玩家对象的**内联字段**，不是指针——此前探测多解了
->    一层，2081 个候选全部零命中。真机实测 `fieldOff=0x35D8`。
-> 2. 探针测对之后，`SIG_PLAYER` 的 `imm32=0x1C0` 又把它**覆盖**回去了。
->    现在实证偏移优先，`imm` 必须通过英雄名校验才能安装。
-> 3. skin 字段位置一度改为"在块内搜索小整数"，结果写坏内存导致游戏崩溃
->    （`0xC0000005`）。已回退为：未测出就**拒绝写入**，宁可换肤不生效。
-> 4. 皮肤名显示成「？？狂花」是字体缺字形，已改为从皮肤表自动收集全部用字。
+> **2026-12-06 定论（有字节证据）**：`CharacterDataStack` 在 **`player+0x3648`**，
+> `base_skin.model` 在块内 **`+0x18`**，`skin` 在 **`+0x38`**，`gear` 在 **`+0x9C`**。
+> **SDK 声明的布局完全正确。**
 >
-> **当前阻塞点**：`skin` 字段的真实偏移仍无证据（`SIG_DATASTACK_PUSH` 在国服
-> `hits=0`，push 路径也不可用）。下一轮靠 `stack probe: BLOCK DUMP` 直接读出。
-> 详见 `docs/19`、`docs/20`、`docs/21`。
+> 此前多轮"布局与 SDK 不同"的判断都是**测量方法的产物**：旧的探针只在一张
+> 固定的候选偏移表里试，而扫描自低向高取第一个命中，于是"偏移"与"基址"
+> 互相抵消 —— 得到的解自洽但不唯一。详见 `docs/22`。
+>
+> 现在改用结构自洽校验：vector 三指针 + AString（长度/容量/命中英雄名）+
+> skin 范围 + gear 范围，四项同时成立才算命中。离线可用
+> `tools/diagnostics/verify_stack_layout_offline.py` 复现。
+>
+> **现有链路**：`player+0x3648` → `+0x18` AString → `+0x20` skin 写入 → `update(true)`。
+> 写入位置已证实；唯一未验证的一环是 `update(true)` 是否真的重建材质。
 
 ---
 
