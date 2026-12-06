@@ -155,20 +155,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "artifacts\_probe\retest_rea
 > 现在已改为由 `forceApply` 显式驱动，并在 GUI 的每个选择点与快捷换肤键上都补了调用。
 > 详见 `docs/05-问题与修复记录.md` 的 #14 条目。
 
-> **2026-12-06 定论（有字节证据）**：`CharacterDataStack` 在 **`player+0x3648`**，
-> `base_skin.model` 在块内 **`+0x18`**，`skin` 在 **`+0x38`**，`gear` 在 **`+0x9C`**。
-> **SDK 声明的布局完全正确。**
+> **2026-12-07 状态**：**英雄换肤已实测成功**（含特效、音效、配音）。
+> 小兵/防御塔/野怪的三类换肤此前一直无效，根因有两个，均已修复：
 >
-> 此前多轮"布局与 SDK 不同"的判断都是**测量方法的产物**：旧的探针只在一张
-> 固定的候选偏移表里试，而扫描自低向高取第一个命中，于是"偏移"与"基址"
-> 互相抵消 —— 得到的解自洽但不唯一。详见 `docs/22`。
+> 1. **`Hooks::init()` 从未被调用**。`render()` 里用 `player > memory->base`
+>    判断"是否在对局中"，而真机 `player=0x94E02010` 小于 `base=0x140000000`，
+>    判据恒假 ⇒ 整段跳过。这条同一错误还出现在三处 `verify_*` 里，
+>    把合法的玩家/列表对象全部否掉。现改为 `VirtualQuery` 可读性检查。
+> 2. **`minionList` 装的是场景对象**（`sample=TestCubeRender`，训练假人），
+>    不是真小兵 —— 换肤循环遍历的全是无关对象。现要求候选必须匹配
+>    `Minion`/`SRU_` 模型名前缀，否则丢弃并记录样本名。
 >
-> 现在改用结构自洽校验：vector 三指针 + AString（长度/容量/命中英雄名）+
-> skin 范围 + gear 范围，四项同时成立才算命中。离线可用
-> `tools/diagnostics/verify_stack_layout_offline.py` 复现。
->
-> **现有链路**：`player+0x3648` → `+0x18` AString → `+0x20` skin 写入 → `update(true)`。
-> 写入位置已证实；唯一未验证的一环是 `update(true)` 是否真的重建材质。
+> 布局定论见 `docs/22`（真机 dump 逐字段核对：`player+0x3648`、`strOff=0x18`）。
+> 小兵相关根因见 `docs/23`。
 
 ---
 
