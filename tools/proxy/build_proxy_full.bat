@@ -7,6 +7,10 @@ REM  This supersedes build_proxy.bat (probe-only). Keep both:
 REM    build_proxy.bat      probe only  -> artifacts\_probe\hid.dll
 REM    build_proxy_full.bat full build  -> artifacts\proxy\hid.dll
 REM
+REM  Usage:
+REM    tools\proxy\build_proxy_full.bat          incremental build
+REM    tools\proxy\build_proxy_full.bat clean    wipe intermediates + output
+REM
 REM  Key point: one module, one DllMain.
 REM  hid_proxy.cpp provides it; R3nzSkin.cpp yields under R3NZSKIN_AS_PROXY.
 REM ============================================================
@@ -16,6 +20,22 @@ set "ROOT=%~dp0..\.."
 for %%i in ("%ROOT%") do set "ROOT=%%~fi"
 set "OUT=%ROOT%\artifacts\proxy"
 set "OBJ=%ROOT%\artifacts\_probe\obj_full"
+
+REM ---- clean mode -------------------------------------------------
+REM Why this exists: the link step below globs "%OBJ%\*.obj". A stale
+REM object left behind by a renamed/deleted source file would be linked
+REM into the DLL, producing a module that does not match the sources.
+REM That is a silent, very confusing failure -- the build succeeds and
+REM the product behaves like an older version. Deleting an .obj here is
+REM the only reliable way to guarantee "sources in repo == code in DLL".
+if /i "%~1"=="clean" (
+    echo [clean] removing intermediates and output
+    if exist "%OBJ%" rmdir /s /q "%OBJ%"
+    if exist "%OUT%\hid.dll" del /q "%OUT%\hid.dll"
+    echo [clean] done - run without arguments to rebuild
+    exit /b 0
+)
+
 if not exist "%OUT%" mkdir "%OUT%"
 if not exist "%OBJ%" mkdir "%OBJ%"
 
