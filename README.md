@@ -77,7 +77,8 @@
 
 > **当前只支持英雄换肤**（含炫彩、特效、音效、配音）。
 > 小兵 / 防御塔 / 野怪 / 饰品换肤**已移除**——真机实测不生效，
-> 保留界面只会让人以为"选了没反应"是 bug。详见下方「已知限制」。
+> 保留界面只会让人以为"选了没反应"是 bug。详见 `docs\30`。
+
 ---
 
 ## 三、从源码构建
@@ -162,8 +163,7 @@ VERDICT: PASS - merged DLL loads and forwards correctly.
 # 重置日志基线（关键：否则旧对局日志会污染判读）
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\log_mark.ps1
 
-# 启动游戏，进对局，等第一波小兵（约 1 分 30 秒）
-# 按 Insert 选皮肤，试 PageUp / PageDown
+# 启动游戏，进对局，按 Insert 选一个英雄皮肤，试 PageUp / PageDown
 # 玩满 3 分钟再退出，然后：
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\report_logs.ps1 -Key
 ```
@@ -190,9 +190,9 @@ DLL 按顺序尝试三个位置，实际只写第一个能用的：
 | `render: calling init()` | True | 进入下发流程 |
 | `list probe: BEGIN ... (async tid=)` | 有 | 列表扫描在独立线程（否则会卡顿） |
 | `change_skin: dispatch ... layoutOk=1` | 有 | 英雄皮肤下发成功 |
-| `isLaneMinion SEH caught` | **False** | 虚表槽 `0xEB` 调用异常 |
-| `goldRedirect SEH caught` | **False** | `owner` 函数指针调用异常 |
 | `set_skin read-back MISMATCH` | **False** | skin 偏移写错位置（严重） |
+| `change_skin SKIPPED: stack offset unusable` | **False** | 偏移未测出，换肤不会执行 |
+| `GUI menu build SEH caught` | **False** | 菜单构建异常 |
 
 ---
 
