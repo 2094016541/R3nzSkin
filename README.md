@@ -2,14 +2,6 @@
 
 # R3nzSkin
 
-> **【强制规则】任何程序变更，必须在同一次变更中同步修改相关文档。**
-> 详见本地开发文档集 `docs/11-变更与文档联动规范.md`。
-> 文档滞后即视为该次变更未完成。
->
-> 说明：`docs/` 按项目约定不进版本库（见 `.gitignore`），因此下面凡是
-> 提到 `docs/xx-*.md` 的地方都是**本地文件引用**，不是可点击的仓库链接。
-> 若你刚克隆本仓库，这些文件并不存在——它们只留在开发机上。
-
 **英雄联盟 · 国服换肤工具**<br>
 基于 [R3nzTheCodeGOD/R3nzSkin](https://github.com/R3nzTheCodeGOD/R3nzSkin) 的二次开发
 
@@ -22,264 +14,261 @@
 
 ---
 
-**风险自负**：本项目通过把非官方 DLL 映射进游戏进程来实现换肤。这在腾讯 ACE 的检测范围内，**无法保证不被封号**。建议只用小号测试，并且在你能够承受损失的账号与机器上使用。
+**风险自负**：本项目通过让游戏加载一个非官方 `hid.dll` 来实现换肤。
+这在腾讯 ACE 的检测范围内，**无法保证不被封号**。
+建议只用小号测试，并且在你能够承受损失的账号与机器上使用。
 
 ---
 
-## 这个项目能做什么
+## 这个项目是什么
+
+交付物只有**一个文件**：`artifacts\proxy\hid.dll`。
+它是一个**代理 DLL**，同时扮演两个角色：
+
+| 角色 | 作用 |
+|---|---|
+| 代理 `hid.dll` | 转发系统 `hid.dll` 的全部 45 个导出，游戏输入不受影响 |
+| 换肤载荷 | 在游戏进程内挂钩 `IDXGISwapChain::Present`，绘制菜单并改写皮肤字段 |
+
+游戏自身会从 `Game\` 目录加载 `hid.dll`，本项目利用这一点把载荷带进进程。
+**不需要注入器，不需要启动器，不需要改注册表。**
+
+### 能做什么
 
 - 在自己屏幕上显示客户端已拥有但你没有的皮肤
 - 支持英雄、小兵、防御塔、饰品、野怪
 
-**做不到**：
+### 做不到
 
 - 让其他玩家看到你的皮肤（只改本机显示）
 - 解锁或拥有皮肤（服务端不受影响）
 
-> **国服适配状态**：注入链路已打通（注入器能观测到 DLL 进入游戏进程），
-> 但国服特征码尚未补齐，`Ready` 握手仍会超时。
-> 也就是说：**DLL 进得去，但还不能可靠换肤**。
-> 详见 `docs/06-注入链路排查实录.md` 中「P0-国服特征码-静态分析与结论」一节。
-
 ---
 
-## 真机复测（开发者用）
+## 构建
 
-`artifacts\_probe\` 下有两个文件用于一键复测：
+### 前置
 
-| 文件 | 作用 |
+| 项 | 要求 |
 |---|---|
-| `run_retest.cmd` | **入口**。以管理员身份运行，自动带 `-ExecutionPolicy Bypass` 启动下面的 ps1 |
-| `retest_realgame.ps1` | 复测主体：清日志 → 启动注入器 → 提示你进对局 → 收集结果到 `retest_result.txt` |
+| 系统 | Windows x64 |
+| Visual Studio | 2026，含「使用 C++ 的桌面开发」（工具集 v145） |
 
-```cmd
-:: 右键 run_retest.cmd -> 以管理员身份运行
-:: 或在管理员 cmd 里：
-artifacts\_probe\run_retest.cmd
-```
+构建脚本用 `vswhere` 自动定位 VS，**不要求 VS 在 PATH 里**，
+也**不需要** `.sln` / `.vcxproj`（那两条是已删除的注入架构遗留）。
 
-> **为什么必须走 `.cmd` 而不是直接运行 `.ps1`**：
-> 本机 PowerShell 执行策略是 `RemoteSigned`，未签名脚本会被拒绝加载，
-> 报错 `未对文件 … 进行数字签名`（`SecurityError` / `UnauthorizedAccess`）。
-> 这个检查发生在**脚本代码执行之前**，所以把 `Set-ExecutionPolicy` 写在 ps1 里是无效的。
-> `.cmd` 的做法是在启动参数里给 `-ExecutionPolicy Bypass`——
-> **只对那一个 powershell 进程生效，不写注册表、不改系统设置、退出即失效**。
-
-手工执行等价命令：
+### 一条命令
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "artifacts\_probe\retest_realgame.ps1"
+cd C:\Users\wang\Desktop\R3nzSkin
+
+# 全量重建（推荐：先清中间产物）
+cmd /c "tools\proxy\build_proxy_full.bat clean"
+cmd /c "tools\proxy\build_proxy_full.bat > artifacts\_build.txt 2>&1"
+Get-Content artifacts\_build.txt -Tail 5
 ```
 
----
+成功输出：
 
-## 使用方式
-
-本项目提供两条路径。**仓库本身只包含源码，不含预编译的二进制文件**，所以想直接用需要走第二条。
-
-| 方式 | 适合 | 前置 |
-|---|---|---|
-| [一、从源码构建使用](#一从源码构建使用) | 想自己编译、或要改代码 | 装 Visual Studio 2026 |
-| [二、使用 release 包](#二使用-release-包) | 只想换肤 | 下载作者发布的 release |
-
-两条路径的**运行步骤相同**，区别只在二进制从哪来。完整操作见 [运行步骤](#运行步骤)。
-
----
-
-## 运行步骤
-
-> 顺序很重要：**先启动注入器，再启动游戏**。反了本局无效，需退出游戏重来。
-
-无论二进制来自源码构建还是 release 包，操作都是这四步：
-
-1. 以管理员身份启动 `R3nzSkin_Injector.exe`（双击后 UAC 点「是」）。
-2. 正常启动英雄联盟，进入任意对局。
-3. 等待注入器打印 `DLL 初始化完成` 与 `注入成功`。
-4. 游戏内按 `Insert` 打开菜单，在「全局皮肤」页的「我的皮肤」下拉里选皮肤。
-
-### 菜单结构（界面为中文）
-
-| 标签页 | 内容 |
-|---|---|
-| **全局皮肤** | **我的皮肤**（当前英雄的全部真实中文皮肤名）、炫彩（有数据时）、小兵皮肤、蓝色方/红色方防御塔皮肤、各类野怪皮肤 |
-| **日志** | 运行日志（字体、挂钩、偏移解析结果）。排查问题时先看这里 |
-| **其它设置** | 菜单按键、按英雄名/玩家名显示、彩虹文字、快捷换肤及其按键、字体缩放、强制关闭、帧率 |
-
-> 「我的皮肤」下拉的第一项是「默认」，表示恢复该英雄的原始外观。
-
-> **2026-12-06 变更**：原「本人」与「其他英雄」两个标签页已按需求删除。
-> 需求是**只改自己的皮肤**，而「全局皮肤」页里的「我的皮肤」就是干这件事的，
-> 两个旧页签是重复入口；删掉它们同时去掉了两处会解引用 `heroList` 的地方
-> （`heroList` 的特征码在国服 `resolved=0`，本来也用不了）。
-
-### 快捷换肤
-
-默认**开启**，不需要手动勾选：
-
-| 按键 | 作用 |
-|---|---|
-| `PageUp` | **上一个**皮肤 |
-| `PageDown` | **下一个**皮肤 |
-| `Insert` | 开/关菜单 |
-| `Ctrl+5` | 切换形态（仅部分英雄有：卡特/雷克顿/赏金/拉克丝/娑娜等） |
-
-> **2026-12-06 方向修正**：此前默认绑定写反了（`PageUp` 触发"下一个"），
-> 与界面标签「上一个皮肤按键 / 下一个皮肤按键」相互矛盾。
-> 现已校正为 `PageUp = 上一个`、`PageDown = 下一个`，
-> 并通过 `configVersion` v2 迁移纠正本机已存在的反向配置。
-> 按键可在「其它设置」页手动改。
-
-### 换肤生效的判定
-
-选完皮肤后**立刻**看角色模型，不需要重开对局：
-
-| 操作 | 期望 | 若没生效 |
-|---|---|---|
-| 「全局皮肤」→「我的皮肤」换一个明显不同的皮肤 | 角色模型当场变化 | 看日志有无 `change_skin: writing base_skin.skin`；没有则说明偏移没测出来，看 `stack probe` 行 |
-| 「全局皮肤」换小兵/防御塔/野怪 | 下一批刷出的单位使用新皮肤 | 野怪/小兵走 minion 分支，需等单位刷新 |
-| `PageUp`/`PageDown` | 不用开菜单即可循环换肤 | 默认已开启；若卡顿或闪退，日志会有 `keydown SEH caught` |
-
-> **判定基准**：真机验证只看 `stack probe: FOUND`（含 `skinOff`）与
-> `change_skin: writing base_skin.skin`。
-> `self_hook SUCCEEDED` 不代表挂钩生效（要看 `FIRST CALL`），
-> `FIRST DRAW` 只说明菜单画出来了，都不等于换肤生效。
-
-> **界面语言**：菜单内所有文字已中文化。窗口标题 `R3nzSkin`、
-> 页脚版权行、以及 ImGui 内部标识符保留英文，属有意为之。
-> 字体链会自动加载 `msyh.ttc`（微软雅黑）渲染中文，无需手动装字体。
-> 若某处显示成方块，说明该字不在字体图集里。
-
-> **2026-12-04 修复**：饰品、小兵、野怪、快捷换肤这几个入口此前**改了不生效**——
-> 因为 `Hooks::init()` 里的下发逻辑被 `std::call_once` 限制成"全进程只做一次"，
-> 而 `Hooks::requestForceApply()` 写了却没有任何调用点。
-> 现在已改为由 `forceApply` 显式驱动，并在 GUI 的每个选择点与快捷换肤键上都补了调用。
-> 详见 `docs/05-问题与修复记录.md` 的 #14 条目。
-
-> **2026-12-07 状态**：**英雄换肤已实测成功**（含特效、音效、配音）。
-> 小兵/防御塔/野怪的三类换肤此前一直无效，根因有两个，均已修复：
->
-> 1. **`Hooks::init()` 从未被调用**。`render()` 里用 `player > memory->base`
->    判断"是否在对局中"，而真机 `player=0x94E02010` 小于 `base=0x140000000`，
->    判据恒假 ⇒ 整段跳过。这条同一错误还出现在三处 `verify_*` 里，
->    把合法的玩家/列表对象全部否掉。现改为 `VirtualQuery` 可读性检查。
-> 2. **`minionList` 装的是场景对象**（`sample=TestCubeRender`，训练假人），
->    不是真小兵 —— 换肤循环遍历的全是无关对象。现要求候选必须匹配
->    `Minion`/`SRU_` 模型名前缀，否则丢弃并记录样本名。
->
-> 布局定论见 `docs/22`（真机 dump 逐字段核对：`player+0x3648`、`strOff=0x18`）。
-> 小兵相关根因见 `docs/23`。
-
----
-
-## 一、从源码构建使用
-
-仓库**不含** `R3nzSkin.dll` 与 `R3nzSkin_Injector.exe`，需要自己编译。
-
-### 快速方式：一条命令
-
-```cmd
-build.bat
 ```
-
-它会自动完成：找 Visual Studio → 校验 v145 工具集 → 编 DLL → 编注入器 → 校验产物。
-产物统一输出到 `artifacts\`。
+BUILD OK -> ...\artifacts\proxy\hid.dll
+  hid.dll  1740800 bytes
+```
 
 | 命令 | 作用 |
 |---|---|
-| `build.bat` | 构建，默认 `ChinaServer` + x64 |
-| `build.bat RiotGamesServers` | 构建外服配置 |
-| `build.bat check` | 只做环境检查，不构建 |
-| `build.bat clean` | 清理产物与中间文件 |
+| `tools\proxy\build_proxy_full.bat` | 增量构建（改一两个文件时用） |
+| `tools\proxy\build_proxy_full.bat clean` | 清中间产物与输出 DLL |
+| `tools\proxy\build_proxy.bat` | **仅探针**，产物在 `artifacts\_probe\hid.dll` |
+| `tools\proxy\build_loadtest.bat` | 构建加载测试程序 |
 
-### 手动方式
+> **为什么 `clean` 不是可选项**：链接步骤用 `"%OBJ%\*.obj"` 通配符。
+> 某个源文件被改名/删除后，它的陈旧 `.obj` 仍会被链进 DLL ——
+> **构建成功，但产物行为像旧版本**。这是静默失败，排查成本极高。
 
-1. 克隆仓库并进入目录。
-   ```bash
-   git clone https://github.com/2094016541/R3nzSkin.git
-   cd R3nzSkin
-   ```
-   
-2. 安装 Visual Studio 2026，勾选「使用 C++ 的桌面开发」+「MSVC v145」+「Windows 11 SDK 10.0.26100」。
-   
-3. 编译 DLL。
-   ```powershell
-   $v = "C:\Program Files\Microsoft Visual Studio\18\Community"
-   $root = (Get-Location).Path
-   & "$v\MSBuild\Current\Bin\MSBuild.exe" `
-       /nologo /p:Platform=x64 /p:Configuration=ChinaServer /m /v:m `
-       /p:OutDir="$root\artifacts" `
-       "$root\R3nzSkin\R3nzSkin.vcxproj"
-   ```
-   > ⚠️ `OutDir` **不能带末尾反斜杠**。写 `...\artifacts\"` 会让引号被转义，MSBuild 报 `MSB4184: 路径中具有非法字符`。
-   >
-   > `C:\Program Files\Microsoft Visual Studio\18\Community` 换成你自己的目录
-   
-4. 编译注入器。
-   ```powershell
-   $v = "C:\Program Files\Microsoft Visual Studio\18\Community"
-   $root = (Get-Location).Path
-   cmd /c "`"$v\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && `
-           cd /d `"$root\tools\injector`" && `
-           rc /nologo /I res /fo injector.res injector.rc && `
-           cl /nologo /utf-8 /std:c++17 /O2 /EHsc /Fe:`"$root\artifacts\R3nzSkin_Injector.exe`" injector.cpp injector.res"
-   ```
-   > `rc` 那一步不能省，否则 exe 没有图标和版本信息。
-   > 若报 `RC1015: cannot open include file 'resource.h'`，说明漏了 `/I res`。
-   > 若报 `LNK1104: 无法打开文件`，说明上一次的 exe 还在运行，先关掉它。
-   >
-   > `C:\Program Files\Microsoft Visual Studio\18\Community` 换成你自己的目录
-   
-5. 确认两个文件在同一目录。
-   ```powershell
-   Get-ChildItem artifacts\R3nzSkin*.dll, artifacts\R3nzSkin_Injector.exe
-   ```
-   
-6. 按 [运行步骤](#运行步骤) 操作。
+---
 
-> ⚠️ **`/utf-8` 是必需的**。源码含中文注释，MSVC 默认按 GBK 解析会报大量语法错误，且报错位置会指向 `d3d11.h` 等系统头。
-
-### 可选：先做只读诊断
-
-不确定环境是否就绪时，运行诊断工具（**它不注入**）：
+## 部署
 
 ```powershell
-python tools\diagnostics\r3nz_diag.py
+# 自动探测游戏目录 + 安装（需管理员）
+tools\proxy\deploy_proxy.cmd --deploy
+
+# 或手动复制（路径含中文，务必加引号）
+Copy-Item artifacts\proxy\hid.dll "D:\Game\weGameApps\英雄联盟\Game\hid.dll" -Force
+```
+
+安装后**必须核对哈希一致**：
+
+```powershell
+(Get-FileHash artifacts\proxy\hid.dll -Algorithm SHA256).Hash
+(Get-FileHash "D:\Game\weGameApps\英雄联盟\Game\hid.dll" -Algorithm SHA256).Hash
+```
+
+卸载：
+
+```powershell
+tools\proxy\deploy_proxy.cmd --recover
+```
+
+### 两条硬性注意
+
+1. **哈希不能跨构建比对。** `GUI.cpp` 把 `__DATE__` / `__TIME__` 编进二进制，
+   同一份源码两次构建的 SHA256 **必然不同**。只能核对「部署副本 == 本次构建产物」。
+2. **部署副本会消失。** 曾观测到 `Game\hid.dll` 莫名不存在。
+   **每次进游戏前先确认它还在、且哈希一致。**
+
+---
+
+## 使用
+
+1. 启动游戏，进训练模式或普通对局
+2. 按 `Insert` 呼出菜单
+3. 在「全局皮肤」页选择皮肤
+4. `PageUp` = 上一个皮肤，`PageDown` = 下一个
+5. 再按 `Insert` 关闭菜单
+
+| 按键 | 作用 |
+|---|---|
+| `Insert` | 开/关菜单 |
+| `PageUp` | **上一个**皮肤（默认开启） |
+| `PageDown` | **下一个**皮肤（默认开启） |
+| `Ctrl+5` | 切换形态（仅部分英雄：卡特/雷克顿/赏金/拉克丝/娑娜等） |
+
+小兵 / 防御塔 / 野怪换肤需要**对局内已刷出对应单位**才能观察；
+第一波小兵约在对局开始后 **1 分 30 秒**出现。
+
+---
+
+## 验证
+
+### 一、静态验证（不需要游戏）
+
+```powershell
+cmd /c "tools\proxy\build_loadtest.bat"
+cmd /c "artifacts\_tools\loadtest_full.exe > artifacts\_lt.txt 2>&1"
+Get-Content artifacts\_lt.txt -Tail 12
+```
+
+期望：
+
+```
+pass=5 fail=0
+VERDICT: PASS - merged DLL loads and forwards correctly.
+```
+
+这 5 项证明：DLL 能被加载、45 个转发导出完整、`HidD_GetHidGuid` 与系统 DLL
+逐字节一致、非法句柄行为等价、载荷线程不会拖死宿主。
+
+> **加载测试通过 ≠ 游戏里能用。** 它只证明 DLL 不会破坏输入转发。
+
+### 二、真机验证
+
+```powershell
+# 1) 重置日志基线（关键：否则旧对局日志会污染判读）
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\log_mark.ps1
+
+# 2) 启动游戏，进对局，等第一波小兵（约 1 分 30 秒）
+# 3) 按 Insert 选皮肤，试 PageUp / PageDown
+# 4) 玩满 3 分钟再退出
+# 5) 读日志
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\report_logs.ps1 -Key
+```
+
+### 日志在哪
+
+DLL 按顺序尝试三个位置，实际只写第一个能用的：
+
+| 顺序 | 路径 |
+|---|---|
+| 1 | `%TEMP%\r3nz_dll.log` |
+| 2 | `%LOCALAPPDATA%\Temp\r3nz_dll.log` |
+| 3 | `<DLL 所在目录>\r3nz_dll.log` |
+
+> 若游戏从被改过 `TEMP` 的终端拉起，日志会落进那个子目录。
+> 按老路径找不到时，去 `%LOCALAPPDATA%\Temp` 找。
+
+### 关键日志行
+
+| 行 | 期望 | 含义 |
+|---|---|---|
+| `dxgi_present::hooked FIRST CALL` | True | **挂钩真的生效**（`self_hook SUCCEEDED` 不算） |
+| `render: FIRST DRAW executed` | True | 菜单画出来了（**不等于换肤生效**） |
+| `render: calling init()` | True | 进入下发流程 |
+| `list probe: BEGIN ... (async tid=)` | 有 | 列表扫描在独立线程（否则会卡顿） |
+| `minion list OK sample=Minion_*` | True | 装到了真小兵列表 |
+| `minion list looks wrong` | **False** | 装错了列表 |
+| `isLaneMinion SEH caught` | **False** | 虚表槽 `0xEB` 调用异常 |
+| `goldRedirect SEH caught` | **False** | `owner` 函数指针调用异常 |
+| `set_skin read-back MISMATCH` | **False** | skin 偏移写错位置（严重） |
+
+---
+
+## 二次开发
+
+完整维护手册（模块职责、调用链、偏移解析、探针机制、扩展点、禁止事项）
+在 `docs\26-维护手册-构建部署验证与二次开发.md`。
+
+> **注意**：`docs\` 与 `.dsh\` 都被 `.gitignore` 排除，**不在版本库里**。
+> 这些文档只存在于开发机上，克隆仓库后并不存在。
+> 因此下文提到 `docs\xx-*.md` 的地方都是**本地文件引用**，不是可点击的仓库链接。
+
+要快速了解代码结构，先看这两处：
+
+| 想看 | 去哪 |
+|---|---|
+| 进程内启动链 | `R3nzSkin.cpp` 的 `DllAttach` + `tools\proxy\hid_proxy.cpp` 的 `payload_thread` |
+| 每帧干什么 | `Hooks.cpp` 的 `Hooks::render()` |
+| 偏移表 | `R3nzSkin\offsets.hpp`（初值全 0，运行时由探针填写） |
+| 游戏对象布局 | `R3nzSkin\SDK\*.hpp` |
+
+### 三条硬性禁止
+
+1. **禁止臆造国服特征码。** `memory.hpp` 里的 `[SIG_*_CN]` 占位就是这个意思：
+   未取证的码留空，让可选路径降级。取证方法见 `docs\17-参考工具逆向-国服特征码表.md`。
+2. **不要用地址大小判断指针有效性。** `player > base` 在本客户端**恒假**
+   （真机 `player=0x94E02010` < `base=0x140000000`），曾导致整条功能链静默跳过。
+   用 `is_readable_pointer()`（`VirtualQuery`）。
+3. **不要在渲染线程做重活。** 列表扫描曾同步跑 3.7 秒，
+   正是玩家一进对局画面冻住的原因。现在必须异步。
+
+---
+
+## 目录结构
+
+```
+R3nzSkin\                 换肤载荷源码
+  Hooks.cpp               Present 挂钩、render() 主循环、init() 下发、SEH 兜底
+  memory.cpp              Search() 特征码扫描、探针实现
+  stack_probe.cpp         CharacterDataStack 偏移的结构自洽校验
+  list_probe.cpp          英雄/小兵/塔列表的进程内定位（异步）
+  GUI.cpp                 菜单与页脚
+  SDK\                    游戏对象布局与访问器
+  offsets.hpp             运行时偏移表
+tools\
+  proxy\                  ★ 当前构建链（hid_proxy.cpp / build_proxy_full.bat）
+  datamine\               皮肤表与炫彩数据采集
+  diagnostics\            日志判读与离线复现脚本
+  sigcheck\               特征码取证
+  probe\ dump_module\ pe_probe\   历史排查工具（非构建链）
+artifacts\                构建产物（.gitignore 排除）
+  proxy\hid.dll           ★ 唯一交付物
+docs\                     文档集（.gitignore 排除，仅存于开发机）
 ```
 
 ---
 
-## 二、使用 release 包
+## 常见问题
 
-1. 解压到任意目录（**不要**解压进游戏安装目录）。
-2. 确认这两个文件**在同一目录**。
-3. 以管理员身份运行 `R3nzSkin_Injector.exe`。
-4. 按 [运行步骤](#运行步骤) 的第 2–4 步操作。
-
----
-
-## 诊断工具
-
-`tools/diagnostics/r3nz_diag.py` 是一个**只读**诊断面板：不注入、不挂钩、不写任何进程内存。
-
-```powershell
-python tools\diagnostics\r3nz_diag.py          # 终端输出
-python tools\diagnostics\r3nz_diag.py --gui    # 图形界面
-python tools\diagnostics\r3nz_diag.py --save   # 另存为文本
-```
-
-它检查七项：
-
-| 检查项 | 用途 |
-|:-:|:-:|
-| 当前会话是否管理员 | 游戏是 High 完整性，非管理员无法注入 |
-| 游戏进程 | 是否在跑、几个实例 |
-| 游戏完整性级别 | 判断注入器要不要提权 |
-| 外部读内存 | 验证 ACE 是否拦截（本项目结论：被拒） |
-| 注入器 / DLL | 是否存在、架构是否正确 |
-| 注册表 `Tencent\LOL` | 注入器用它兜底解析 DLL 路径 |
-| 扫描日志 | `%TEMP%\r3nz_sig.log` 是否存在、摘要 |
-
-**它不会帮你注入。** 注入仍需运行 `R3nzSkin_Injector.exe`。
+| 现象 | 先查 |
+|---|---|
+| 进游戏无菜单 | 日志有无 `FIRST CALL`；代理是否部署、哈希是否一致 |
+| 菜单出来但皮肤不变 | `render: calling init()`、是否选了默认皮肤 |
+| 进对局卡住几秒 | `list probe: BEGIN` 的 tid 是否等于 Present 的 tid |
+| 小兵不换肤 | `minion list OK` / `minion list looks wrong`；前缀判定 |
+| 游戏闪退 | `SEH caught` 系列、`SIG_GOLDREDIRECT` |
+| 日志找不到 | 三个候选路径（见上） |
+| 构建"成功"但行为像旧版 | 是否跑过 `clean` |
 
 ---
 
@@ -293,4 +282,5 @@ python tools\diagnostics\r3nz_diag.py --save   # 另存为文本
 
 ## 免责声明
 
-本项目仅供技术学习与研究。使用本项目可能违反游戏用户协议，并可能导致账号被封禁。作者不对任何直接或间接后果负责。是否使用、用哪个账号使用，由你自行判断。
+本项目仅供技术学习与研究。使用本项目可能违反游戏用户协议，并可能导致账号被封禁。
+作者不对任何直接或间接后果负责。是否使用、用哪个账号使用，由你自行判断。
