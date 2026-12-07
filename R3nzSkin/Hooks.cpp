@@ -1041,117 +1041,11 @@ namespace d3d_vtable {
 	};
 };
 
-static void changeModelForObject(const AIBaseCommon* obj, const char* model, const std::int32_t skin) noexcept
-{
-	if (skin == -1 || !obj)
-		return;
+// 【2026-12-07 移除】changeModelForObject / safe_is_lane_minion /
+// safe_gold_redirect_target / changeSkinForObject 随小兵·防御塔·野怪·饰品
+// 换肤一并删除。它们只服务那四类下发，现已无调用点。
+// 完整实现见 commit 70da1b5 之前的 git 历史。
 
-	// 【2026-12-05】stack 可能为 nullptr（字段偏移不可用），必须判空后再解引用。
-	const auto stack{ obj->get_character_data_stack() };
-	if (!stack)
-		return;
-
-	if (stack->get_skin() != skin) {
-		stack->set_skin(skin);
-		// 【2026-12-06 修正】这里**不再**用 layout_verified() 拦 push。
-		//
-		// push 是游戏自己的函数，按真实布局操作对象，不需要我们理解布局；
-		// 只要 this（块起始）正确就行。真机 strOff=0x88 != 0x18，旧代码把
-		// push 拦掉，导致 base_skin.skin 写了但没有 stack 记录，
-		// update() 无事可做 —— 这就是"写入成功却看不出变化"的原因。
-		//
-		// 仍然拦的是直接操作 std::vector 成员的 stack.clear()：
-		// 那是**我们自己**按 SDK 假设去读写 vector，布局不符时必然错位。
-		// push 内部其实也会 clear/重建，但那由游戏代码完成，是安全的。
-		stack->push(model, skin);
-	}
-}
-
-// 【2026-12-07 闪退兜底】把"调用游戏代码"这一步单独包进 SEH。
-//
-// 为什么需要（真机事故）：pid=7088 / pid=3044 两局都在 Hooks::init() 第一次
-// 真正执行后约 20 秒内闪退，无 WER、无异常记录。已定位其中一条：
-//   [SIG_GOLDREDIRECT] resolved=0  ->  offsets::functions::GetGoldRedirectTarget == 0
-//   旧 getGoldRedirectTarget() 直接 call base+0（PE 头）-> 0xC0000005
-// 这条已在 AIMinionClient.cpp 修掉。但同类风险不止一处：
-//   · isLaneMinion() 走虚表索引 0xEB，索引值来自外服，国服布局未验证
-//   · 将来任何"call 进游戏"的路径都可能因特征码未命中而指向垃圾
-//
-// 规则：**循环里只允许纯读取 + 这两个包装**。包装内部只做一次调用，
-// 不含需要对象展开的局部对象（MSVC 的 C2712 限制），异常就地吞掉并限流记日志。
-//
-// 语义约定：拿不准就返回 false / nullptr，让调用方走"这一路不可用"的降级分支。
-// 宁可这一帧少换一个小兵，也不要让整局消失。
-static bool safe_is_lane_minion(const AIMinionClient* minion) noexcept
-{
-	if (!minion)
-		return false;
-	__try {
-		return minion->isLaneMinion();
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER) {
-		static int n{ 0 };
-		if (++n <= 3)
-			r3nz_hb::logv("Hooks::init isLaneMinion SEH caught", "n",
-				static_cast<long long>(n));
-		return false;
-	}
-}
-
-static AIBaseCommon* safe_gold_redirect_target(const AIMinionClient* minion) noexcept
-{
-	if (!minion)
-		return nullptr;
-	__try {
-		return minion->getGoldRedirectTarget();
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER) {
-		static int n{ 0 };
-		if (++n <= 3)
-			r3nz_hb::logv("Hooks::init goldRedirect SEH caught", "n",
-				static_cast<long long>(n));
-		return nullptr;
-	}
-}
-
-static void changeSkinForObject(const AIBaseCommon* obj, const std::int32_t skin) noexcept
-{
-	// 【2026-12-07 修复】负值一律视为"未选择"，不能写。
-	//
-	// 原来的判据只挡 skin == -1。但小兵皮肤索引是这样算的：
-	//     current_minion_skin_index * 2        （默认 -1）
-	//     current_minion_skin_index * 2 + 1
-	// 未选择时得到 -2 和 -1：-1 被挡住了，**-2 会漏过去**并被写进 base_skin.skin。
-	// 负的皮肤编号是非法值，写进去只会让游戏行为异常。
-	// 同理塔的 skinId * 2 也可能出现负值。
-	if (skin < 0 || !obj)
-		return;
-
-	// 【2026-12-05】同上：小兵/防御塔路径每帧都走这里，必须判空。
-	const auto stack{ obj->get_character_data_stack() };
-	if (!stack)
-		return;
-
-	// 【2026-12-07 修复】这里原来只写 base_skin.skin、不写 model 记录，
-	// 于是 update() 拿不到对应的 stack(vector) 条目 —— 与英雄换肤的差别就在这：
-	// 英雄走 change_skin()，它会 push(model, skin) 把记录一起更新。
-	//
-	// 小兵/防御塔/野怪**自己就有模型名**（Minion / Turret_OrderTurret 等），
-	// 不需要外部传入。用 obj->get_model_str() 读出来交给 push，
-	// 让 game 侧拿到"模型名 + skin"这一对完整信息，
-	// 与英雄路径走完全相同的机制。
-	if (stack->get_skin() != skin) {
-		stack->set_skin(skin);
-
-		if (const auto model{ obj->get_model_str() }; model && model[0]) {
-			// push 在国服 SIG_DATASTACK_PUSH 未命中时会静默返回，
-			// 但 set_skin 已经写了 base_skin.skin，所以两条路互补。
-			stack->push(model, skin);
-		}
-
-		stack->update(true);
-	}
-}
 
 // 【2026-12-05】player 实证校验。必须独立成函数：
 // __try 不能与需要栈展开的 C++ 对象（Hooks::init 里有 std::string /
@@ -1447,82 +1341,23 @@ void Hooks::init() noexcept
 		}
 	}
 
-	// 【2026-12-05】minionList 在国服是 optional 特征码，可能解析不到。
-	// 为空时整段跳过：换肤主体（自己的英雄）不依赖它。
+	// ===================================================================
+	// 【2026-12-07 移除】小兵 / 防御塔 / 野怪 / 饰品换肤整段删除
 	//
-	// 【2026-12-07 闪退兜底】危险的**跨模块调用**单独包 SEH，见
-	// safe_is_lane_minion() / safe_gold_redirect_target()。
+	// 移除原因：真机实测只有**英雄换肤**生效。这三类经多轮修复
+	// （doc 23/24/25：init() 从未被调用、minionList 装成眼位底座、
+	// 探针同步扫描卡顿）仍然观察不到外观变化，根因指向国服
+	// list 特征码 hits=0 导致的对象列表定位不可靠 —— 这不是再改几行
+	// 能解决的问题，继续保留只会让用户以为"选了没反应"是 bug。
 	//
-	// 为什么不在这一层包 __try：本函数内有 std::map 迭代器等需要展开的对象，
-	// MSVC 直接报 C2712（"无法在要求对象展开的函数中使用 __try"）。
-	// 包在 POD-only 的小函数里既满足编译器，粒度也更准：
-	// 真正可能崩的是"调用游戏自己的虚函数/函数指针"这两处，而不是纯读取。
-	for (auto i{ 0u }; haveMinions && i < minions->length; ++i) {
-		const auto minion{ minions->list[i] };
-		if (!minion)
-			continue;
-
-		// 遍历期间游戏可能释放对象（换线、小兵死亡），先验可读再解引用。
-		if (!is_readable_pointer(minion, 0x40))
-			continue;
-
-		if (safe_is_lane_minion(minion)) {
-			// 【2026-12-07 修正】小兵皮肤编号 = 索引 * 2（红蓝方 +1）。
-			//
-			// 索引默认是 -1（表示"默认/未选择"）。原写法直接算 *2 → -2，
-			// 是非法皮肤编号；现在把 -1 明确映射成 0（各阵营的默认小兵）。
-			//
-			// 为什么不是"跳过"：用户从某个皮肤切回「默认」时，
-			// 期望小兵外观恢复原样，而不是停在上一次的皮肤上。
-			const auto minionIdx{ cheatManager.config->current_minion_skin_index };
-			const auto baseSkin{ minionIdx < 0 ? 0 : minionIdx * 2 };
-
-			if (player && player->get_team() == 200)
-				changeSkinForObject(minion, baseSkin + 1);
-			else
-				changeSkinForObject(minion, baseSkin);
-			continue;
-		}
-
-		const auto minionStack{ minion->get_character_data_stack() };
-		if (!minionStack)
-			continue;
-
-		const auto hash{ fnv::hash_runtime(minion->get_model_str() ? minion->get_model_str() : "") };
-
-		if (const auto owner{ safe_gold_redirect_target(minion) }; owner) {
-			// 【2026-12-06】owner 的 stack 同样要判空。
-			const auto ownerStack{ owner->get_character_data_stack() };
-			if (!ownerStack)
-				continue;
-
-			if (hash == FNV("JammerDevice") || hash == FNV("SightWard") || hash == FNV("YellowTrinket") || hash == FNV("VisionWard") || hash == FNV("BlueTrinket") || hash == FNV("TestCubeRender10Vision")) {
-				if (!player || owner == player) {
-					if (hash == FNV("TestCubeRender10Vision") && playerHash == FNV("Yone"))
-						changeModelForObject(minion, "Yone", ownerStack->get_skin());
-					else if (hash == FNV("TestCubeRender10Vision"))
-						changeSkinForObject(minion, 0);
-					else
-						changeSkinForObject(minion, cheatManager.config->current_ward_skin_index);
-				}
-			} else if (hash != FNV("SRU_Jungle_Companions") && hash != FNV("DominationScout"))
-				changeSkinForObject(minion, ownerStack->get_skin());
-			continue;
-		}
-
-		if (const auto config_entry{ cheatManager.config->current_combo_jungle_mob_skin_index.find(hash) }; config_entry != cheatManager.config->current_combo_jungle_mob_skin_index.end() && config_entry->second != 0) {
-			changeSkinForObject(minion, config_entry->second - 1);
-			continue;
-		}
-
-		// Just LocalPlayer
-		// 【2026-12-06】playerStack 可能为空（字段偏移不可用），必须判空。
-		if (playerStack
-			&& ((hash == FNV("NunuSnowball") && playerHash == FNV("Nunu"))
-				|| (hash == FNV("KindredWolf") && playerHash == FNV("Kindred"))
-				|| (hash == FNV("QuinnValor") && playerHash == FNV("Quinn"))))
-			changeSkinForObject(minion, playerStack->get_skin());
-	}
+	// 保留的东西：
+	//   · heroList 路径（本函数上半部分）—— 已实测生效
+	//   · list_probe.cpp —— 仍需要它定位 heroList
+	//   · safe_is_lane_minion() / safe_gold_redirect_target() —— 已无调用点，
+	//     随本轮一并删除（见下）
+	//
+	// 若将来要恢复：git 历史里有完整实现，commit 70da1b5 之前可用。
+	// ===================================================================
 }
 
 void Hooks::install() noexcept

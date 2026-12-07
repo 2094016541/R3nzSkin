@@ -41,15 +41,31 @@ public:
 	// 对应游戏里的 CharacterDataStack::base_skin.gear。
 	std::int32_t current_combo_chroma_index{ 0 };
 
-	// minion
+	// ===================================================================
+	// 【2026-12-07 弃用】小兵 / 防御塔 / 野怪 / 饰品换肤已移除
+	//
+	// 真机实测这四类下发不生效，用户界面上的对应控件也已删除
+	// （详见 docs/23、24、25 与 GUI.cpp 顶部说明）。
+	//
+	// 字段**继续保留**，原因有二：
+	//   1. 旧配置文件里存着这些 key。删字段会让 Config::load() 的
+	//      读取路径变化，可能触发一次不必要的配置迁移；
+	//   2. 保留的成本只是几个 int 和一个 map，删掉的收益接近零。
+	// 保留但不再有任何代码写入或读取它们的**功能语义** ——
+	// 现在只剩 Config.cpp 的序列化/反序列化在搬运这些值。
+	//
+	// 若将来恢复这四类换肤，这些字段可以直接复用。
+	// ===================================================================
+
+	// minion（已弃用，仅保留配置兼容）
 	std::int32_t current_combo_minion_index{ 0 };
 	std::int32_t current_minion_skin_index{ -1 };
 
-	// ward
+	// ward（已弃用，仅保留配置兼容）
 	std::int32_t current_combo_ward_index{ 0 };
 	std::int32_t current_ward_skin_index{ -1 };
 
-	// turrets, don't save them in config
+	// turrets（已弃用，仅保留配置兼容）
 	std::int32_t current_combo_order_turret_index{ 0 };
 	std::int32_t current_combo_chaos_turret_index{ 0 };
 
@@ -57,7 +73,7 @@ public:
 	std::map<std::uint64_t, std::int32_t> current_combo_ally_skin_index;
 	std::map<std::uint64_t, std::int32_t> current_combo_enemy_skin_index;
 
-	// jungle mobs
+	// jungle mobs（已弃用，仅保留配置兼容）
 	std::map<std::uint64_t, std::int32_t> current_combo_jungle_mob_skin_index;
 private:
 	std::filesystem::path path;

@@ -75,9 +75,9 @@
 | `PageDown` | **下一个**皮肤（默认开启） |
 | `Ctrl+5` | 切换形态（仅部分英雄：卡特/雷克顿/赏金/拉克丝/娑娜等） |
 
-小兵 / 防御塔 / 野怪换肤需要**对局内已刷出对应单位**才能观察；
-第一波小兵约在对局开始后 **1 分 30 秒**出现。
-
+> **当前只支持英雄换肤**（含炫彩、特效、音效、配音）。
+> 小兵 / 防御塔 / 野怪 / 饰品换肤**已移除**——真机实测不生效，
+> 保留界面只会让人以为"选了没反应"是 bug。详见下方「已知限制」。
 ---
 
 ## 三、从源码构建
@@ -189,8 +189,7 @@ DLL 按顺序尝试三个位置，实际只写第一个能用的：
 | `render: FIRST DRAW executed` | True | 菜单画出来了（**不等于换肤生效**） |
 | `render: calling init()` | True | 进入下发流程 |
 | `list probe: BEGIN ... (async tid=)` | 有 | 列表扫描在独立线程（否则会卡顿） |
-| `minion list OK sample=Minion_*` | True | 装到了真小兵列表 |
-| `minion list looks wrong` | **False** | 装错了列表 |
+| `change_skin: dispatch ... layoutOk=1` | 有 | 英雄皮肤下发成功 |
 | `isLaneMinion SEH caught` | **False** | 虚表槽 `0xEB` 调用异常 |
 | `goldRedirect SEH caught` | **False** | `owner` 函数指针调用异常 |
 | `set_skin read-back MISMATCH` | **False** | skin 偏移写错位置（严重） |
@@ -204,7 +203,7 @@ DLL 按顺序尝试三个位置，实际只写第一个能用的：
 | 进游戏无菜单 | 日志有无 `FIRST CALL`；`hid.dll` 是否还在、哈希是否与 release 一致 |
 | 菜单出来但皮肤不变 | `render: calling init()`、是否选了默认皮肤 |
 | 进对局卡住几秒 | `list probe: BEGIN` 的 tid 是否等于 Present 的 tid |
-| 小兵不换肤 | `minion list OK` / `minion list looks wrong` |
+| 皮肤选了没反应 | 是否选了「默认」；`change_skin: dispatch` 的 `layoutOk` 是否为 1 |
 | 游戏闪退 | `SEH caught` 系列、`SIG_GOLDREDIRECT` |
 | 日志找不到 | 三个候选路径（见 4.3） |
 | 构建"成功"但行为像旧版 | 是否跑过 `clean` |

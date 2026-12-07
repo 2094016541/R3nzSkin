@@ -26,12 +26,8 @@ public:
 		[[nodiscard]] bool has_chromas() const noexcept { return !this->chroma_names.empty(); }
 	};
 
-	class jungle_mob_skin_info {
-	public:
-		const char* name;
-		std::vector<std::uint64_t> name_hashes;
-		std::vector<const char*> skins;
-	};
+	// 【2026-12-07 移除】jungle_mob_skin_info 类已删除。
+	// 它只用于 jungle_mobs_skins 表，而该表随野怪换肤一并移除。
 
 	class specialSkin {
 	public:
@@ -76,64 +72,15 @@ public:
 	void load_generated_table() noexcept;
 
 	std::map<std::uint64_t, std::vector<skin_info>> champions_skins;
-	std::vector<std::pair<std::uint32_t, const char*>> wards_skins;
+	// 【2026-12-07 移除】小兵 / 防御塔 / 野怪 / 饰品四类换肤已删除，
+	// 对应的数据表一并移除：
+	//   wards_skins / ward_name_pool   （饰品与守卫）
+	//   minions_skins                  （小兵）
+	//   turret_skins                   （防御塔）
+	//   jungle_mobs_skins + jungle_mob_skin_info 类（野怪）
+	// 真机实测这四类下发不生效，菜单控件也已删除。
+	// 完整实现（含这些表的内容）见 commit 70da1b5 之前的 git 历史。
 
-	// wards_skins 第二项是 const char*，需要一块比它活得久的存储。
-	// 用 deque 而不是 vector：push_back 不会让已有元素的地址失效。
-	std::deque<std::string> ward_name_pool;
-	
-	std::vector<const char*> minions_skins{
-		"Minion", "Summer Minion",
-		"Project Minion", "Snowdown Minion",
-		"Draven Minion", "Star Guardian Minion",
-		"Arcade Minion", "Snowdown 2 Minion",
-		"Odyssey Minion", "Mouse Minion", "Arcane Minion"
-	};
-
-	std::vector<const char*> turret_skins{
-		"Default Order Turret", "Default Chaos Turret",
-		"Snow Order Turret", "Snow Chaos Turret",
-		"Twisted Treeline Order Turret", "Twisted Treeline Chaos Turret",
-		"URF Order Turret", "URF Chaos Turret",
-		"Arcade Turret",
-		"Temple of Lily and Lotus Turret",
-		"Arcane Order Turret", "Arcane Chaos Turret",
-		"Butcher's Bridge Order Turret", "Butcher's Bridge Chaos Turret",
-		"Howling Abyss Order Turret", "Howling Abyss Chaos Turret"
-	};
-
-	std::vector<jungle_mob_skin_info> jungle_mobs_skins{
-		{
-			"Baron",
-			{ FNV("SRU_Baron") },
-			{ "Baron", "Snowdown Baron", "Championship Baron", "Lunar Revel Baron", "MSI Baron", "Odyssey Baron", "Championship Birthday Baron", "Ruined King Baron" }
-		},
-		{
-			"Blue",
-			{ FNV("SRU_Blue") },
-			{ "Blue", "Dark Blue", "Pool Party Blue", "Ruined King Blue" }
-		},
-		{
-			"Red",
-			{ FNV("SRU_Red") },
-			{ "Red", "Pool Party Red", "Ruined King Red" }
-		},
-		{
-			"Scuttle",
-			{ FNV("Sru_Crab") },
-			{ "Scuttle", "Halloween Light Scuttle", "Halloween Dark Scuttle", "Ruined King Scuttle" }
-		},
-		{
-			"Krug",
-			{ FNV("SRU_Krug"), FNV("SRU_KrugMini"), FNV("SRU_KrugMiniMini") },
-			{ "Krug", "Dark Krug" }
-		},
-		{
-			"Razorbeak",
-			{ FNV("SRU_Razorbeak"), FNV("SRU_RazorbeakMini") },
-			{ "Razorbeak", "Chicken Razorbeak" }
-		}
-	};
 
 	std::vector<specialSkin> specialSkins{
 		{ FNV("Katarina"), 29, 36, { "Dagger 1", "Dagger 2", "Dagger 3", "Dagger 4", "Dagger 5", "Dagger 6" }},

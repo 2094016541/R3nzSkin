@@ -39,35 +39,9 @@ inline static void footer() noexcept
 	ImGui::textUnformattedCentered("Based on R3nzTheCodeGOD/R3nzSkin  ·  GPL-3.0");
 }
 
-static void changeTurretSkin(const std::int32_t skinId, const std::int32_t team) noexcept
-{
-	if (skinId == -1)
-		return;
+// 【2026-12-07 移除】changeTurretSkin() 随小兵/防御塔/野怪换肤一并删除。
+// 完整实现见 commit 70da1b5 之前的 git 历史。
 
-	const auto turrets{ cheatManager.memory->turretList };
-	const auto player{ cheatManager.memory->localPlayer };
-
-	// 	turrets 是 optional 特征码，localPlayer 在菜单早期也可能为空。
-	if (!turrets || !turrets->list || turrets->length <= 0 || !player)
-		return;
-
-	const auto playerTeam{ player->get_team() };
-
-	for (auto i{ 0u }; i < turrets->length; ++i) {
-		const auto turret{ turrets->list[i] };
-		if (!turret || turret->get_team() != team)
-			continue;
-
-		// 【2026-12-06】stack 可能为空（偏移不可用），每帧路径必须判空；
-		// 字段写入走实测偏移访问器，不再直接访问 base_skin.skin。
-		const auto stack{ turret->get_character_data_stack() };
-		if (!stack)
-			continue;
-
-		stack->set_skin(playerTeam == team ? skinId * 2 : skinId * 2 + 1);
-		stack->update(true);
-	}
-}
 
 // player 有效性探测。必须独立成函数：__try 不能与需要栈展开的
 // C++ 对象（std::string / std::vector）共存于同一函数体。
@@ -182,12 +156,8 @@ void GUI::render() noexcept
 		return true;
 	};
 
-	static const auto vector_getter_ward_skin = [](void* vec, const std::int32_t idx, const char** out_text) noexcept {
-		const auto& vector{ *static_cast<std::vector<std::pair<std::int32_t, const char*>>*>(vec) };
-		if (idx < 0 || idx > static_cast<std::int32_t>(vector.size())) return false;
-		*out_text = idx == 0 ? "默认" : vector.at(idx - 1).second;
-		return true;
-	};
+	// 【2026-12-07 移除】vector_getter_ward_skin 随饰品/守卫换肤一并删除
+	// （该功能属于已移除的四类下发之一）。此 getter 无其他使用点。
 
 	static auto vector_getter_gear = [](void* vec, const std::int32_t idx, const char** out_text) noexcept {
 		const auto& vector{ *static_cast<std::vector<const char*>*>(vec) };
@@ -324,23 +294,10 @@ void GUI::render() noexcept
 					}
 				}
 
-				ImGui::Separator();
-				if (ImGui::Combo("小兵皮肤", &cheatManager.config->current_combo_minion_index, vector_getter_default, static_cast<void*>(&cheatManager.database->minions_skins), cheatManager.database->minions_skins.size() + 1))
-					cheatManager.config->current_minion_skin_index = cheatManager.config->current_combo_minion_index - 1;
-				ImGui::Separator();
-				if (ImGui::Combo("蓝色方防御塔皮肤", &cheatManager.config->current_combo_order_turret_index, vector_getter_default, static_cast<void*>(&cheatManager.database->turret_skins), cheatManager.database->turret_skins.size() + 1))
-					changeTurretSkin(cheatManager.config->current_combo_order_turret_index - 1, 100);
-				if (ImGui::Combo("红色方防御塔皮肤", &cheatManager.config->current_combo_chaos_turret_index, vector_getter_default, static_cast<void*>(&cheatManager.database->turret_skins), cheatManager.database->turret_skins.size() + 1))
-					changeTurretSkin(cheatManager.config->current_combo_chaos_turret_index - 1, 200);
-				ImGui::Separator();
-				ImGui::Text("野怪皮肤设置:");
-				for (auto& [name, name_hashes, skins] : cheatManager.database->jungle_mobs_skins) {
-					std::snprintf(str_buffer, 256, "%s 皮肤", name);
-					const auto [fst, snd]{ cheatManager.config->current_combo_jungle_mob_skin_index.insert({ name_hashes.front(), 0 }) };
-					if (ImGui::Combo(str_buffer, &fst->second, vector_getter_default, &skins, skins.size() + 1))
-						for (const auto& hash : name_hashes)
-							cheatManager.config->current_combo_jungle_mob_skin_index[hash] = fst->second;
-				}
+				// 【2026-12-07 移除】小兵 / 蓝色方防御塔 / 红色方防御塔 / 野怪
+				// 四组下拉框已删除。真机实测这些下发不生效（详见 doc 23/24/25），
+				// 保留控件只会让用户以为"选了没反应"是 bug。
+				// 现在菜单只提供英雄皮肤与炫彩。
 				footer();
 				ImGui::EndTabItem();
 			}

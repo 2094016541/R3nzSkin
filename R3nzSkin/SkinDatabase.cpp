@@ -175,25 +175,15 @@ void SkinDatabase::load() noexcept
 		}
 	}
 
-	// 守卫循环：translateString 返回空或无限不重复都必须有上限，
-	// 否则一个异常返回值就能让这里转成死循环并把初始化永久卡住。
-	for (auto ward_skin_id{ 1u }; ward_skin_id < 512u; ++ward_skin_id) {
-		const auto ward_display_name{ "game_character_skin_displayname_SightWard_" + std::to_string(ward_skin_id) };
-		const auto translated_ptr{ translateString(ward_display_name.c_str()) };
-		if (!translated_ptr)
-			break;
-		const auto ward_display_name_translated{ std::string(translated_ptr) };
-
-		if (ward_display_name == ward_display_name_translated)
-			break;
-
-		// 显式构造 pair：元素类型是 pair<uint32_t, const char*>，
-		// 传 std::string 会让 construct_at 找不到匹配重载（MSVC 14.51 起更严格）。
-		// 这里把翻译结果放进一个持久的 string 池，只把指针塞进 vector。
-		this->ward_name_pool.emplace_back(ward_display_name_translated);
-		this->wards_skins.emplace_back(
-			std::pair<std::uint32_t, const char*>{ ward_skin_id, this->ward_name_pool.back().c_str() });
-	}
+	// 【2026-12-07 移除】守卫/饰品皮肤枚举循环已删除。
+	//
+	// 它原先通过 translateString 把 game_character_skin_displayname_SightWard_N
+	// 翻译成中文名并填入 wards_skins，供饰品换肤的下拉框使用。
+	// 饰品换肤随四类下发一并移除，这段枚举不再有消费方。
+	//
+	// 【必须保留的经验】原循环的 512 次上限不能丢：translateString 若返回空
+	// 或"永不重复"的翻译结果，无上限会变成死循环并把初始化永久卡住。
+	// 将来若恢复此功能，务必保留该上限。
 
 	r3nz_hb::logv("SkinDatabase::load done champions", "n", static_cast<long long>(this->champions_skins.size()));
 }
@@ -295,20 +285,10 @@ void SkinDatabase::collect_display_glyphs(const std::function<void(unsigned int)
 		}
 	}
 
-	// ---- 小兵 / 防御塔 / 野怪：这些名字是英文，但保留遍历以求完整 ----
-	for (const auto* name : this->minions_skins)
-		chars += for_each_utf8_codepoint(name, out);
-	for (const auto* name : this->turret_skins)
-		chars += for_each_utf8_codepoint(name, out);
-	for (const auto& mob : this->jungle_mobs_skins) {
-		chars += for_each_utf8_codepoint(mob.name, out);
-		for (const auto* skin : mob.skins)
-			chars += for_each_utf8_codepoint(skin, out);
-	}
-	for (const auto& [id, name] : this->wards_skins) {
-		(void)id;
-		chars += for_each_utf8_codepoint(name, out);
-	}
+	// 【2026-12-07 移除】小兵 / 防御塔 / 野怪 / 饰品四类换肤已删除，
+	// 对应的数据表（minions_skins / turret_skins / jungle_mobs_skins /
+	// wards_skins）一并移除，这里不再遍历它们。
+	// 这些名字本来就是英文或中文固定词，对字形集没有贡献。
 
 	// ---- 特殊皮肤的形态名（卡特匕首、雷克顿头部等）----
 	for (const auto& sp : this->specialSkins)
@@ -354,12 +334,7 @@ void SkinDatabase::load_builtin_fallback() noexcept
 		this->champions_skins[champ_name].push_back(std::move(info));
 	}
 
-	// 饰品兜底：只放确定存在的几个守卫皮肤 id。
-	// 注意 wards_skins 的类型是 vector<pair<uint32_t, const char*>>，
-	// 第二项必须是字面量而不是 std::string —— 传 std::string 会在
-	// construct_at 的重载解析里失败。
-	this->wards_skins.emplace_back(std::pair<std::uint32_t, const char*>{ 1u, "Default Ward" });
-	this->wards_skins.emplace_back(std::pair<std::uint32_t, const char*>{ 2u, "Ward Skin 2" });
-
-	r3nz_hb::logv("SkinDatabase::load_builtin_fallback champions", "n", static_cast<long long>(this->champions_skins.size()));
+	// 【2026-12-07 移除】饰品/守卫皮肤填充已删除（ward_name_pool /
+	// wards_skins 随四类换肤一并移除）。
+	// 完整实现见 commit 70da1b5 之前的 git 历史。
 }
