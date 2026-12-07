@@ -317,7 +317,7 @@ namespace d3d_vtable {
 		// 原样式是琥珀/金色系（Button #835C26、TitleBgActive #E8A321 等），
 		// 与注入器的深蓝 + 绿色强调完全是两套视觉，切来切去很割裂。
 		//
-		// 现在两侧共用同一套色板（数值取自 tools/injector/injector_gui.cpp 的 theme 命名空间）：
+		// 现在两侧共用同一套色板（数值原取自 tools/injector/injector_gui.cpp 的 theme 命名空间；该文件已于 2026-12-07 随注入架构一起删除，此处数值即唯一来源）：
 		//   BG        #0F172A   (15, 23, 42)
 		//   CARD      #1B2336   (27, 35, 54)
 		//   CARD_EDGE #333F57   (51, 63, 87)

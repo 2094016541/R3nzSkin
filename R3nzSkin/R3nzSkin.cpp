@@ -15,13 +15,13 @@
 
 #include "heartbeat.hpp"
 
-// 由 hook_entry.cpp 提供（C 链接）
+// 原由 hook_entry.cpp 提供（C 链接）；该文件已于 2026-12-07 随注入架构一起删除
 //
-// 【2026-12-04 代理合并】代理模式下不编译 hook_entry.cpp —— 那条路径靠
+// 【2026-12-04 代理合并】代理模式下不再编译 hook_entry.cpp（已删除）——那条路径靠
 // SetWindowsHookEx，代理不需要它，而且它会把 R3nzSkinHookProc 等名字
 // 带进导出表，白白扩大在游戏进程里的可见面。
 // 但 R3nzSkinSignalReady 的语义（"初始化完成"事件）仍然有用，
-// 因此这里就地给一份等价实现，事件名与 hook_entry.cpp 保持一致。
+// 因此这里就地给一份等价实现，事件名沿用 hook_entry.cpp 当年的命名（该文件已删除）。
 #ifdef R3NZSKIN_AS_PROXY
 static void R3nzSkinSignalReady()
 {
@@ -389,7 +389,7 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 // 找不到 game_state 就无限重试，最后 ExitProcess 把注入器自己杀掉。
 // 因此 DllMain 不再启动任何线程，初始化只由 R3nzSkinStartWorker 发起。
 
-// 供 hook_entry.cpp 调用：由 SetWindowsHookEx 回调首次触发时起工作线程。
+// 供 SetWindowsHookEx 路径调用：由回调首次触发时起工作线程。
 // 必须是 C 链接且导出，否则 GetProcAddress 找不到。
 //
 // 用 CreateThread 而不是 _beginthreadex：
