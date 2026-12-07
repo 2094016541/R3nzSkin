@@ -27,8 +27,14 @@ $ErrorActionPreference = 'Stop'
 
 # Paths with Chinese components are resolved here rather than passed in from
 # the .bat, so the .bat never has to contain a non-ASCII byte at all.
+#
+# The user guide used to live at artifacts\README-使用方法.md. artifacts/ is
+# gitignored, so a fresh clone did not have it and packaging failed with
+# "missing source" -- the release could only be built on the machine that
+# already had a build. It now lives in tools\release\user-guide.md, which is
+# tracked, and it is renamed on the way into the zip.
 $dllPath     = Join-Path $RepoRoot 'artifacts\proxy\hid.dll'
-$guidePath   = Join-Path $RepoRoot 'artifacts\README-使用方法.md'
+$guidePath   = Join-Path $RepoRoot 'tools\release\user-guide.md'
 $notePath    = Join-Path $RepoRoot 'tools\release\install_note.txt'
 $licensePath = Join-Path $RepoRoot 'LICENSE'
 
