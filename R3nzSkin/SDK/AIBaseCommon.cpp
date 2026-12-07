@@ -192,19 +192,23 @@ void AIBaseCommon::change_skin(const char* model, const std::int32_t skin) noexc
 		reinterpret_cast<xor_value<std::int32_t>*>(std::uintptr_t(this) + skinIdOff)->encrypt(skin);
 
 	// ===================================================================
-	// 【2026-12-06 20:30 修正：基址已证实，改为直接写 base_skin.skin】
+	// 路径选择：直接写 base_skin.skin 为首选，push 仅作补充
 	//
-	// 真机 BLOCK DUMP 定论：CharacterDataStack 在 player+0x3648，base_skin.model
-	// 在块内 +0x18，skin 在 +0x38，gear 在 +0x9C。SDK 布局**完全正确**。
+	// 偏移定论（doc 22，真机 BLOCK DUMP 逐字段核对，非推理）：
+	//   CharacterDataStack = player + 0x3648
+	//   块内 base_skin.model 的 AString = +0x18
+	//   skin = +0x20（即 AString 起点之后 0x20）
+	//   gear = +0x84
+	// 这三个值由 stack_probe.cpp 在真机上验证后填入 offsets::*，不要写死。
 	//
-	// 所以路径选择反过来了：
-	//   首选：直接写 base_skin.skin + update(true)  —— 位置已证实，且
-	//         SIG_DATASTACK_UPDATE 在国服 resolved=1（0x2214D0），可用。
-	//   兜底：push(model, skin)                     —— SIG_DATASTACK_PUSH
-	//         在国服 hits=0，实际调不到；保留代码以便特征码补齐后自动生效。
+	//   首选：直接写 base_skin.skin + update(true)
+	//         位置已证实；SIG_DATASTACK_UPDATE 在国服 resolved=1（0x2214D0）。
+	//   兜底：push(model, skin)
+	//         SIG_DATASTACK_PUSH 在国服 hits=0，实际调不到；保留代码以便
+	//         特征码补齐后自动生效。
 	//
-	// 上一版把 push 当首选，但 push 根本不可用；而直接写又被 layout_verified()
-	// 拦住（因为 falsly 认为 strOff=0x88、布局不符）。两条路都堵死。
+	// 上一版把 push 当首选，但 push 根本不可用；而直接写又被
+	// layout_verified() 拦住（当时误认为 strOff=0x88、布局不符）。两条路都堵死。
 	// ===================================================================
 	{
 		static bool once{ false };
