@@ -156,22 +156,15 @@ void GUI::render() noexcept
 		return true;
 	};
 
-	// 【2026-12-07 移除】vector_getter_ward_skin 随饰品/守卫换肤一并删除
-	// （该功能属于已移除的四类下发之一）。此 getter 无其他使用点。
-
-	static auto vector_getter_gear = [](void* vec, const std::int32_t idx, const char** out_text) noexcept {
-		const auto& vector{ *static_cast<std::vector<const char*>*>(vec) };
-		if (idx < 0 || idx > static_cast<std::int32_t>(vector.size())) return false;
-		*out_text = vector[idx];
-		return true;
-	};
-
-	static auto vector_getter_default = [](void* vec, const std::int32_t idx, const char** out_text) noexcept {
-		const auto& vector{ *static_cast<std::vector<const char*>*>(vec) };
-		if (idx < 0 || idx > static_cast<std::int32_t>(vector.size())) return false;
-		*out_text = idx == 0 ? "默认" : vector.at(idx - 1);
-		return true;
-	};
+	// 【2026-12-07 移除】三个取值器已删除，均无使用点：
+	//   vector_getter_ward_skin   饰品/守卫换肤的控件（本次删除）
+	//   vector_getter_default     小兵/蓝塔/红塔/野怪四个下拉框（本次删除）
+	//   vector_getter_gear        形态下拉框——它在本轮之前就已经没有使用点了；
+	//                             形态通过 Ctrl+5 切换，不走下拉框。
+	// 炫彩用的是下面那个 vector_getter_skin（skin_info::chroma_names 版本）。
+	//
+	// 注：MSVC /W3 不对未使用的函数作用域 static lambda 报警，
+	// 所以这几个不会以编译警告的形式暴露，只能靠人工核对。
 
 	// 【2026-12-05 新增】炫彩名下拉框取值器。
 	// vec 指向 skin_info::chroma_names（std::vector<std::string>）。
