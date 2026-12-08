@@ -3,6 +3,7 @@
 #include <Windows.h>
 #include <clocale>
 #include <chrono>
+#include <cstring>
 #include <thread>
 
 #include "CheatManager.hpp"
@@ -53,11 +54,115 @@ bool WINAPI HideThread(const HANDLE hThread) noexcept
 	return false;
 }
 
+// ===========================================================================
+// 【2026-12-08 新增】把宿主客户端的版本号写进日志
+// ===========================================================================
+//
+// 为什么必须做这件事（这是本轮"适配新版本"最基础的缺口）：
+//
+//   2026-12-08 12:23 国服从 16.23.843.7614 更新到 16.23.844.8884。
+//   但此前所有日志**都不带版本号**，于是"这次运行是哪个版本"只能靠人工
+//   比对文件时间戳去猜。排查时因此产生过真实的歧义：手上有一份
+//   `off=0x3648` 的成功日志，却无法证明它跑在更新前还是更新后。
+//
+//   适配新版本的第一件事不是改偏移，而是让证据能自己说明来源。
+//
+// 实现：读 exe 同目录的 code-metadata.json（游戏更新时由启动器写入）：
+//       { "version": "16.23.8448884+branch.releases-16-23.code.publictencent" }
+//   只用 kernel32（CreateFileW / ReadFile），不引入 version.lib，
+//   也不碰 CRT —— 与 heartbeat.hpp 的约束保持一致，可在 DllMain 之后安全调用。
+//
+// 任何一步失败都写 "unknown"，绝不因为读不到版本号影响正常流程。
+static void LogHostVersion() noexcept
+{
+	wchar_t exe[MAX_PATH]{};
+	if (::GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0) {
+		r3nz_hb::log("host version: unknown (GetModuleFileNameW failed)");
+		return;
+	}
+
+	// 截到目录，拼 code-metadata.json
+	wchar_t path[MAX_PATH]{};
+	int cut{ -1 };
+	for (int i{ 0 }; exe[i] && i < MAX_PATH - 1; ++i) {
+		path[i] = exe[i];
+		if (exe[i] == L'\\') cut = i;
+	}
+	if (cut <= 0) {
+		r3nz_hb::log("host version: unknown (no directory separator)");
+		return;
+	}
+	path[cut + 1] = 0;
+
+	static const wchar_t kName[]{ L"code-metadata.json" };
+	int at{ cut + 1 };
+	for (int i{ 0 }; kName[i] && at < MAX_PATH - 1; ++i, ++at)
+		path[at] = kName[i];
+	path[at] = 0;
+
+	const auto file{ ::CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr) };
+	if (file == INVALID_HANDLE_VALUE) {
+		r3nz_hb::log("host version: unknown (code-metadata.json not readable)");
+		return;
+	}
+
+	char buf[256]{};
+	DWORD got{ 0 };
+	const auto ok{ ::ReadFile(file, buf, sizeof(buf) - 1, &got, nullptr) };
+	::CloseHandle(file);
+	if (!ok || got == 0) {
+		r3nz_hb::log("host version: unknown (code-metadata.json empty)");
+		return;
+	}
+	buf[got] = 0;
+
+	// 从 "version"\s*:\s*"..." 里取版本串。不引 JSON 解析器：
+	// 这个文件只有一个字段，朴素扫描足够，且出错也只是打不出版本号。
+	const char* p{ std::strstr(buf, "\"version\"") };
+	if (!p) {
+		r3nz_hb::log("host version: unknown (no \"version\" key)");
+		return;
+	}
+	p = std::strchr(p, ':');
+	if (!p) {
+		r3nz_hb::log("host version: unknown (malformed json)");
+		return;
+	}
+	p = std::strchr(p, '"');
+	if (!p) {
+		r3nz_hb::log("host version: unknown (no opening quote)");
+		return;
+	}
+	++p;
+	const char* end{ std::strchr(p, '"') };
+	if (!end || end <= p) {
+		r3nz_hb::log("host version: unknown (no closing quote)");
+		return;
+	}
+
+	char ver[128]{};
+	const auto n{ static_cast<std::size_t>(end - p) };
+	const auto take{ n < sizeof(ver) - 1 ? n : sizeof(ver) - 1 };
+	std::memcpy(ver, p, take);
+	ver[take] = 0;
+
+	// 这一行是本轮适配的核心证据：以后任何一份日志都能自证跑在哪个客户端上。
+	char line[192]{};
+	wsprintfA(line, "version=%s", ver);
+	r3nz_hb::log("host version", line);
+}
+
 __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp) noexcept
 {
 	using namespace std::chrono_literals;
 
 	r3nz_hb::log("DllAttach enter");
+
+	// 【2026-12-08】先写宿主版本，再写其它任何东西。
+	// 顺序很重要：这样每份日志的第一段就带着"这次跑在哪个客户端上"，
+	// 不需要事后靠文件时间戳去反推 —— 那正是本轮适配开始时踩到的歧义。
+	LogHostVersion();
 
 	// locale 在这里设置，不在 DllMain：
 	// DllMain 处于加载器锁内，setlocale 要拿 CRT locale 锁，容易死锁。

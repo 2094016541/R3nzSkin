@@ -70,7 +70,7 @@ if ($entries.Count -eq 0) {
     exit 1
 }
 
-$keyPattern = 'FIRST CALL|FIRST DRAW|self_hook|Hooks::install|Hooks::init|SIG_PLAYER|playerVerified|reachability|shape fallback|SEH caught|GUI menu build|load_generated_table|DllAttach|StartWorker|stack probe|hotkey|wait loop|refresh_|change_skin|list probe|offset verify|set_skin|migrated to v|reapply|drift|front entry|front synced'
+$keyPattern = 'FIRST CALL|FIRST DRAW|self_hook|Hooks::install|Hooks::init|SIG_PLAYER|playerVerified|reachability|shape fallback|SEH caught|GUI menu build|load_generated_table|DllAttach|StartWorker|stack probe|hotkey|wait loop|refresh_|change_skin|list probe|offset verify|set_skin|migrated to v|reapply|drift|front entry|front synced|host version'
 
 $totalNew = 0
 $filesRead = 0
@@ -208,6 +208,27 @@ Write-Host ("  set_skin SEH caught        : {0}" -f (Has 'set_skin SEH caught'))
 Write-Host ("  set_skin read-back MISMATCH: {0}  (skin offset wrong)" -f (Has 'read-back MISMATCH'))
 Write-Host ("  push SKIPPED (SIG missing) : {0}  (expected on CN)" -f (Has 'push SKIPPED: SIG_DATASTACK_PUSH unresolved'))
 Write-Host ("  BLOCK DUMP lines           : {0}  (expect a small number, not hundreds)" -f (@($allLines | Where-Object { $_ -match 'BLOCK DUMP' }).Count))
+Write-Host ("--- host version (2026-12-08) ---")
+# Most important verdict of the 2026-12-08 adaptation: before this the log
+# carried no version, so "which client did this run on" could not be proven
+# from the log itself. That ambiguity blocked the 16.23.844.8884 work at first.
+$verLine = @($allLines | Where-Object { $_ -match 'host version' } | Select-Object -First 1)
+if ($verLine.Count -gt 0) {
+    Write-Host ("  host version line          : {0}" -f $verLine[0])
+} else {
+    Write-Host  "  host version line          : MISSING  (binary predates 2026-12-08, or DllAttach did not run)"
+}
+Write-Host ("  host version readable      : {0}  (False = code-metadata.json unreadable)" -f (Has 'version=16\.'))
+Write-Host ("--- probe failure attribution (2026-12-08) ---")
+# When the probe finds nothing the log must say WHY: stale player pointer,
+# changed layout, or the scan window ran out early. Without these counters
+# "no champion model found" carries no information at all.
+$failLine = @($allLines | Where-Object { $_ -match 'no champion model found' } | Select-Object -First 1)
+if ($failLine.Count -gt 0) {
+    Write-Host ("  first failure detail       : {0}" -f ($failLine[0] -replace '^.*no champion model found near player',''))
+} else {
+    Write-Host  "  first failure detail       : n/a  (probe never failed in this run)"
+}
 Write-Host ("--- config / hotkey ---")
 Write-Host ("  migrated to v2 (direction) : {0}" -f (Has 'migrated to v2'))
 Write-Host ("  migrated to v1 (quick on)  : {0}" -f (Has 'migrated to v1'))

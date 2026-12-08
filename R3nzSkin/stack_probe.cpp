@@ -82,8 +82,20 @@ namespace stack_probe {
 	static constexpr std::uint64_t kStrOffsetInBlock{ 0x18 };    // block  -> base_skin.model (AString)
 
 	// How far into the player object to look for the CharacterDataStack block.
+	//
+	// 【2026-12-08 适配修正】kScanEnd 必须与 AIBaseCommon::max_field_offset()
+	// 保持一致，否则会出现"探到了却被判死"的静默失败：
+	//
+	//   本文件扫描到 0x6000，而 verify_offset_by_model / stack_offset_usable()
+	//   用的是 0x4000。假如新版客户端把字段挪到 0x4000..0x6000 之间，
+	//   Phase 3 会成功 locate 出这个偏移，随后每一条校验却因为
+	//   `off >= kMaxFieldOffset` 而拒绝它 —— 日志上表现为
+	//   "stack probe: FOUND" 之后换肤依旧不生效，且没有任何报错指向真正原因。
+	//
+	// 现在统一由 max_field_offset() 决定：扫描窗口不超过它，两处不会漂移。
+	// 上限放在 16 KiB 的理由见 AIBaseCommon.hpp 的注释（对象字段不会更大）。
 	static constexpr std::uint64_t kScanStart{ 0x08 };
-	static constexpr std::uint64_t kScanEnd{ 0x6000 };
+	static constexpr std::uint64_t kScanEnd{ AIBaseCommon::max_field_offset() };
 
 	// How far inside the block to search for the base_skin AString.
 	//
@@ -110,6 +122,20 @@ namespace stack_probe {
 		std::uint64_t declared_len{ 0 };
 		std::uint64_t declared_cap{ 0 };
 	};
+
+	// 【2026-12-08 新增】上一次扫描的失败分类计数。
+	//
+	// 目的只有一个：让"探针全灭"这件事可归因。适配新版本时，只知道
+	// "没找到"等于什么都不知道 —— 必须区分是 player 指针失效、
+	// 还是结构变了、还是窗口没扫完。
+	struct failure_stats {
+		std::int32_t readable_slots{ 0 };    // 扫到可读槽位数
+		std::int32_t shaped{ 0 };            // 通过 verify_stack_layout 的候选数
+		std::int32_t vec_bad{ 0 };           // 卡在 vector 三指针
+		std::int32_t astring_bad{ 0 };       // 卡在 AString / 模型名
+		bool         range_exhausted{ false }; // 提前撞到不可读页
+	};
+	inline failure_stats last_failure{};
 
 	// ---------------------------------------------------------------------
 	// Champion model index
@@ -304,9 +330,17 @@ namespace stack_probe {
 	// 四者同时成立才算命中。这套约束在真机 dump 上逐项通过（见上方注释），
 	// 而在错误基址上不可能同时成立 —— 这就消除了"自洽但不唯一"的歧义。
 	// -------------------------------------------------------------------
+	// 【2026-12-08】失败原因出参。nullptr 表示调用方不关心（Phase 1/2 就是如此）。
+	enum class reject_reason { none, unreadable, vec, astring, skin, gear };
+
 	static bool verify_stack_layout(std::uintptr_t block, char* modelOut,
-		int modelOutSize, std::uint64_t* lenOut, std::uint64_t* capOut) noexcept
+		int modelOutSize, std::uint64_t* lenOut, std::uint64_t* capOut,
+		reject_reason* whyOut = nullptr) noexcept
 	{
+		const auto fail = [whyOut](reject_reason r) noexcept -> bool {
+			if (whyOut) *whyOut = r;
+			return false;
+		};
 		// SDK/CharacterStackData.hpp 的声明间距（相对块起始）：
 		//   base_skin 在 +0x18（std::vector 占 0x18）
 		//   块内偏移    字段
@@ -319,7 +353,7 @@ namespace stack_probe {
 		constexpr std::uint64_t kBlockBytes{ kGearOff + 1 };
 
 		if (!readable(block, kBlockBytes))
-			return false;
+			return fail(reject_reason::unreadable);
 
 		__try {
 			// ---- 1) vector 三指针 ----
@@ -332,28 +366,28 @@ namespace stack_probe {
 			} else {
 				// 非空时三者必须递增且指向可读堆。
 				if (!(vecBegin <= vecEnd && vecEnd <= vecCap))
-					return false;
+					return fail(reject_reason::vec);
 				if (vecBegin != 0 && !readable(vecBegin, 0x10))
-					return false;
+					return fail(reject_reason::vec);
 				if (vecBegin > 0x00007FFFFFFFFFFFull)
-					return false;
+					return fail(reject_reason::vec);
 			}
 
 			// ---- 2) base_skin.model 这个 AString ----
 			char model[64]{};
 			std::uint64_t len{ 0 }, cap{ 0 };
 			if (!verify_astring(block + kBaseSkin, model, sizeof(model), &len, &cap))
-				return false;
+				return fail(reject_reason::astring);
 
 			// ---- 3) skin ----
 			const auto skin{ *reinterpret_cast<const std::int32_t*>(block + kSkinOff) };
 			if (skin < 0 || skin > 200)
-				return false;
+				return fail(reject_reason::skin);
 
 			// ---- 4) gear ----
 			const auto gear{ *reinterpret_cast<const std::int8_t*>(block + kGearOff) };
 			if (gear < -1 || gear > 15)
-				return false;
+				return fail(reject_reason::gear);
 
 			if (modelOut && modelOutSize > 0) {
 				std::memcpy(modelOut, model, sizeof(model));
@@ -361,10 +395,11 @@ namespace stack_probe {
 			}
 			if (lenOut) *lenOut = len;
 			if (capOut) *capOut = cap;
+			if (whyOut) *whyOut = reject_reason::none;
 			return true;
 		}
 		__except (EXCEPTION_EXECUTE_HANDLER) {
-			return false;
+			return fail(reject_reason::unreadable);
 		}
 	}
 
@@ -428,16 +463,37 @@ namespace stack_probe {
 		}
 
 		// ---- Phase 3: 全窗口扫描，用结构自洽校验 ----
+		//
+		// 【2026-12-08】扫描同时记录失败分类，供上层归因（见 failure_stats）。
+		// 这些计数只在失败时有意义，成功路径不读它们，所以不影响性能。
+		last_failure = failure_stats{};
 		bool anyReadable{ false };
 		for (std::uint64_t off{ kScanStart }; off < kScanEnd; off += 8) {
 			const auto block{ player + static_cast<std::uintptr_t>(off) };
-			if (!readable(block, 0x10))
+			if (!readable(block, 0x10)) {
+				// 撞到不可读页：记录是"提前结束"还是"正常扫完"。
+				// 若在窗口远未结束时就 break，说明对象实际尺寸比 0x4000 小，
+				// 这是正常现象；但若在很小偏移就 break，说明 player 本身有问题。
+				last_failure.range_exhausted = true;
 				break;                    // past the end of the readable region
+			}
 			anyReadable = true;
+			++last_failure.readable_slots;
 
 			hit_info h{};
-			if (!verify_stack_layout(block, h.model, sizeof(h.model), &h.declared_len, &h.declared_cap))
+			reject_reason why{ reject_reason::none };
+			if (!verify_stack_layout(block, h.model, sizeof(h.model), &h.declared_len, &h.declared_cap, &why)) {
+				// 按失败点分类计数：适配新版本时靠这几个数就能判断
+				// "是布局变了" 还是 "player 指针不对"。
+				switch (why) {
+				case reject_reason::vec:     ++last_failure.vec_bad; break;
+				case reject_reason::astring: ++last_failure.astring_bad; break;
+				case reject_reason::skin:
+				case reject_reason::gear:    ++last_failure.astring_bad; break;  // 已过 AString，归入"结构相近"
+				default: break;
+				}
 				continue;
+			}
 
 			h.found = true;
 			h.field_offset = off;
@@ -445,6 +501,7 @@ namespace stack_probe {
 			h.block = block;
 			h.model_inline = false;
 			h.skin_offset = 0x20;
+			last_failure.shaped = 1;
 			r3nz_hb::log("stack probe: verified by layout scan", "phase=3");
 			return h;
 		}
@@ -661,14 +718,36 @@ bool Memory::probe_character_data_stack(AIBaseCommon* player) noexcept
 			}
 		}
 
-		static int failures{ 0 };
-		if (++failures <= 5 || (failures % 30) == 0) {
-			char detail[96]{};
-			wsprintfA(detail, "n=%d range=0x%I64X-0x%I64X",
-				failures,
-				static_cast<unsigned long long>(stack_probe::kScanStart),
-				static_cast<unsigned long long>(stack_probe::kScanEnd));
-			r3nz_hb::log("stack probe: no champion model found near player", detail);
+		// 【2026-12-08 适配改进】失败也要可归因。
+		//
+		// 旧日志（pid=17828，21:14-21:31 整局）只有 21 条一模一样的
+		// "no champion model found"，看不到：扫了多大范围、player 是否可读、
+		// SIG_PLAYER 槽位当时是什么、是不是压根没扫到可读区域。
+		// 适配新版本时这等于没有证据，只能盲猜。
+		//
+		// 现在把 last_failure 里的分类计数一并写出，一次就能区分：
+		//   readable=0            -> player 指针失效（槽位快照过期）
+		//   readable>0 且 shaped=0 -> 扫到了内存但结构全不符（布局变了）
+		//   vec_bad>0              -> 有候选卡在 vector 三指针这一关
+		//   astring_bad>0          -> 有候选卡在 AString（模型名）这一关
+		//   range_exhausted=1      -> 提前撞到不可读页，窗口没扫完
+		{
+			static int failures{ 0 };
+			if (++failures <= 5 || (failures % 30) == 0) {
+				char detail[224]{};
+				wsprintfA(detail,
+					"n=%d range=0x%I64X-0x%I64X player=0x%I64X readable=%ld shaped=%ld vec_bad=%ld astring_bad=%ld exhausted=%ld",
+					failures,
+					static_cast<unsigned long long>(stack_probe::kScanStart),
+					static_cast<unsigned long long>(stack_probe::kScanEnd),
+					static_cast<unsigned long long>(playerAddr),
+					static_cast<long>(stack_probe::last_failure.readable_slots),
+					static_cast<long>(stack_probe::last_failure.shaped),
+					static_cast<long>(stack_probe::last_failure.vec_bad),
+					static_cast<long>(stack_probe::last_failure.astring_bad),
+					stack_probe::last_failure.range_exhausted ? 1L : 0L);
+				r3nz_hb::log("stack probe: no champion model found near player", detail);
+			}
 		}
 		return false;
 	}
