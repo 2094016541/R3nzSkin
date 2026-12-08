@@ -201,6 +201,129 @@ void CharacterDataStack::set_gear(std::int8_t gear) const noexcept
 	}
 }
 
+// ===========================================================================
+// 【2026-12-07 死亡重生后皮肤重置修复】stack 首元素的 skin
+// ===========================================================================
+//
+// 真机反馈：选中皮肤 13，死亡重生后外观回到默认皮肤，而菜单仍认为用的是 13；
+// 此时按 PageDown 会切到 14 —— 说明 GUI 侧状态没漂移，是**游戏侧的外观重建**
+// 用了另一份数据。
+//
+// 根因：我们只写了 base_skin.skin。游戏在重生时用 stack(vector) 里的记录重建
+// 角色外观，而那份记录仍是游戏开局写入的默认值 —— 因为
+// SIG_DATASTACK_PUSH 在国服 hits=0，push() 从未执行过，stack 里根本没有我们
+// 的条目。于是"写 base_skin 能立刻看到变化，但一重生就被 stack 覆盖回去"。
+//
+// 修法：下发时把 stack 首元素的 skin 一并对齐到目标皮肤（见
+// AIBaseCommon::change_skin），并在 render() 里加一层漂移看护
+// （见 Hooks.cpp 的 reapply_if_drifted）兜住游戏其它路径的重置。
+// ===========================================================================
+
+namespace {
+
+	// CharacterStackData（stack 的元素）相对元素起始的字段间距：
+	//   AString model +0x00 (0x10 字节)
+	//   PAD(0x10)     +0x10
+	//   int32 skin    +0x20
+	//   PAD(0x60)
+	//   int8 gear     +0x84
+	//
+	// 本文件只用得到 skin 这一处，且只在 layout_verified()（AString 在块内
+	// 0x18 == SDK 声明）时使用，此时这份间距与真机一致。
+	constexpr std::uint64_t kStackEntrySkin{ 0x20 };
+
+	// 元素数上限。正常英雄 1~3 个（原始形态 + 变形/技能形态），32 已经远超
+	// 任何真实情况；超过只可能是 vector 的三个指针读到了别的东西。
+	constexpr std::size_t kStackMaxEntries{ 32 };
+
+} // namespace
+
+bool CharacterDataStack::front_entry_usable() const noexcept
+{
+	// layout_verified() 为假时 `stack` 这个成员的位置不可信 —— 此时既不能
+	// 读也不能写，必须放弃（宁可"重生后仍会重置"，也不能写错内存）。
+	if (!layout_verified())
+		return false;
+
+	bool ok{ false };
+
+	// 只读 vector 自身的三个指针（都在对象块内，块本身已验证可读），
+	// 不做任何解引用，所以这个探测本身不会触发访问冲突。
+	__try {
+		const auto n{ this->stack.size() };
+		const auto first{ reinterpret_cast<std::uintptr_t>(this->stack.data()) };
+		ok = n > 0 && n <= kStackMaxEntries && first >= 0x10000ull;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		ok = false;
+	}
+
+	return ok;
+}
+
+std::int32_t CharacterDataStack::get_front_skin() const noexcept
+{
+	if (!front_entry_usable())
+		return -1;
+
+	std::int32_t v{ -1 };
+
+	__try {
+		const auto elem{ reinterpret_cast<std::uintptr_t>(this->stack.data()) };
+		v = *reinterpret_cast<const std::int32_t*>(elem + kStackEntrySkin);
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		v = -1;
+	}
+
+	return v;
+}
+
+bool CharacterDataStack::set_front_skin(std::int32_t skin) const noexcept
+{
+	if (!front_entry_usable()) {
+		// 这条日志是"重生后为什么仍会回到默认皮肤"的直接证据：
+		// 它一旦出现，说明 stack 不可操作，防重置这一层在本局是关着的，
+		// 只剩 render() 的漂移看护在兜。
+		static bool once{ false };
+		if (!once) {
+			once = true;
+			r3nz_hb::log("change_skin: stack front entry unusable (respawn reset NOT prevented)");
+		}
+		return false;
+	}
+
+	bool ok{ false };
+
+	__try {
+		const auto elem{ reinterpret_cast<std::uintptr_t>(this->stack.data()) };
+		auto* const p{ reinterpret_cast<std::int32_t*>(elem + kStackEntrySkin) };
+		*p = skin;
+		ok = (*p == skin);
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		ok = false;
+	}
+
+	// 回读不符不刷屏：只在第一次留痕。它意味着元素布局与 SDK 声明不符，
+	// 写进的是别的字段 —— 必须能被看见。
+	static bool mismatchOnce{ false };
+	if (!ok && !mismatchOnce) {
+		mismatchOnce = true;
+		r3nz_hb::log("set_front_skin echo MISMATCH (stack element layout wrong)");
+	}
+
+	return ok;
+}
+
+bool CharacterDataStack::front_matches(std::int32_t skin) const noexcept
+{
+	// 不可用时返回 true（= 不把它当漂移），这样调用方的幂等短路与漂移判定
+	// 都不会因为"读不到"而误判。
+	const auto cur{ get_front_skin() };
+	return cur < 0 || cur == skin;
+}
+
 // 【2026-12-05】这两个函数指针一旦未解析（offset == 0），
 // `base + 0` 就是 PE 头，调用它会直接把游戏跳进无效代码 -> 崩溃。
 // 国服特征码缺失时这是必然发生的路径，所以必须在调用前严格校验。

@@ -70,7 +70,7 @@ if ($entries.Count -eq 0) {
     exit 1
 }
 
-$keyPattern = 'FIRST CALL|FIRST DRAW|self_hook|Hooks::install|Hooks::init|SIG_PLAYER|playerVerified|reachability|shape fallback|SEH caught|GUI menu build|load_generated_table|DllAttach|StartWorker|stack probe|hotkey|wait loop|refresh_|change_skin|list probe|offset verify|set_skin|migrated to v'
+$keyPattern = 'FIRST CALL|FIRST DRAW|self_hook|Hooks::install|Hooks::init|SIG_PLAYER|playerVerified|reachability|shape fallback|SEH caught|GUI menu build|load_generated_table|DllAttach|StartWorker|stack probe|hotkey|wait loop|refresh_|change_skin|list probe|offset verify|set_skin|migrated to v|reapply|drift|front entry|front synced'
 
 $totalNew = 0
 $filesRead = 0
@@ -227,6 +227,13 @@ Write-Host ("change_skin dispatch          : {0}  (must be True once a skin is p
 Write-Host ("change_skin SKIPPED offset    : {0}  (must be False)" -f (Has 'change_skin SKIPPED: stack offset unusable'))
 Write-Host ("set_skin read-back MISMATCH   : {0}  (must be False: skin offset wrong)" -f (Has 'set_skin read-back MISMATCH'))
 Write-Host ("GUI menu build SEH caught     : {0}  (must be False)" -f (Has 'GUI menu build SEH caught'))
+Write-Host ("--- respawn drift / re-apply (2026-12-07) ---")
+Write-Host ("front entry synced at dispatch: {0}  (True = stack got our skin, respawn cannot reset to default)" -f (Has 'change_skin: stack front synced'))
+Write-Host ("front entry unusable          : {0}  (must be False: stack element layout wrong)" -f (Has 'change_skin: stack front entry unusable'))
+Write-Host ("set_front_skin echo MISMATCH  : {0}  (must be False)" -f (Has 'set_front_skin echo MISMATCH'))
+Write-Host ("reapply watch armed           : {0}  (True = the drift watch is running at all)" -f (Has 'reapply: watch armed'))
+Write-Host ("reapply drift healed          : {0}  (count; >0 = a reset really happened and was undone)" -f (@($allLines | Where-Object { $_ -match 'reapply: drift healed' }).Count))
+Write-Host ("reapply backing off           : {0}  (should be False: True = resets keep coming back)" -f (Has 'reapply: backing off'))
 Write-Host ("--- minion / turret / jungle / ward: REMOVED (docs/30) ---")
 Write-Host ("  these features were deleted. The two rows below exist only so a")
 Write-Host ("  leftover line in an old log is recognisable; they are not checks.")

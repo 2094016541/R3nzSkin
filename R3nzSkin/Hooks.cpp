@@ -587,6 +587,134 @@ namespace d3d_vtable {
 		r3nz_hb::log("init_imgui: exit");
 	}
 
+	// ===================================================================
+	// 【2026-12-07 新增】死亡重生后皮肤重置的自愈看护
+	//
+	// 现象（真机）：选中皮肤 13，死亡重生后外观回到默认皮肤，而菜单仍认为
+	// 当前是 13；此时按 PageDown 会切到 14 —— 说明 GUI 侧状态没漂移，
+	// 漂的是游戏侧的外观数据。
+	//
+	// 两层修法：
+	//   1. AIBaseCommon::change_skin() 现在同时写 stack(vector) 首元素的
+	//      skin —— 从源头让游戏重建外观时拿到我们的值（见该函数注释）。
+	//   2. 本函数是兜底层：只要 base_skin 或 stack 首元素的 skin 与菜单里
+	//      记录的目标不一致，就重新下发一次。游戏若走别的路径把外观重置，
+	//      这里能把状态拉回来。
+	//
+	// 安全边界（每一条都是为了"不产生新问题"）：
+	//   · 只在用户确实选了皮肤（current_combo_skin_index > 0）时工作 ——
+	//     选了"默认"就不该有任何写入，否则用户回不到原皮。
+	//   · 偏移 / 玩家 / 模型名任一读不到就直接返回，不猜。
+	//   · 漂移要连续 2 次采样才处理：死亡与重生之间有过渡态，单帧采样会把
+	//     过渡态误判成重置而多发一次 update(true)。
+	//   · 同一目标最多每 500 ms 自愈一次；连续自愈超过 4 次说明"写完立刻
+	//     又被重置"，此时退避 10 秒并留一条日志，避免变成每 500 ms 一次的
+	//     写入抖动。
+	//   · Viego / Sylas 跳过：他们变身时 stack 里会多出别的英雄的条目，
+	//     按模型名查表会把别人的皮肤套到自己身上（与 init() 里 stack 同步
+	//     段同一条例外）。
+	// ===================================================================
+	static void reapply_if_drifted() noexcept
+	{
+		const auto player{ cheatManager.memory->localPlayer };
+		if (!player || !AIBaseCommon::stack_offset_usable())
+			return;
+
+		const auto idxCfg{ cheatManager.config->current_combo_skin_index };
+		if (idxCfg <= 0)
+			return;
+
+		const auto model{ player->get_model_str() };
+		if (!model || !model[0])
+			return;
+
+		const auto modelHash{ fnv::hash_runtime(model) };
+		if (modelHash == FNV("Viego") || modelHash == FNV("Sylas"))
+			return;
+
+		const auto stack{ player->get_character_data_stack() };
+		if (!stack)
+			return;
+
+		const auto& values{ cheatManager.database->champions_skins[modelHash] };
+		if (values.empty())
+			return;
+
+		const auto idx{ idxCfg - 1 };
+		if (static_cast<std::size_t>(idx) >= values.size())
+			return;
+
+		const auto targetSkin{ values[idx].skin_id };
+
+		static bool armed{ false };
+		if (!armed) {
+			armed = true;
+			r3nz_hb::logv("reapply: watch armed", "idx", idxCfg);
+		}
+
+		static ::DWORD lastCheck{ 0 };
+		static ::DWORD lastApply{ 0 };
+		static ::DWORD backoffUntil{ 0 };
+		static std::int32_t streak{ 0 };
+		static std::int32_t healRun{ 0 };
+		static std::int32_t healTotal{ 0 };
+
+		const auto now{ ::GetTickCount() };
+
+		// 50 ms 一次足够：144 fps 下 Present 每秒进 144 次，没必要每次都读
+		// 两个 int32；真重置是秒级事件，50 ms 内必然看得到。
+		if (lastCheck != 0 && (now - lastCheck) < 50u)
+			return;
+		lastCheck = now;
+
+		const auto baseSkin{ stack->get_skin() };
+		const auto frontSkin{ stack->get_front_skin() };
+		const bool drifted{ (baseSkin >= 0 && baseSkin != targetSkin)
+			|| (frontSkin >= 0 && frontSkin != targetSkin) };
+
+		if (!drifted) {
+			// 目标状态稳定：清空连续计数，下次重生重新从 0 开始。
+			streak = 0;
+			healRun = 0;
+			return;
+		}
+
+		if (++streak < 2)
+			return;
+
+		if (backoffUntil != 0 && static_cast<std::int32_t>(now - backoffUntil) < 0)
+			return;
+
+		if (lastApply != 0 && (now - lastApply) < 500u)
+			return;
+
+		lastApply = now;
+		streak = 0;
+		++healRun;
+		++healTotal;
+
+		if (healRun > 4) {
+			backoffUntil = now + 10000u;
+			healRun = 0;
+			static bool once{ false };
+			if (!once) {
+				once = true;
+				r3nz_hb::log("reapply: backing off 10s (drift keeps coming back)");
+			}
+			return;
+		}
+
+		// 这条日志是"重置到底发生在哪一层"的证据：base=base_skin，
+		// front=stack 首元素。两者都会让外观回到默认皮肤，但修法不同。
+		char detail[128]{};
+		wsprintfA(detail, "base=%ld front=%ld want=%ld n=%ld",
+			static_cast<long>(baseSkin), static_cast<long>(frontSkin),
+			static_cast<long>(targetSkin), static_cast<long>(healTotal));
+		r3nz_hb::log("reapply: drift healed", detail);
+
+		player->change_skin(values[idx].model_name, targetSkin);
+	}
+
 	static void render() noexcept
 	{
 		// 静态快照辅助：把"菜单能不能画"的三个必要条件变成一行可读证据。
@@ -757,6 +885,11 @@ namespace d3d_vtable {
 				r3nz_hb::logv("render: inMatch false, init skipped (playerOk)", "v", playerOk ? 1 : 0);
 			}
 		}
+
+		// ---- 第一点五层：死亡重生后皮肤重置的自愈（2026-12-07）----
+		// 放在 init() 判定之外：init() 只在列表长度变化或 forceApply 时才跑，
+		// 而"重生后外观回到默认皮肤"这件事不会改变任何列表长度。
+		reapply_if_drifted();
 
 		// ---- 第二层：菜单渲染（只依赖 D3D，永远执行）----
 		// 【2026-12-05】这里加一次性打点：Present 已经在跑（FIRST CALL 已证实），

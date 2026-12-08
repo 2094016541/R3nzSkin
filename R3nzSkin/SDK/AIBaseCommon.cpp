@@ -165,7 +165,8 @@ void AIBaseCommon::change_skin(const char* model, const std::int32_t skin) noexc
 		const auto curModel{ this->get_model_str() };
 		const auto curSkin{ stack->get_skin() };
 		if (curSkin >= 0 && curSkin == skin && curModel && model
-			&& std::strcmp(curModel, model) == 0) {
+			&& std::strcmp(curModel, model) == 0
+			&& stack->front_matches(skin)) {
 			return;
 		}
 	}
@@ -229,6 +230,23 @@ void AIBaseCommon::change_skin(const char* model, const std::int32_t skin) noexc
 	// 首选：直接写 base_skin.skin。skin_addr() 现在总是返回有效地址
 	// （基址已证实，间距由 dump 核对）。
 	stack->set_skin(skin);
+
+	// 【2026-12-07 死亡重生后皮肤重置修复】把 stack(vector) 首元素的 skin
+	// 一并对齐。只写 base_skin 是不够的：游戏重生时用 stack 里的记录重建
+	// 角色外观，那份记录是开局写进去的默认值（SIG_DATASTACK_PUSH 在国服
+	// hits=0，push() 从未成功执行过），所以一重生就退回默认皮肤，而
+	// base_skin 仍是我们写的值 —— 这正是"菜单认为还是皮肤 13"的原因。
+	//
+	// 位置安全性：这里只在 layout_verified() 为真（真机实测 +0x18）时读写，
+	// 元素间距 0x20 由 CharacterStackData 声明与 dump 一致；不可用时
+	// set_front_skin() 静默返回 false（并留一条日志），不影响换肤本身。
+	if (stack->set_front_skin(skin)) {
+		static bool once{ false };
+		if (!once) {
+			once = true;
+			r3nz_hb::logv("change_skin: stack front synced", "skin", skin);
+		}
+	}
 
 	// 同时写 stack(vector) 里的记录：把模型名一起更新，
 	// 这样游戏重建材质时能拿到正确的 model + skin 组合。

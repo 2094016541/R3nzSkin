@@ -53,6 +53,25 @@ public:
 	[[nodiscard]] std::int8_t get_gear() const noexcept;
 	void set_gear(std::int8_t gear) const noexcept;
 
+	// ---- stack(vector) 首个元素的皮肤序号（2026-12-07 新增）----
+	//
+	// 为什么需要它：真机反馈"死亡重生后外观回到默认皮肤，而菜单仍认为
+	// 当前用的是选中的皮肤"。根因是**我们只写了 base_skin，没写 stack 里的
+	// 记录**。游戏在重生时会用 stack 维度的记录重建外观，那份记录仍是
+	// 开局时的默认值（SIG_DATASTACK_PUSH 在国服 hits=0，push() 从来没
+	// 执行过，所以 stack 里永远只有游戏自己装进去的原始条目）。
+	//
+	// 读写都只在 layout_verified() 为真时进行：此时 AString 在块内 0x18，
+	// 说明 `stack` 这个 std::vector 成员的位置与 SDK 声明一致，
+	// 其元素（CharacterStackData）的 skin 间距 0x20 才可信。
+	//
+	// 不可用时：读返回 -1，写静默丢弃，front_matches() 返回 true
+	// （true = "不当成漂移"，绝不因为它去阻断或触发下发）。
+	[[nodiscard]] bool front_entry_usable() const noexcept;
+	[[nodiscard]] std::int32_t get_front_skin() const noexcept;
+	bool set_front_skin(std::int32_t skin) const noexcept;
+	[[nodiscard]] bool front_matches(std::int32_t skin) const noexcept;
+
 	void update(const bool change) const noexcept;
 	void push(const char* model, const std::int32_t skin) const noexcept;
 };
