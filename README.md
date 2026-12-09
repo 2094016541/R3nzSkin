@@ -202,7 +202,7 @@ DLL 按顺序尝试三个位置，实际只写第一个能用的：
 |---|---|
 | **不确定装的是哪一版** | `hid.dll` 右键属性 → 详细信息 → 文件版本；或看菜单底部（应显示 `v1.1.0`） |
 | 进游戏无菜单 | 日志有无 `FIRST CALL`；`hid.dll` 是否还在、哈希是否与 release 一致 |
-| **玩一段时间后菜单突然没了** | `Game\hid.dll` 可能被删了（已发生多次，原因不明）—— 重新复制即可 |
+| **玩一段时间后菜单突然没了 / 文件消失** | `Game\hid.dll` 被客户端的「修复 / 验证完整性」删了（issue #1）。放回即可；或用 `tools\diagnostics\r3nz_keepalive.py --watch` 自动放回 |
 | 菜单出来但皮肤不变 | `render: calling init()`、是否选了默认皮肤 |
 | 进对局卡住几秒 | `list probe: BEGIN` 的 tid 是否等于 Present 的 tid |
 | 皮肤选了没反应 | 是否选了「默认」；`change_skin: dispatch` 的 `layoutOk` 是否为 1 |
