@@ -15,6 +15,7 @@
 #include "SDK/GameState.hpp"
 
 #include "heartbeat.hpp"
+#include "version.hpp"
 
 // 原由 hook_entry.cpp 提供（C 链接）；该文件已于 2026-12-07 随注入架构一起删除
 //
@@ -163,6 +164,15 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 	// 顺序很重要：这样每份日志的第一段就带着"这次跑在哪个客户端上"，
 	// 不需要事后靠文件时间戳去反推 —— 那正是本轮适配开始时踩到的歧义。
 	LogHostVersion();
+
+	// 【2026-12-09 v1.1.0】同时写本插件的版本号。
+	//
+	// 与 LogHostVersion 是两个不同的东西，必须都记：
+	//   host version  —— 游戏客户端版本（16.23.844.8884），用来判断"偏移该不该有效"
+	//   mod version   —— 本插件版本（v1.1.0），用来判断"用户跑的是哪个发行版"
+	// 只记前者时，用户报问题只能靠 DLL 哈希去认；只记后者时，无法定位
+	// 是哪个客户端上出的问题。两条一起，任何一份日志都能自证来源。
+	r3nz_hb::log("mod version", r3nz_version::kVersion);
 
 	// locale 在这里设置，不在 DllMain：
 	// DllMain 处于加载器锁内，setlocale 要拿 CRT locale 锁，容易死锁。

@@ -13,16 +13,20 @@
 //   Device" -- there is a real 117,760-byte Microsoft hid.dll in System32 and
 //   claiming to be it invites a direct comparison and a Conflict dialog.
 //
-// FILEVERSION / PRODUCTVERSION are the upstream R3nzSkin version (3.2.0.0),
-// not this repo's VERSION file. They identify the upstream code base; the
-// release tag is tracked separately in VERSION and in the GitHub release.
+// FILEVERSION / PRODUCTVERSION
+//   These identify THIS build for the user: they must match the release tag in
+//   VERSION (v1.1.0 <-> 1,1,0,0). Earlier revisions carried the upstream
+//   R3nzSkin number (3,2,0,0) instead, so a user checking the DLL's properties
+//   saw 3.2.0.0 and had no way to tell which release they had installed.
+//   The upstream code base is credited in LegalCopyright and in the GUI footer,
+//   not here -- one field, one meaning.
 //
 // ASCII ONLY, CRLF. rc.exe parses this as the OEM codepage; non-ASCII bytes
 // here become mojibake in the binary's resource table.
 
 1 VERSIONINFO
-FILEVERSION     3,2,0,0
-PRODUCTVERSION  3,2,0,0
+FILEVERSION     1,1,0,0
+PRODUCTVERSION  1,1,0,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -33,13 +37,13 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription",  "R3nzSkin"
-            VALUE "FileVersion",      "3.2.0.0"
+            VALUE "FileDescription",  "R3nzSkin CN"
+            VALUE "FileVersion",      "1.1.0.0"
             VALUE "InternalName",     "hid.dll"
-            VALUE "LegalCopyright",   "Copyright (c) 2021-2023 R3nzTheCodeGOD"
+            VALUE "LegalCopyright",   "Copyright (c) 2021-2023 R3nzTheCodeGOD; CN adaptation 2026"
             VALUE "OriginalFilename", "hid.dll"
-            VALUE "ProductName",      "R3nzSkin"
-            VALUE "ProductVersion",   "3.2.0.0"
+            VALUE "ProductName",      "R3nzSkin CN"
+            VALUE "ProductVersion",   "1.1.0.0"
         END
     END
     BLOCK "VarFileInfo"

@@ -14,6 +14,7 @@
 #include "fnv_hash.hpp"
 #include "heartbeat.hpp"
 #include "imgui/imgui.h"
+#include "version.hpp"
 
 // 【2026-12-07 按用户要求】页脚显示本仓库信息。
 //
@@ -22,6 +23,15 @@
 // 去掉原作者署名为不尊重原作者的署名权。
 //
 // 仓库地址来自 git remote：https://github.com/2094016541/R3nzSkin
+//
+// 【2026-12-09 v1.1.0】页脚补上版本号。
+//
+// 原来第二行只有构建时间（__DATE__/__TIME__）。那份信息能区分两次构建，
+// 但**不能告诉用户这是哪个发行版** —— 用户报"我这边有问题"时，
+// 唯一能从界面读到的线索是一串编译时间戳，无法与发布包对应。
+//
+// kVersion 由 version.hpp 统一提供，与 VERSION 文件、proxy.rc 的
+// FILEVERSION 三处必须保持一致（发版检查清单见 docs/33）。
 inline static void footer() noexcept
 {
 	using namespace std::string_literals;
@@ -32,8 +42,8 @@ inline static void footer() noexcept
 	// 第一行：本仓库地址（醒目位置，用户要求"最底下的信息换成我的仓库"）
 	ImGui::textUnformattedCentered("github.com/2094016541/R3nzSkin");
 
-	// 第二行：版本标识 + 构建时间
-	ImGui::textUnformattedCentered(("国服适配版  ·  " + buildText).c_str());
+	// 第二行：版本号 + 构建时间
+	ImGui::textUnformattedCentered((std::string{ r3nz_version::kVersion } + "  ·  国服适配版  ·  " + buildText).c_str());
 
 	// 第三行：上游署名（基于 R3nzTheCodeGOD 的二次开发，保留）
 	ImGui::textUnformattedCentered("Based on R3nzTheCodeGOD/R3nzSkin  ·  GPL-3.0");
