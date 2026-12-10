@@ -433,3 +433,9 @@ tools/injector/RCa*
 
 # Session handoff notes (same class as .dsh/handoffs: local working notes)
 HANDOFF.md
+
+# ===== WorkBuddy agent session data =====
+# .workbuddy/ holds this session's local memory and logs for the project.
+# It is not project source: keeping it out stops every `git status` from
+# showing it as untracked noise.
+.workbuddy/
