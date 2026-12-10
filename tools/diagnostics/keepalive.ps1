@@ -6,13 +6,17 @@ keepalive.ps1 -- 不依赖 Python 的 hid.dll 守护（Windows 自带 PowerShell
 
 为什么不直接用 FileSystemWatcher：本机实测 WaitForChanged 在该宿主上
 不投递删除事件（无论是否设 EnableRaisingEvents），空转不触发。
-改用 50ms 轮询 + .NET 静态 IO，实测恢复延迟 78-93ms，与 Python 版
+改用 50ms 轮询 + .NET 静态 IO，实测恢复延迟 41-88ms，与 Python 版
 （35-48ms）同一量级，且没有任何运行时依赖。
 
 安全约束（与 r3nz_keepalive.py 保持一致）：
   1. 只在目标**不存在**时写入 -> 绝不会覆盖客户端放回的官方文件
   2. 原子写：先 .tmp 再 move -> 游戏不会读到半写文件
   3. 只碰 Game\hid.dll 这一个路径
+
+升级跟随：游戏目录里若换成了我们的新版构建，会把备份更新过去。
+不做这件事的话，用户升级 hid.dll 后被删会被补回**旧版本**，
+表现为"文件在、换肤却像旧版"的诡异故障，且极难归因。
 
 参数：
   -GameDir    游戏 Game 目录（必填）
@@ -65,15 +69,58 @@ function Restore-Hid {
     }
 }
 
+# 判断"这是我们的构建"不用文件大小猜：官方 System32\hid.dll 只有 ~37KB，
+# 且不含我们的导出名 R3nzSkinStartWorker。两者都满足才认，避免把客户端放回的
+# 官方文件误当新版备份（那样以后就永远补回官方 DLL 了）。
+function Test-IsOurBuild([string]$p) {
+    try {
+        $fs = [IO.File]::OpenRead($p)
+        try {
+            if ($fs.Length -lt 200000) { return $false }
+            $buf = New-Object byte[] $fs.Length
+            [void]$fs.Read($buf, 0, $buf.Length)
+        } finally { $fs.Dispose() }
+        return ([Text.Encoding]::ASCII.GetString($buf)).Contains('R3nzSkinStartWorker')
+    } catch { return $false }
+}
+
+function Update-BackupIfUpgraded {
+    if (-not [IO.File]::Exists($dst)) { return }
+    if (-not (Test-IsOurBuild $dst)) { return }
+    try {
+        $hDst = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
+        $hBak = (Get-FileHash -LiteralPath $Backup -Algorithm SHA256).Hash
+        if ($hDst -ne $hBak) {
+            Copy-Item -LiteralPath $dst -Destination $Backup -Force
+            Write-Log ("BACKUP-UPDATED followed upgrade " + $hBak.Substring(0,8) + " -> " + $hDst.Substring(0,8))
+        }
+    } catch {
+        Write-Log ("BACKUP-UPDATE-FAIL " + $_.Exception.Message)
+    }
+}
+
 Write-Log "START gamdir=$GameDir backup=$Backup interval=${IntervalMs}ms"
 Write-Host "守护中：$dst"
 Write-Host "备份  ：$Backup"
 Write-Host "间隔  ：${IntervalMs}ms   Ctrl+C 退出"
-[void](Restore-Hid)
 
+[void](Restore-Hid)
+[void](Update-BackupIfUpgraded)
+
+# 只在目标的大小/mtime 变化时才比对哈希：升级是罕见事件，不必每轮都算 1.7MB。
+$lastSig = ''
 while ($true) {
     if (-not [IO.File]::Exists($dst)) {
         [void](Restore-Hid)
+    } else {
+        try {
+            $fi = [IO.FileInfo]::new($dst)
+            $sig = "$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
+        } catch { $sig = '' }
+        if ($sig -and $sig -ne $lastSig) {
+            $lastSig = $sig
+            Update-BackupIfUpgraded
+        }
     }
     Start-Sleep -Milliseconds $IntervalMs
 }

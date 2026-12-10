@@ -135,6 +135,37 @@ def main():
         except subprocess.TimeoutExpired:
             p2.kill()
 
+    print("[4] follows a DLL upgrade (stale backup would cause a version rollback)")
+    time.sleep(0.4)
+    if dst.exists():
+        robust_unlink(dst)
+    new_build = bak.read_bytes() + b"\x00"      # 模拟"新版构建"：大小变、哈希变，仍含我们的导出名
+    dst.write_bytes(new_build)
+    new_hash = hashlib.sha256(new_build).hexdigest().upper()
+    p3 = subprocess.Popen(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+         "-File", str(WATCH), "-GameDir", str(game), "-Backup", str(bak),
+         "-IntervalMs", "50", "-Log", str(log)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    time.sleep(2.5)
+    bak_hash = hashlib.sha256(bak.read_bytes()).hexdigest().upper()
+    record("backup followed the upgrade", bak_hash == new_hash,
+           "backup=%s new=%s" % (bak_hash[:8], new_hash[:8]))
+
+    if robust_unlink(dst):
+        ms = wait_for(dst, 6.0)
+        if ms is None:
+            record("restored content is the new build", False, "timeout")
+        else:
+            got = hashlib.sha256(dst.read_bytes()).hexdigest().upper()
+            record("restored content is the new build", got == new_hash, got[:8])
+    p3.terminate()
+    try:
+        p3.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        p3.kill()
+
     if lat:
         print("\n  mean %.0f ms  max %.0f ms" % (sum(lat) / len(lat), max(lat)))
 
