@@ -102,7 +102,13 @@
 ```powershell
 cd R3nzSkin
 
-# 推荐：先清中间产物再全量构建
+# 一键：clean -> build -> 校验 -> 打包，最后打印摘要
+cmd /c "tools\release\oneclick_release.bat"
+
+# 只要构建产物、不打包
+cmd /c "tools\release\oneclick_release.bat build"
+
+# 或手动分步：先清中间产物再全量构建
 cmd /c "tools\proxy\build_proxy_full.bat clean"
 cmd /c "tools\proxy\build_proxy_full.bat > artifacts\_build.txt 2>&1"
 Get-Content artifacts\_build.txt -Tail 5
