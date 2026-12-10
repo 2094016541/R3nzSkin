@@ -1131,11 +1131,27 @@ void Memory::refresh_runtime_pointers() noexcept
 	//
 	//   槽位读取是 O(1)，每 3 秒一次的成本可以忽略，所以这里改成**每次重读**。
 	//   以槽位内容为准，而不是以手里的旧指针为准。
-	this->localPlayer     = static_cast<AIBaseCommon*>(rd(offsets::global::Player));
-	this->heroList        = static_cast<ManagerTemplate<AIHero>*>(rd(offsets::global::ManagerTemplate_AIHero_));
-	this->minionList      = static_cast<ManagerTemplate<AIMinionClient>*>(rd(offsets::global::ManagerTemplate_AIMinionClient_));
-	this->turretList      = static_cast<ManagerTemplate<AITurret>*>(rd(offsets::global::ManagerTemplate_AITurret_));
-	if (!this->championManager)
+	//
+	// 【2026-12-10 修正】但"每次重读"必须加一条前提：**槽位本身已解析**。
+	//
+	//   国服 SIG_HEROLIST / SIG_MINIONLIST / SIG_TURRETLIST 全部 hits=0，
+	//   对应 offsets::global::* 是 0。此时 rd(0) 必然返回 nullptr，直接赋值
+	//   会把 list_probe 好不容易装好的 heroList（真机实测 46 个英雄）清空。
+	//   后果是 heroCount 在 46 与 0 之间每 3 秒摆动一次，而 render() 用
+	//   "count 变了就调 init()" 做判据 —— 每次摆动都触发一次 init()。
+	//   真机日志 pid=25232 里 22 秒 50 次 "render: calling init()" 正是这个。
+	//
+	//   所以：offset == 0 时**跳过赋值**，保留现有指针；只有真的解析到槽位
+	//   才以槽位为准覆盖。这样既保住"非空但失效"的修复，又不会踩掉探针结果。
+	if (offsets::global::Player != 0)
+		this->localPlayer = static_cast<AIBaseCommon*>(rd(offsets::global::Player));
+	if (offsets::global::ManagerTemplate_AIHero_ != 0)
+		this->heroList = static_cast<ManagerTemplate<AIHero>*>(rd(offsets::global::ManagerTemplate_AIHero_));
+	if (offsets::global::ManagerTemplate_AIMinionClient_ != 0)
+		this->minionList = static_cast<ManagerTemplate<AIMinionClient>*>(rd(offsets::global::ManagerTemplate_AIMinionClient_));
+	if (offsets::global::ManagerTemplate_AITurret_ != 0)
+		this->turretList = static_cast<ManagerTemplate<AITurret>*>(rd(offsets::global::ManagerTemplate_AITurret_));
+	if (!this->championManager && offsets::global::ChampionManager != 0)
 		this->championManager = static_cast<ChampionManager*>(rd(offsets::global::ChampionManager));
 }
 

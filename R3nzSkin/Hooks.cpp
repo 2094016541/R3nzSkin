@@ -727,6 +727,62 @@ namespace d3d_vtable {
 
 	static void render() noexcept
 	{
+		// ================================================================
+		// 【2026-12-10】帧间隔统计（每 10 秒一条日志）。
+		//
+		// 为什么需要：卡顿有两个完全不同的来源，处理方式也完全不同 ——
+		//   (a) 我们自己的 render() 太重
+		//   (b) render() 很快，但游戏管线本身慢（GPU、垂直同步、资源加载）
+		// 只看"掉帧"这一个现象无法区分，之前几轮都在猜。
+		//
+		// 这里用 QPC 量相邻两帧的间隔，每 10 秒输出：帧数、平均帧间隔、最差帧。
+		//   avg ≈ 16ms  -> 60 fps，正常
+		//   avg ≈ 33ms  -> 30 fps
+		//   avg ≈ 580ms -> 1.7 fps（本轮修复前的实测值）
+		// 成本是两次 QueryPerformanceCounter，可忽略。
+		// ================================================================
+		{
+			static ::LARGE_INTEGER freq{};
+			static ::LARGE_INTEGER prev{};
+			static ::LARGE_INTEGER reportAt{};
+			static double sumMs{ 0.0 };
+			static double worstMs{ 0.0 };
+			static std::uint32_t frames{ 0 };
+
+			::LARGE_INTEGER now{};
+			::QueryPerformanceCounter(&now);
+			if (freq.QuadPart == 0) {
+				::QueryPerformanceFrequency(&freq);
+				prev = now;
+				reportAt = now;
+			}
+
+			const double gapMs{ static_cast<double>(now.QuadPart - prev.QuadPart) * 1000.0
+				/ static_cast<double>(freq.QuadPart == 0 ? 1 : freq.QuadPart) };
+			prev = now;
+
+			// 超过 5 秒的间隔是"切出窗口 / 加载中"，不计入统计，否则均值被拉爆
+			if (gapMs > 0.0 && gapMs < 5000.0) {
+				sumMs += gapMs;
+				++frames;
+				if (gapMs > worstMs) worstMs = gapMs;
+			}
+
+			if (freq.QuadPart != 0
+				&& now.QuadPart - reportAt.QuadPart > freq.QuadPart * 10) {
+				if (frames > 0) {
+					const double avgMs{ sumMs / static_cast<double>(frames) };
+					r3nz_hb::logv("perf: frames per 10s", "n", static_cast<long long>(frames));
+					r3nz_hb::logv("perf: avg frame ms x10", "v", static_cast<long long>(avgMs * 10.0));
+					r3nz_hb::logv("perf: worst frame ms x10", "v", static_cast<long long>(worstMs * 10.0));
+				}
+				sumMs = 0.0;
+				worstMs = 0.0;
+				frames = 0;
+				reportAt = now;
+			}
+		}
+
 		// 静态快照辅助：把"菜单能不能画"的三个必要条件变成一行可读证据。
 		const auto rtv_state = []() -> const char* {
 			if (!main_render_target_view)      return "render: rtv NULL (create_render_target failed)";
@@ -891,7 +947,15 @@ namespace d3d_vtable {
 			// 原写法在这里 consume 一次，随后 init() 内部再 consume 一次，
 			// 第二次必然拿到 false —— 重下发永远不会发生。这正是本缺陷的第二层成因。
 			// 现在：render() 只判断"要不要进 init()"，标志的消费交给 init() 自己。
-			if (heroCount != lastHeroCount || minionCount != lastMinionCount
+			// 【2026-12-10 卡顿修复】触发条件从 `!=` 改成 `>`。
+			//
+			// 数量**减少**（单位死亡、列表被清空）不需要重新下发皮肤；
+			// 而 `!=` 会把"46 -> 0 -> 46"这种摆动算成两次变化，
+			// 每摆一次就调一次 init()。真机日志 pid=25232 里 22 秒 50 次
+			// "render: calling init()" 就是 refresh_runtime_pointers() 每 3 秒
+			// 把 heroList 清空再被探针装回造成的（同时已修该处）。
+			// lastHeroCount/lastMinionCount 仍在块内更新，所以减少时也能记住新基线。
+			if (heroCount > lastHeroCount || minionCount > lastMinionCount
 				|| cheatManager.hooks->hasPendingForceApply()) {
 				lastHeroCount = heroCount;
 				lastMinionCount = minionCount;
