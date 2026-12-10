@@ -39,15 +39,70 @@ if /i "%~1"=="clean" (
 if not exist "%OUT%" mkdir "%OUT%"
 if not exist "%OBJ%" mkdir "%OBJ%"
 
-set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-if not exist "%VSWHERE%" ( echo [FAIL] vswhere.exe not found & exit /b 1 )
+REM ---- compiler environment -----------------------------------------
+REM Normal path: vcvars64.bat, which sets PATH/INCLUDE/LIB for us.
+REM
+REM Why there is a fallback: vcvars64.bat -> VsDevCmd.bat probes the VS and
+REM Windows SDK registration by shelling out to reg.exe. On machines where
+REM reg.exe is blocked by an endpoint-security policy, that probe silently
+REM fails, vcvars returns 0 anyway, and the build dies later with
+REM   'rc' is not recognized as an internal or external command
+REM which points nowhere near the actual cause. We hit exactly that here.
+REM So: verify the toolchain is actually usable, and if not, build the same
+REM environment from fixed paths without touching the registry.
+
 set "VSPATH="
-for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%i"
-if "%VSPATH%"=="" ( echo [FAIL] Visual Studio with C++ tools not found & exit /b 1 )
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if exist "%VSWHERE%" (
+    for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%i"
+)
+if not "%VSPATH%"=="" (
+    call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
+)
 
-call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
-if errorlevel 1 ( echo [FAIL] vcvars64.bat failed & exit /b 1 )
+where cl.exe >nul 2>&1
+if not errorlevel 1 (
+    where rc.exe >nul 2>&1
+    if not errorlevel 1 goto env_ready
+)
 
+echo [WARN] vcvars gave no usable toolchain (reg.exe blocked?); using fixed paths.
+
+:env_fallback
+set "MSVC="
+if not "%VSPATH%"=="" (
+    for /d %%d in ("%VSPATH%\VC\Tools\MSVC\*") do set "MSVC=%%~d"
+)
+if not defined MSVC (
+    for %%r in ("C:\Program Files\Microsoft Visual Studio" "C:\Program Files (x86)\Microsoft Visual Studio" "D:\Microsoft Visual Studio" "E:\Microsoft Visual Studio" "F:\Microsoft Visual Studio") do (
+        if exist "%%~r" (
+            for /d %%v in ("%%~r\*") do (
+                if exist "%%~v\VC\Tools\MSVC" (
+                    for /d %%d in ("%%~v\VC\Tools\MSVC\*") do set "MSVC=%%~d"
+                )
+            )
+        )
+    )
+)
+if not defined MSVC ( echo [FAIL] MSVC toolset not found & exit /b 1 )
+
+set "SDKROOT="
+for %%r in ("C:\Program Files (x86)\Windows Kits\10" "C:\Program Files\Windows Kits\10" "D:\Windows Kits\10" "E:\Windows Kits\10" "F:\Windows Kits\10") do (
+    if not defined SDKROOT if exist "%%~r\Include" set "SDKROOT=%%~r"
+)
+if not defined SDKROOT ( echo [FAIL] Windows SDK not found & exit /b 1 )
+
+set "SDKVER="
+for /d %%d in ("%SDKROOT%\Include\*") do set "SDKVER=%%~nxd"
+if not defined SDKVER ( echo [FAIL] Windows SDK version not found & exit /b 1 )
+
+set "PATH=%MSVC%\bin\Hostx64\x64;%SDKROOT%\bin\%SDKVER%\x64;%PATH%"
+set "INCLUDE=%MSVC%\include;%SDKROOT%\Include\%SDKVER%\ucrt;%SDKROOT%\Include\%SDKVER%\um;%SDKROOT%\Include\%SDKVER%\shared;%SDKROOT%\Include\%SDKVER%\winrt;%SDKROOT%\Include\%SDKVER%\cppwinrt"
+set "LIB=%MSVC%\lib\x64;%SDKROOT%\Lib\%SDKVER%\ucrt\x64;%SDKROOT%\Lib\%SDKVER%\um\x64"
+echo [env] MSVC = %MSVC%
+echo [env] SDK  = %SDKROOT%\%SDKVER%
+
+:env_ready
 pushd "%ROOT%\R3nzSkin"
 
 REM Common flags. /MT to match both projects. /EHsc because ImGui and the
