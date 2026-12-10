@@ -37,13 +37,19 @@ $dllPath     = Join-Path $RepoRoot 'artifacts\proxy\hid.dll'
 $guidePath   = Join-Path $RepoRoot 'tools\release\user-guide.md'
 $notePath    = Join-Path $RepoRoot 'tools\release\install_note.txt'
 $licensePath = Join-Path $RepoRoot 'LICENSE'
+# 守护脚本随包发布：用户的机器上通常没有 Python，靠这两个文件自助恢复
+# 被客户端删掉的 hid.dll（见 docs/38）。它们是普通数据文件，不是构建产物。
+$keepPs1Path = Join-Path $RepoRoot 'tools\diagnostics\keepalive.ps1'
+$keepCmdPath = Join-Path $RepoRoot 'tools\diagnostics\keepalive.cmd'
 
 # Names as they should appear to the user inside the zip.
 $targets = @(
     @{ Src = $dllPath;   Name = 'hid.dll' },
     @{ Src = $guidePath; Name = 'README-使用方法.md' },
     @{ Src = $notePath;  Name = '安装说明.txt' },
-    @{ Src = $licensePath; Name = 'LICENSE' }
+    @{ Src = $licensePath; Name = 'LICENSE' },
+    @{ Src = $keepPs1Path; Name = 'keepalive.ps1' },
+    @{ Src = $keepCmdPath; Name = 'keepalive.cmd' }
 )
 
 foreach ($t in $targets) {

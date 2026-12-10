@@ -8,7 +8,10 @@
 
 ## 一、你需要什么
 
-只有一个文件：**`hid.dll`**
+| 文件 | 必需吗 | 作用 |
+|---|---|---|
+| `hid.dll` | **必需** | 产品本体，复制到游戏 `Game\` 目录 |
+| `keepalive.cmd` + `keepalive.ps1` | 可选，**强烈建议** | 文件被客户端删掉时自动补回 |
 
 | 项 | 要求 |
 |---|---|
@@ -17,6 +20,7 @@
 | 权限 | 能往游戏目录写文件（可能需要管理员） |
 
 **不需要**装 Visual Studio，**不需要**注入器或启动器。
+两个守护脚本用的是 Windows 自带的 PowerShell，**也不需要装 Python**。
 
 ---
 
@@ -58,6 +62,31 @@ certutil -hashfile "D:\Game\weGameApps\英雄联盟\Game\hid.dll" SHA256
 
 进训练模式或普通对局。进游戏后按 `Insert`，左侧应该出现菜单。
 
+### 5. 开启自动恢复（强烈建议）
+
+国服客户端在**启动游戏时**就会把 `Game\hid.dll` 当多余文件删掉（issue #1），
+不只是手动点「修复」时才删。做完这一步就不用再管这件事。
+
+1. 解压后让 `hid.dll`、`keepalive.cmd`、`keepalive.ps1` 待在**同一个文件夹**
+2. **右键 `keepalive.cmd` → 以管理员身份运行**
+3. 看到「完成」即可
+
+它做四件事：备份 `hid.dll` → 放回游戏目录 → 加登录自启 → 后台起守护。
+之后文件被删会在约 50ms 内补回。
+
+| 命令 | 作用 |
+|---|---|
+| 双击 `keepalive.cmd` | 安装（等同 `-Install`） |
+| `keepalive.cmd -Status` | 查看当前状态 |
+| `keepalive.cmd -Uninstall` | 取消自启并卸载 |
+
+> 一定要用 `keepalive.cmd` 启动，**不要**直接双击 `.ps1` ——
+> 双击 `.ps1` 默认是用记事本打开。`.cmd` 里已经带好 `-ExecutionPolicy Bypass`，
+> 所以不会遇到「未数字签名，已阻止运行」的提示。
+
+> 升级 `hid.dll` 时：把新文件拷进游戏目录即可，**不需要重跑安装**，
+> 守护会自动把备份换成新版。
+
 ---
 
 ## 三、使用
@@ -79,7 +108,13 @@ certutil -hashfile "D:\Game\weGameApps\英雄联盟\Game\hid.dll" SHA256
 
 ## 四、卸载
 
-删掉游戏 `Game` 目录下的 `hid.dll` 即可。
+先停掉守护（否则它会把文件补回来）：
+
+```
+keepalive.cmd -Uninstall
+```
+
+然后删掉游戏 `Game` 目录下的 `hid.dll`。
 
 如果删完游戏起不来，用游戏客户端自带的「修复」功能恢复。
 
@@ -154,8 +189,11 @@ MIT，与上游 R3nzSkin 一致。
 | 文件 | 说明 |
 |---|---|
 | `hid.dll` | 产品本体，复制到游戏 `Game\` 目录 |
+| `keepalive.cmd` | 守护入口，右键以管理员身份运行一次 |
+| `keepalive.ps1` | 守护本体（安装 / 运行 / 状态 / 卸载都在这里） |
 | `README-使用方法.md` | 本文件 |
 | `安装说明.txt` | 最短安装步骤 |
 | `LICENSE` | MIT 许可证 |
 
-`SHA256SUMS.txt` 在 zip **外面**（与 zip 并列），用于校验。
+`SHA256SUMS.txt` 在 zip **外面**（与 zip 并列），用于校验；
+里面每一行对应一个应校验的文件（含两个守护脚本）。

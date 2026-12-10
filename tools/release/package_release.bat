@@ -97,9 +97,12 @@ REM Hashes go in a file NEXT TO the zip, not inside it. A checksum list that
 REM travels inside the archive it describes is circular: if the zip were
 REM tampered with, the attacker would rewrite the list too. Keeping it beside
 REM the zip lets the user verify the download before opening it.
+REM Every payload file that ends up executable/user-visible gets a line, so a
+REM user can also verify the keepalive scripts they are told to run.
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$h=(Get-FileHash -LiteralPath '%DLL%' -Algorithm SHA256).Hash.ToLower();" ^
-  "Set-Content -LiteralPath '%REL%\SHA256SUMS.txt' -Value ($h + '  hid.dll') -Encoding ASCII"
+  "$items=@(@('%DLL%','hid.dll'),@('%ROOT%\tools\diagnostics\keepalive.ps1','keepalive.ps1'),@('%ROOT%\tools\diagnostics\keepalive.cmd','keepalive.cmd'));" ^
+  "$lines=foreach($i in $items){ $h=(Get-FileHash -LiteralPath $i[0] -Algorithm SHA256).Hash.ToLower(); $h + '  ' + $i[1] };" ^
+  "Set-Content -LiteralPath '%REL%\SHA256SUMS.txt' -Value $lines -Encoding ASCII"
 if errorlevel 1 goto fail
 
 echo [3/4] zipping
