@@ -11,3 +11,8 @@
 # Chinese comments gets misparsed as garbage commands.
 # Rule order matters: this must come after the `* text=auto` line to win.
 *.bat -text
+
+# Same reason for .cmd (a .cmd IS a batch file). Without this line the rule
+# above does not cover it, git stores it as LF, and every clone gets a .cmd
+# with LF endings -- which breaks `goto`/labels and violates docs/26 7.4.
+*.cmd -text
