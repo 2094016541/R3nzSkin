@@ -620,6 +620,31 @@ namespace d3d_vtable {
 		if (!player || !AIBaseCommon::stack_offset_usable())
 			return;
 
+		// ================================================================
+		// 【2026-12-10 卡顿修复】50 ms 门控挪到最前面。
+		//
+		// 原来门控写在"取模型名 → FNV 哈希 → 查 173 英雄的 map → 读 skin id"
+		// **之后**，于是这几件重活每帧都做一遍（144 fps 下每秒 144 次），
+		// 门控形同虚设。真机日志里它与 list probe 的两次写盘一起，
+		// 构成渲染线程上的固定每帧开销。
+		//
+		// 正确顺序：先判断"这一帧该不该查"，再决定要不要读内存。
+		// ================================================================
+		static ::DWORD lastCheck{ 0 };
+		static ::DWORD lastApply{ 0 };
+		static ::DWORD backoffUntil{ 0 };
+		static std::int32_t streak{ 0 };
+		static std::int32_t healRun{ 0 };
+		static std::int32_t healTotal{ 0 };
+
+		const auto now{ ::GetTickCount() };
+
+		// 50 ms 一次足够：144 fps 下 Present 每秒进 144 次，没必要每次都读
+		// 两个 int32；真重置是秒级事件，50 ms 内必然看得到。
+		if (lastCheck != 0 && (now - lastCheck) < 50u)
+			return;
+		lastCheck = now;
+
 		const auto idxCfg{ cheatManager.config->current_combo_skin_index };
 		if (idxCfg <= 0)
 			return;
@@ -651,21 +676,6 @@ namespace d3d_vtable {
 			armed = true;
 			r3nz_hb::logv("reapply: watch armed", "idx", idxCfg);
 		}
-
-		static ::DWORD lastCheck{ 0 };
-		static ::DWORD lastApply{ 0 };
-		static ::DWORD backoffUntil{ 0 };
-		static std::int32_t streak{ 0 };
-		static std::int32_t healRun{ 0 };
-		static std::int32_t healTotal{ 0 };
-
-		const auto now{ ::GetTickCount() };
-
-		// 50 ms 一次足够：144 fps 下 Present 每秒进 144 次，没必要每次都读
-		// 两个 int32；真重置是秒级事件，50 ms 内必然看得到。
-		if (lastCheck != 0 && (now - lastCheck) < 50u)
-			return;
-		lastCheck = now;
 
 		const auto baseSkin{ stack->get_skin() };
 		const auto frontSkin{ stack->get_front_skin() };
@@ -826,9 +836,21 @@ namespace d3d_vtable {
 		if (player && cheatManager.memory->stackOffsetProbe != 0
 			&& !cheatManager.memory->listProbed) {
 			const auto ok{ cheatManager.memory->probe_manager_lists(player) };
-			r3nz_hb::logv("render: list probe", "ok", ok ? 1 : 0);
-			r3nz_hb::logv("render: list probe installed", "n",
-				static_cast<long long>(cheatManager.memory->listProbeFound));
+			// 【2026-12-10 卡顿修复】这两条日志原来每次进入本块都写，而本块在
+			// listProbed 落定之前**每帧**都会进 —— 真机日志里 107 秒 184 帧
+			// 对应 184 组日志，等于每帧两次 CreateFile+WriteFile+CloseHandle，
+			// 而落点之一就在游戏目录（会被安全软件实时扫描）。
+			// 现在只在"返回值或已装数量真的变了"时才写。
+			static std::int32_t lastOk{ -1 };
+			static long long lastInstalled{ -1 };
+			const long long installed{ static_cast<long long>(cheatManager.memory->listProbeFound) };
+			const std::int32_t okNow{ ok ? 1 : 0 };
+			if (okNow != lastOk || installed != lastInstalled) {
+				lastOk = okNow;
+				lastInstalled = installed;
+				r3nz_hb::logv("render: list probe", "ok", okNow);
+				r3nz_hb::logv("render: list probe installed", "n", installed);
+			}
 		}
 		// 扫描线程结束后把状态落定（O(1)，不阻塞）。
 		if (cheatManager.memory->listProbeRunning == 0)

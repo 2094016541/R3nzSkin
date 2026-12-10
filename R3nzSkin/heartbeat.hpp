@@ -166,6 +166,60 @@ namespace r3nz_hb {
 		if (detail) { append("  "); append(detail); }
 		append("\r\n");
 
+		// ================================================================
+		// 【2026-12-10 卡顿修复】写入节流。
+		//
+		// 渲染线程每帧都会打日志：list probe 每次进入判定块打两条、
+		// init 每次触发打一条。而日志按顺序落在 %TEMP% / 本地 Temp /
+		// **DLL 所在目录（也就是游戏 Game 目录）**。
+		//
+		// 游戏目录的写入会被安全软件与平台完整性组件实时扫描，
+		// 于是"每帧一条日志"实际是"每帧等一次扫描"。
+		//
+		// 真机日志实测（pid=30704）：107 秒内 184 帧，与 184 组
+		// "render: list probe" 一一对应，帧率约 1.7 fps。
+		// 换肤逻辑本身在英雄列表为空时不做任何遍历，卡顿全部来自这里。
+		//
+		// 按 (tag, detail) 节流：同一内容在 kThrottleMs 内只写一次。
+		// 用 4 槽环形表而不是"只记上一条"，是因为会有两条不同内容
+		// 交替出现（ok=0 与 installed=0），单槽去重会被完全绕过。
+		// 数值在变的日志（idx 递增等）detail 不同，不会被吞掉。
+		//
+		// 并发说明：多线程可能同时进这里，Slot 是 8 字节 POD，读写不会
+		// 撕裂；最坏结果是偶尔多写一条日志，不影响正确性。
+		// ================================================================
+		{
+			static constexpr ::DWORD kThrottleMs{ 500 };
+			struct Slot { unsigned hash; ::DWORD tick; };
+			static Slot slots[4]{};
+
+			unsigned h{ 2166136261u };
+			for (const char* s{ tag }; s && *s; ++s)
+				h = (h ^ static_cast<unsigned char>(*s)) * 16777619u;
+			for (const char* s{ detail }; s && *s; ++s)
+				h = (h ^ static_cast<unsigned char>(*s)) * 16777619u;
+
+			const auto nowTick{ ::GetTickCount() };
+
+			Slot* victim{ nullptr };
+			for (auto& s : slots) {
+				if (s.hash == h) {
+					if ((nowTick - s.tick) < kThrottleMs)
+						return;              // 节流窗口内已写过同样的内容
+					victim = &s;
+					break;
+				}
+			}
+			if (!victim) {
+				for (auto& s : slots) {
+					if (s.hash == 0) { victim = &s; break; }
+					if (!victim || s.tick < victim->tick)
+						victim = &s;
+				}
+			}
+			if (victim) { victim->hash = h; victim->tick = nowTick; }
+		}
+
 		const auto& p{ paths() };
 
 		// 【2026-12-05】三个落点可能**指向同一个文件**，必须去重。
