@@ -528,9 +528,15 @@ static void run_list_probe_async() noexcept
 	//
 	// 现在：装上了但样本名仍属守卫/特效类，同样要 WARN，并把样本名打出来。
 	// 真正的小兵模型名一定以 `Minion` 开头（`Minion_BlueMelee` 之类）。
+	// 【2026-12-10】降级为普通记录。
+	//
+	// 小兵 / 野怪 / 防御塔换肤已于 2026-12-07 整体移除（docs/30），
+	// 所以"扫不到小兵列表"现在是**预期状态**，不再代表功能缺失。
+	// 原来这里打的是 "WARNING ... minion skin will NOT work"，每局都会刷一条，
+	// 真机上（pid=6096）它和真正需要关注的告警混在一起，属于噪音。
+	// 保留"没有列表"这个事实（排查时仍然有用），但不再用 WARNING 级别措辞。
 	if (bestMinion.length == 0) {
-		r3nz_hb::log("list probe: WARNING no minion/jungle list installed",
-			"minion skin will NOT work; check rejected sample names above");
+		r3nz_hb::log("list probe: no minion/jungle list (expected: minion skin removed, docs/30)");
 	} else {
 		const bool sampleIsRealMinion{ std::strncmp(bestMinion.sample, "Minion", 6) == 0 };
 		const bool sampleIsRealJungle{ std::strncmp(bestMinion.sample, "SRU_", 4) == 0
