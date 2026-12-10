@@ -70,7 +70,7 @@ if ($entries.Count -eq 0) {
     exit 1
 }
 
-$keyPattern = 'FIRST CALL|FIRST DRAW|self_hook|Hooks::install|Hooks::init|SIG_PLAYER|playerVerified|reachability|shape fallback|SEH caught|GUI menu build|load_generated_table|DllAttach|StartWorker|stack probe|hotkey|wait loop|refresh_|change_skin|list probe|offset verify|set_skin|migrated to v|reapply|drift|front entry|front synced|host version'
+$keyPattern = 'FIRST CALL|FIRST DRAW|self_hook|Hooks::install|Hooks::init|SIG_PLAYER|playerVerified|reachability|shape fallback|SEH caught|GUI menu build|load_generated_table|DllAttach|StartWorker|stack probe|hotkey|wait loop|refresh_|change_skin|list probe|offset verify|set_skin|migrated to v|reapply|drift|front entry|front synced|host version|scan range'
 
 $totalNew = 0
 $filesRead = 0
@@ -228,6 +228,18 @@ if ($failLine.Count -gt 0) {
     Write-Host ("  first failure detail       : {0}" -f ($failLine[0] -replace '^.*no champion model found near player',''))
 } else {
     Write-Host  "  first failure detail       : n/a  (probe never failed in this run)"
+}
+# 2026-12-10: scanned_full separates "layout changed" from "field moved past the
+# scan limit". The two need completely different fixes, so it must be visible.
+$scanLine = @($allLines | Where-Object { $_ -match 'stack probe: scan range' } | Select-Object -First 1)
+if ($scanLine.Count -gt 0) {
+    Write-Host ("  scan range                 : {0}" -f ($scanLine[0] -replace '^.*stack probe: scan range\s*',''))
+    if ($scanLine[0] -match 'scanned_full=1') {
+        Write-Host  "  VERDICT WARNING            : scanned_full=1 -> the field may have moved past kScanEnd."
+        Write-Host  "                               Raise AIBaseCommon::max_field_offset(), do NOT change offsets blindly."
+    }
+} else {
+    Write-Host  "  scan range                 : n/a  (probe never failed in this run)"
 }
 Write-Host ("--- config / hotkey ---")
 Write-Host ("  migrated to v2 (direction) : {0}" -f (Has 'migrated to v2'))

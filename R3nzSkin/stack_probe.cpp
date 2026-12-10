@@ -134,6 +134,11 @@ namespace stack_probe {
 		std::int32_t vec_bad{ 0 };           // 卡在 vector 三指针
 		std::int32_t astring_bad{ 0 };       // 卡在 AString / 模型名
 		bool         range_exhausted{ false }; // 提前撞到不可读页
+		// 【2026-12-10 新增】是否真的扫到了窗口末尾。
+		// true = 上限可能不够（字段被挪到 kScanEnd 之后）；
+		// false = 提前撞到不可读页，对象比窗口小，属正常。
+		// 这两个情况的修法完全不同，必须能区分。
+		bool         scanned_full{ false };
 	};
 	inline failure_stats last_failure{};
 
@@ -468,11 +473,17 @@ namespace stack_probe {
 		// 这些计数只在失败时有意义，成功路径不读它们，所以不影响性能。
 		last_failure = failure_stats{};
 		bool anyReadable{ false };
+		// 【2026-12-10】记录扫描实际走到了哪里，用来区分三种收尾方式：
+		//   lastOff 接近 kScanEnd  -> 正常扫满整个窗口，候选都不匹配（布局变了）
+		//   lastOff 远小于 kScanEnd -> 撞到不可读页提前退出（对象比窗口小，正常）
+		//   lastOff 为 0            -> 第一个偏移就不可读（player 指针有问题）
+		std::uint64_t lastOff{ 0 };
 		for (std::uint64_t off{ kScanStart }; off < kScanEnd; off += 8) {
+			lastOff = off;
 			const auto block{ player + static_cast<std::uintptr_t>(off) };
 			if (!readable(block, 0x10)) {
 				// 撞到不可读页：记录是"提前结束"还是"正常扫完"。
-				// 若在窗口远未结束时就 break，说明对象实际尺寸比 0x4000 小，
+				// 若在窗口远未结束时就 break，说明对象实际尺寸比窗口小，
 				// 这是正常现象；但若在很小偏移就 break，说明 player 本身有问题。
 				last_failure.range_exhausted = true;
 				break;                    // past the end of the readable region
@@ -510,6 +521,26 @@ namespace stack_probe {
 			// player itself is not a readable object -- the pointer is stale or
 			// points at something that has since been released.
 			r3nz_hb::log("stack probe: WARNING", "player object not readable");
+		}
+
+		// 【2026-12-10】把"扫到哪、算不算扫满"记下来。
+		//
+		// 这条日志解决的是一个具体的排查盲区：如果新版本把字段挪到了
+		// kScanEnd 之外，Phase 3 会正常结束、候选全不匹配，日志只说
+		// "no champion model found"，看起来跟"布局变了"一模一样，
+		// 但两者的修法完全不同（一个是调上限，一个是按新 dump 改偏移）。
+		//
+		// scanned_full=1 表示扫到了窗口末尾仍无命中 —— 上限可能不够；
+		// scanned_full=0 表示提前撞到不可读页 —— 对象比窗口小，属正常。
+		{
+			const bool scannedFull{ lastOff + 8 >= kScanEnd };
+			last_failure.scanned_full = scannedFull;
+			char detail[128]{};
+			wsprintfA(detail, "lastOff=0x%I64X scanEnd=0x%I64X scanned_full=%ld",
+				static_cast<unsigned long long>(lastOff),
+				static_cast<unsigned long long>(kScanEnd),
+				scannedFull ? 1L : 0L);
+			r3nz_hb::log("stack probe: scan range", detail);
 		}
 		return best;
 	}
@@ -730,13 +761,18 @@ bool Memory::probe_character_data_stack(AIBaseCommon* player) noexcept
 		//   readable>0 且 shaped=0 -> 扫到了内存但结构全不符（布局变了）
 		//   vec_bad>0              -> 有候选卡在 vector 三指针这一关
 		//   astring_bad>0          -> 有候选卡在 AString（模型名）这一关
-		//   range_exhausted=1      -> 提前撞到不可读页，窗口没扫完
+		//   exhausted=1            -> 提前撞到不可读页，窗口没扫完
+		//   scanned_full=1         -> 扫到窗口末尾仍无命中，**上限可能不够**（2026-12-10）
+		//
+		// scanned_full 是这一版新增的关键判据：它把"布局变了"和"字段被挪到
+		// 扫描上限之外"分开。前者要按新 dump 改偏移，后者只要调大
+		// AIBaseCommon::max_field_offset()。没有这个标志时两种情况长得一模一样。
 		{
 			static int failures{ 0 };
 			if (++failures <= 5 || (failures % 30) == 0) {
-				char detail[224]{};
+				char detail[256]{};
 				wsprintfA(detail,
-					"n=%d range=0x%I64X-0x%I64X player=0x%I64X readable=%ld shaped=%ld vec_bad=%ld astring_bad=%ld exhausted=%ld",
+					"n=%d range=0x%I64X-0x%I64X player=0x%I64X readable=%ld shaped=%ld vec_bad=%ld astring_bad=%ld exhausted=%ld scanned_full=%ld",
 					failures,
 					static_cast<unsigned long long>(stack_probe::kScanStart),
 					static_cast<unsigned long long>(stack_probe::kScanEnd),
@@ -745,7 +781,8 @@ bool Memory::probe_character_data_stack(AIBaseCommon* player) noexcept
 					static_cast<long>(stack_probe::last_failure.shaped),
 					static_cast<long>(stack_probe::last_failure.vec_bad),
 					static_cast<long>(stack_probe::last_failure.astring_bad),
-					stack_probe::last_failure.range_exhausted ? 1L : 0L);
+					stack_probe::last_failure.range_exhausted ? 1L : 0L,
+					stack_probe::last_failure.scanned_full ? 1L : 0L);
 				r3nz_hb::log("stack probe: no champion model found near player", detail);
 			}
 		}

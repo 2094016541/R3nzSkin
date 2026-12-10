@@ -20,5 +20,5 @@
 
 namespace r3nz_version {
 	// 必须与 VERSION 文件逐字符一致（含前导 v）。
-	inline constexpr const char kVersion[]{ "v1.1.0" };
+	inline constexpr const char kVersion[]{ "v1.1.1" };
 }

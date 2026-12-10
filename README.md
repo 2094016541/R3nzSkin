@@ -207,6 +207,7 @@ DLL 按顺序尝试三个位置，实际只写第一个能用的：
 | 进对局卡住几秒 | `list probe: BEGIN` 的 tid 是否等于 Present 的 tid |
 | 皮肤选了没反应 | 是否选了「默认」；`change_skin: dispatch` 的 `layoutOk` 是否为 1 |
 | **死亡重生后皮肤回默认** | v1.1.0 已修；若仍出现，看日志有无 `reapply: drift healed` |
+| **游戏更新后换肤失效** | 看 `stack probe:` 是 `verified known offset 0x3648`（偏移没变）还是 `verified by layout scan`（偏移变了但已自动找回）。两者都属正常；若出现 `scanned_full=1` 才是真问题 |
 | 游戏闪退 | `SEH caught` 系列、`SIG_GOLDREDIRECT` |
 | 日志找不到 | 三个候选路径（见 4.3） |
 | 构建"成功"但行为像旧版 | 是否跑过 `clean` |
