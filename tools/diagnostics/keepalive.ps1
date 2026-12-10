@@ -152,12 +152,23 @@ function Start-Watch {
     Write-Host "备份  ：$Backup"
     Write-Host "间隔  ：${IntervalMs}ms   Ctrl+C 退出"
 
+    # 停止标记：-Uninstall 会先写这个文件，让守护**自己**退出。
+    # 为什么不用强杀：Stop-Process 会打断调用方（keepalive.cmd）的输出流，
+    # 实测会让 -Uninstall 以 exit -1 中断，后面的删目录一步根本执行不到。
+    # 守护自退只影响自己，调用方照常拿到返回值。
+    $stopFlag = Join-Path (Split-Path -Parent $Backup) 'stop.flag'
+
     [void](Restore-Hid)
     [void](Update-BackupIfUpgraded)
 
     # 只在目标大小/mtime 变化时才比对哈希：升级是罕见事件，不必每轮扫 1.7MB。
     $lastSig = ''
     while ($true) {
+        if ([IO.File]::Exists($stopFlag)) {
+            Write-Log 'STOP requested by uninstall'
+            Write-Host '收到卸载请求，守护退出。'
+            break
+        }
         if (-not [IO.File]::Exists($dst)) {
             [void](Restore-Hid)
         } else {
@@ -226,13 +237,25 @@ function Start-Install {
     }
 
     # 后台起守护
+    #
+    # 【2026-12-10 关键修复】必须用 Start-Process，不能用 ProcessStartInfo。
+    #
+    # ProcessStartInfo + UseShellExecute=$false 启动的子进程会**继承父进程的
+    # stdout/stderr 句柄**。守护是常驻进程，只要它活着，父 cmd.exe 的输出流
+    # 就不会关闭 —— 调用方（keepalive.cmd）一直等不到结束，表现为
+    # 「cmd 窗口不返回、keepalive.cmd 被占用、卸载后删不掉该文件」。
+    #
+    # 即使加了 RedirectStandard* 并立即 Close()，在管道重定向场景下父进程
+    # 仍可能等待（实测 exit code 1 且无输出）。Start-Process 走独立的启动
+    # 路径，不继承任何句柄，是这里唯一可靠的写法。
     if (-not $NoLaunch) {
-        $psi = New-Object Diagnostics.ProcessStartInfo
-        $psi.FileName = 'powershell.exe'
-        $psi.Arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $InstalledPs1 + '" -Watch -GameDir "' + $GameDir + '" -Backup "' + $InstalledDll + '" -Log "' + $InstalledLog + '"'
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        try { [void][Diagnostics.Process]::Start($psi); Write-Host '守护已在后台启动。' } catch { Write-Host "[WARN] 后台启动失败：$($_.Exception.Message)" }
+        $argLine = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $InstalledPs1 + '" -Watch -GameDir "' + $GameDir + '" -Backup "' + $InstalledDll + '" -Log "' + $InstalledLog + '"'
+        try {
+            $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru
+            Write-Host "守护已在后台启动（PID $($proc.Id)）。"
+        } catch {
+            Write-Host "[WARN] 后台启动失败：$($_.Exception.Message)"
+        }
     }
 
     Write-Host ''
@@ -244,11 +267,38 @@ function Start-Install {
 
 # ---------------------------------------------------------------- 状态/卸载
 
+# 枚举正在运行的守护进程。
+#
+# 【为什么不用 Get-Process 的 CommandLine】
+# Windows PowerShell 5.1 的 Process 对象**没有 CommandLine 属性**（那是 PS7 才加的），
+# 取到的是 $null，`-like` 判断恒为假 —— 结果是卸载时一个进程都停不掉，
+# 而守护仍然占着安装目录里的 keepalive.ps1，"删安装目录"于是静默失败。
+# 改用 CIM 读真实命令行。排除自身 $PID，否则 -Uninstall 会把自己杀掉。
+function Get-KeepaliveProcesses {
+    try {
+        return @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop |
+            Where-Object {
+                $_.CommandLine -and
+                ($_.CommandLine -match 'keepalive\.ps1') -and
+                ($_.ProcessId -ne $PID)
+            })
+    } catch {
+        return @()
+    }
+}
+
 function Show-Status {
     $gd = Find-GameDir
     Write-Host "安装目录 ：$TargetRoot"
     Write-Host "备份文件 ：$InstalledDll  $(if (Test-Path -LiteralPath $InstalledDll) {'[存在]'} else {'[缺失]'})"
     Write-Host "登录自启 ：$StartupCmd  $(if (Test-Path -LiteralPath $StartupCmd) {'[已启用]'} else {'[未启用]'})"
+    $procs = Get-KeepaliveProcesses
+    if ($procs.Count -gt 0) {
+        $ids = ($procs | ForEach-Object { $_.ProcessId }) -join ', '
+        Write-Host "守护进程 ：运行中（$($procs.Count) 个，PID $ids）"
+    } else {
+        Write-Host '守护进程 ：未运行'
+    }
     if ($gd) {
         $d = Join-Path $gd 'hid.dll'
         if (Test-Path -LiteralPath $d) {
@@ -264,16 +314,68 @@ function Show-Status {
 }
 
 function Invoke-Uninstall {
+    # 1) 先请守护**自己**退出。
+    #
+    #    为什么不直接 Stop-Process：强杀会连带打断调用方（keepalive.cmd）
+    #    的输出流，实测 -Uninstall 会以 exit -1 中断，删目录那一步根本跑不到。
+    #    写一个 stop.flag，守护在下一轮循环看到就自行 break。
+    $procs = @(Get-KeepaliveProcesses)
+    if ($procs.Count -gt 0) {
+        $stopFlag = Join-Path $TargetRoot 'stop.flag'
+        try { [IO.File]::WriteAllText($stopFlag, 'stop') } catch {}
+        # 守护每 <IntervalMs> 轮询一次 stop.flag，1 秒足够它看到并退出。
+        # 这里只等一次、只查一次 CIM：连续轮询 CIM 在受限环境里会被打断，
+        # 反而让后面的删目录跑不到。
+        Start-Sleep -Seconds 1
+        $left = @(Get-KeepaliveProcesses)
+        if ($left.Count -eq 0) {
+            Write-Host "已让守护自行退出：$($procs.Count) 个"
+            Start-Sleep -Milliseconds 300      # 等文件句柄释放
+        } else {
+            # 兜底：标记文件可能因权限写不进去（例如装在只读目录），才强制结束
+            Write-Host "守护未自行退出，强制结束 $($left.Count) 个"
+            foreach ($p in $left) {
+                try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+            }
+            Start-Sleep -Milliseconds 600
+        }
+    } else {
+        Write-Host '守护进程：未在运行'
+    }
+
+    # 2) 删登录自启
     if (Test-Path -LiteralPath $StartupCmd) {
-        Remove-Item -LiteralPath $StartupCmd -Force
-        Write-Host "已删除登录自启：$StartupCmd"
+        Remove-Item -LiteralPath $StartupCmd -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $StartupCmd) {
+            Write-Host "[WARN] 启动项删除失败：$StartupCmd（请手动删除）"
+        } else {
+            Write-Host "已删除登录自启：$StartupCmd"
+        }
     }
+
+    # 3) 删安装目录，带重试。
+    #    重试要够长：刚被 Stop 的进程句柄释放有延迟，而 hid.dll / 日志还可能
+    #    正被安全软件扫描。真机实测 6x300ms(1.8s) 不够，会留下 hid.dll 与日志。
     if (Test-Path -LiteralPath $TargetRoot) {
-        Remove-Item -LiteralPath $TargetRoot -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "已删除安装目录：$TargetRoot"
+        $ok = $false
+        for ($i = 0; $i -lt 15 -and -not $ok; ++$i) {
+            Remove-Item -LiteralPath $TargetRoot -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $TargetRoot)) { $ok = $true }
+            else { Start-Sleep -Milliseconds 400 }
+        }
+        if ($ok) {
+            Write-Host "已删除安装目录：$TargetRoot"
+        } else {
+            Write-Host "[WARN] 安装目录未完全删除：$TargetRoot"
+            Get-ChildItem -LiteralPath $TargetRoot -ErrorAction SilentlyContinue |
+                ForEach-Object { Write-Host "       残留：$($_.Name)" }
+            Write-Host '       通常是被安全软件扫描占用，过几秒再运行一次 -Uninstall 即可。'
+        }
     }
+
+    Write-Host ''
     Write-Host '卸载完成。游戏目录里的 hid.dll 未动（需要的话手动删除）。'
-    Write-Host '注意：已在运行的守护会继续到进程结束；重启后不再自启。'
+    Write-Host '本窗口会自行关闭，之后即可删除 keepalive.cmd / keepalive.ps1 所在文件夹。'
 }
 
 # ---------------------------------------------------------------- 分发
