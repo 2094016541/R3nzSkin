@@ -273,14 +273,21 @@ function Start-Install {
 # Windows PowerShell 5.1 的 Process 对象**没有 CommandLine 属性**（那是 PS7 才加的），
 # 取到的是 $null，`-like` 判断恒为假 —— 结果是卸载时一个进程都停不掉，
 # 而守护仍然占着安装目录里的 keepalive.ps1，"删安装目录"于是静默失败。
-# 改用 CIM 读真实命令行。排除自身 $PID，否则 -Uninstall 会把自己杀掉。
+# 改用 CIM 读真实命令行。
+#
+# 【必须强制转 int 再比 $PID】
+# CIM 的 ProcessId 是 UInt32，$PID 是 Int32。直接 `-ne` 在部分情形下不会判等，
+# 结果把自己也算成守护进程 —— -Uninstall 于是先把自己杀掉，
+# 命令以 exit -1 中断，后面的删目录一步根本执行不到。
+# 真机现象：-Status 显示"2 个"，其中一个就是它自己。
 function Get-KeepaliveProcesses {
     try {
+        $selfPid = [int]$PID
         return @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop |
             Where-Object {
                 $_.CommandLine -and
                 ($_.CommandLine -match 'keepalive\.ps1') -and
-                ($_.ProcessId -ne $PID)
+                ([int]$_.ProcessId -ne $selfPid)
             })
     } catch {
         return @()
@@ -314,31 +321,23 @@ function Show-Status {
 }
 
 function Invoke-Uninstall {
-    # 1) 先请守护**自己**退出。
+    # 1) 先请守护**自己**退出（写停止标记，守护 50ms 轮询一次）。
     #
-    #    为什么不直接 Stop-Process：强杀会连带打断调用方（keepalive.cmd）
-    #    的输出流，实测 -Uninstall 会以 exit -1 中断，删目录那一步根本跑不到。
-    #    写一个 stop.flag，守护在下一轮循环看到就自行 break。
+    #    【为什么不做强杀兜底】
+    #    Stop-Process 会连带打断调用方（keepalive.cmd）的输出流，实测让整个
+    #    -Uninstall 以 exit -1 中断 —— 后面的删启动项、删目录一步都跑不到，
+    #    比"删不干净"更糟。所以这里只请求、不强杀。
+    #    真机上还遇到过一次误判：守护已经写了 STOP 日志，但 1 秒后 CIM 仍
+    #    返回它的 PID（进程表未刷新），于是被判成"未退出"而触发强杀。
+    #
+    #    旧版守护不认这个标记，只会占着目录 —— 那种情况在删目录失败时
+    #    明确提示"重启后删除"，不用强杀把事情搞复杂。
     $procs = @(Get-KeepaliveProcesses)
     if ($procs.Count -gt 0) {
         $stopFlag = Join-Path $TargetRoot 'stop.flag'
         try { [IO.File]::WriteAllText($stopFlag, 'stop') } catch {}
-        # 守护每 <IntervalMs> 轮询一次 stop.flag，1 秒足够它看到并退出。
-        # 这里只等一次、只查一次 CIM：连续轮询 CIM 在受限环境里会被打断，
-        # 反而让后面的删目录跑不到。
-        Start-Sleep -Seconds 1
-        $left = @(Get-KeepaliveProcesses)
-        if ($left.Count -eq 0) {
-            Write-Host "已让守护自行退出：$($procs.Count) 个"
-            Start-Sleep -Milliseconds 300      # 等文件句柄释放
-        } else {
-            # 兜底：标记文件可能因权限写不进去（例如装在只读目录），才强制结束
-            Write-Host "守护未自行退出，强制结束 $($left.Count) 个"
-            foreach ($p in $left) {
-                try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
-            }
-            Start-Sleep -Milliseconds 600
-        }
+        Write-Host "已请求 $($procs.Count) 个守护进程退出（等待 2 秒）..."
+        Start-Sleep -Seconds 2
     } else {
         Write-Host '守护进程：未在运行'
     }
@@ -369,7 +368,9 @@ function Invoke-Uninstall {
             Write-Host "[WARN] 安装目录未完全删除：$TargetRoot"
             Get-ChildItem -LiteralPath $TargetRoot -ErrorAction SilentlyContinue |
                 ForEach-Object { Write-Host "       残留：$($_.Name)" }
-            Write-Host '       通常是被安全软件扫描占用，过几秒再运行一次 -Uninstall 即可。'
+            Write-Host '       原因通常有两个：'
+            Write-Host '         · 安全软件正在扫描这些文件 —— 过几秒再运行一次 -Uninstall'
+            Write-Host '         · 守护进程是旧版本、不响应停止请求 —— 重启电脑后删除该目录'
         }
     }
 
