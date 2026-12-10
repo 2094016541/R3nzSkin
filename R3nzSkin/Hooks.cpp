@@ -1441,7 +1441,7 @@ void Hooks::init() noexcept
 		}
 
 		const auto my_team{ player ? player->get_team() : 100 };
-		for (auto i{ 0u }; haveHeroes && i < heroes->length; ++i) {
+		for (std::int32_t i{ 0 }; haveHeroes && i < heroes->length; ++i) {
 			const auto hero{ heroes->list[i] };
 			if (!hero || hero == player)
 				continue;
@@ -1474,7 +1474,7 @@ void Hooks::init() noexcept
 
 	// 第二段：保持 stack 与 base_skin 一致（变形英雄的第二次形态）。
 	// 【2026-12-05】加 haveHeroes 守卫：heroList 缺失时这一段无意义且会崩。
-	for (auto i{ 0u }; haveHeroes && i < heroes->length; ++i) {
+	for (std::int32_t i{ 0 }; haveHeroes && i < heroes->length; ++i) {
 		const auto hero{ heroes->list[i] };
 		if (!hero)
 			continue;
@@ -1582,8 +1582,14 @@ void Hooks::uninstall() noexcept
 		swap_chain_vmt->unhook();
 
 	// window 在 init_imgui 之前也可能为空（未找到窗口时）。
+	//
+	// 【2026-12-10 修复】这里原本是 SetWindowLongW（32 位参数），而安装时
+	// 用的是 SetWindowLongPtr（580 行）。两者不配对：64 位进程里把 WndProc
+	// 地址传进 LONG 参数会被截断，uninstall() 之后窗口过程恢复成一段垃圾
+	// 地址，游戏下次收到窗口消息就会跳过去 —— 表现是按"强制关闭"后崩游戏。
+	// 这也是构建里 C4244「从 LONG_PTR 转换到 LONG」的出处。
 	if (cheatManager.memory->window && originalWndProc)
-		::SetWindowLongW(cheatManager.memory->window, GWLP_WNDPROC,
+		::SetWindowLongPtrW(cheatManager.memory->window, GWLP_WNDPROC,
 			reinterpret_cast<LONG_PTR>(originalWndProc));
 
 	cheatManager.cheatState = false;
