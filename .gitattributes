@@ -16,3 +16,7 @@
 # above does not cover it, git stores it as LF, and every clone gets a .cmd
 # with LF endings -- which breaks `goto`/labels and violates docs/26 7.4.
 *.cmd -text
+
+# Resource script: rc.exe reads this as OEM bytes; keep CRLF intact
+# (same reason as *.bat / *.cmd above).
+*.rc -text
