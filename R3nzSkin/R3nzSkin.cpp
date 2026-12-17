@@ -530,6 +530,41 @@ extern "C" __declspec(dllexport) void __cdecl R3nzSkinStartWorker()
 		return;
 	}
 
+	// 【2026-12-17 闪退修复】跨模块实例去重。
+	//
+	// issue #2（国服闪退）现场：同一个 pid 里出现兄弟 2 个 DllAttach
+	// （tid 30592 与 27520，间隔 4 秒），而且**没有**上面那条
+	// "StartWorker dedup" 日志 —— 说明不是同一实例的 CAS 失效，而是
+	// hid.dll 在进程里被加载了**两个模块实例**（两个路径/两份副本），
+	// 每个实例各有自己的一份 g_worker_started，各自都通过了 CAS。
+	//
+	// 两个 worker 同时做 config / VMT 钩子 / D3D11 设备 / ImGui ——
+	// 上面 519 行注释早写过这种后果："直接导致崩溃或界面重影"。
+	//
+	// 用按 PID 命名的互斥体拦住：同进程的两个实例必然撞同一个名字；
+	// 不同进程 PID 不同，互不干扰（固定名字会挡住多开，不能用）。
+	{
+		wchar_t name[64]{};
+		const wchar_t* pre{ L"Local\\R3nzSkin.Worker." };
+		int p{ 0 };
+		while (pre[p]) { name[p] = pre[p]; ++p; }
+		DWORD pid{ ::GetCurrentProcessId() };
+		wchar_t digits[12]{};
+		int q{ 0 };
+		do { digits[q++] = static_cast<wchar_t>(L'0' + (pid % 10)); pid /= 10; } while (pid);
+		while (q > 0) name[p++] = digits[--q];
+		name[p] = 0;
+
+		// bInitialOwner=TRUE：谁先建谁拥有；后到者拿到 ERROR_ALREADY_EXISTS
+		const HANDLE mtx{ ::CreateMutexW(nullptr, TRUE, name) };
+		if (mtx && ::GetLastError() == ERROR_ALREADY_EXISTS) {
+			r3nz_hb::log("StartWorker dedup: another hid.dll instance owns the worker");
+			// 故意不 CloseHandle：保证第一个实例存活期间后续实例也拿不到
+			return;
+		}
+		// 成功则也不 Close / 不 Release —— 持有到进程退出，自动回收
+	}
+
 	const HANDLE th = ::CreateThread(
 		nullptr, 0u,
 		reinterpret_cast<LPTHREAD_START_ROUTINE>(DllAttach),
