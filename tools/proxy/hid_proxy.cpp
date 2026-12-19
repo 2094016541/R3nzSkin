@@ -473,6 +473,33 @@ __declspec(safebuffers) BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPV
 		g_self_module = hModule;
 		::DisableThreadLibraryCalls(hModule);
 
+		// 【2026-12-19 根因修复】永久钉住本模块，禁止宿主 FreeLibrary 卸载它。
+		//
+		// 现场证据（issue #2 chrafrisk，v1.3.2）：
+		//   %TEMP%\r3nz_proxy_attach_30072.log:
+		//     13:38:04.847  DllMain PROCESS_ATTACH  hid.dll proxy reached
+		//     13:38:04.854  payload_thread enter
+		//     ...
+		//     13:38:05.193  DllMain PROCESS_DETACH (FreeLibrary)   ← 仅 346ms 后
+		// 宿主（游戏/安全模块）用 LoadLibrary 探测/枚举我们的 hid.dll 后会调用
+		// FreeLibrary。此时 payload_thread 和 DllAttach 线程仍然存活；模块被
+		// 解除映射后，线程醒来返回到已释放的代码页（该 VA 随后常被 ace-trace.dll
+		// 等模块复用），表现为 c0000005 崩在别的模块里：
+		//   v1.3.0 -> HID.DLL + 0x6219a；v1.3.1/1.3.2 -> ace-trace.dll + 0xf219a
+		// 也会造成"同进程重复 DllAttach / 另一个实例占用 worker"的假象。
+		//
+		// GET_MODULE_HANDLE_EX_FLAG_PIN 是微软文档指定的 DllMain 内固定自身做法：
+		// 之后 LoadLibrary 仍正常返回，但 FreeLibrary 只会减引用计数，模块及其
+		// 线程直到进程退出才释放。后续再次 LoadLibrary 同一路径会得到同一个模块
+		// 实例（DllMain 不再重入），因此也不会再起第二个 worker。
+		HMODULE hPinned = nullptr;
+		const BOOL pinned = ::GetModuleHandleExW(
+			GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+			reinterpret_cast<LPCWSTR>(&start_payload_thread),
+			&hPinned);
+		hb(pinned ? "DllMain PROCESS_ATTACH  pinned OK"
+		          : "DllMain PROCESS_ATTACH  PIN FAILED");
+
 		// 第一件事：证明我们进来了。这是整个方案唯一的判据。
 		hb("DllMain PROCESS_ATTACH  hid.dll proxy reached");
 		signal_event(L"R3nzProxyAttach");
@@ -493,7 +520,12 @@ __declspec(safebuffers) BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPV
 		// 退出时安排自清理。必须在这里（而不是 DETACH 之后）——
 		// DETACH 返回后本 DLL 的代码段可能已被解除映射，无法再执行。
 		schedule_self_cleanup();
-		if (g_real) { ::FreeLibrary(g_real); g_real = nullptr; }
+		// DllMain 内不调用 FreeLibrary：进程终止阶段做加载器操作有死锁/崩溃风险；
+		// 模块已被 PIN，FreeLibrary 分支（reserved == nullptr）正常不会再出现。
+		if (reserved == nullptr && g_real) {
+			::FreeLibrary(g_real);
+			g_real = nullptr;
+		}
 	}
 	return TRUE;
 }

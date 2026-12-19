@@ -233,8 +233,6 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 		}
 	}
 
-	r3nz_hb::log("DllAttach before Search(true)");
-
 	// ========================================================================
 	// 【2026-12-05 第二次修正】挂钩安装必须等游戏渲染器**初始化完成**
 	//
@@ -303,6 +301,9 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 
 	// 现在再做特征码扫描。Search 内部已有整体预算（kBudgetMs），
 	// 保证最坏情况也会返回，不会再把线程永久卡住。
+	// 【2026-12-19】这行日志原先打在 config/等窗口/hooks 之前，容易让人误以为
+	// 卡在 Search(true)；移到真正调用 Search(true) 的前一行（见 docs/44）。
+	r3nz_hb::log("DllAttach before Search(true)");
 	cheatManager.memory->Search(true);
 	r3nz_hb::log("DllAttach after Search(true)");
 
