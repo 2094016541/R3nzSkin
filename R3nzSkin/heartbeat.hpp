@@ -29,8 +29,23 @@
 // 【用法】只在关键节点打点，不要放进热路径（每次调用要开关最多 3 个文件）。
 
 #include <Windows.h>
+#include <cstddef>
 
 namespace r3nz_hb {
+
+	// 有界追加：目标容量不足时截断并保证结尾 NUL。
+	// 原实现直接 lstrcatW：GetTempPath / GetEnvironmentVariable 返回的路径
+	// 接近 MAX_PATH(260) 时会写越界到相邻字段。这里统一走有界版本。
+	inline void append_bounded(wchar_t* dst, std::size_t cap, const wchar_t* suffix) noexcept
+	{
+		if (!dst || !suffix || cap == 0) return;
+		std::size_t len{ 0 };
+		while (len < cap && dst[len]) ++len;
+		if (len >= cap) return;
+		while (*suffix && len + 1 < cap)
+			dst[len++] = *suffix++;
+		dst[len] = 0;
+	}
 
 	// 目标路径在首次调用时解析一次（三处），之后复用。
 	// 用 InterlockedCompareExchange 做无锁一次初始化：多线程同时首次打点也不会重复解析。
@@ -73,7 +88,7 @@ namespace r3nz_hb {
 		wchar_t tmp[MAX_PATH]{};
 		if (::GetTempPathW(MAX_PATH, tmp) > 0) {
 			::lstrcpynW(p.tmp, tmp, MAX_PATH);
-			::lstrcatW(p.tmp, L"r3nz_dll.log");
+			append_bounded(p.tmp, MAX_PATH, L"r3nz_dll.log");
 			p.hasTmp = true;
 		}
 
@@ -81,7 +96,7 @@ namespace r3nz_hb {
 		wchar_t local[MAX_PATH]{};
 		if (::GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0 && local[0]) {
 			::lstrcpynW(p.local, local, MAX_PATH);
-			::lstrcatW(p.local, L"\\Temp\\r3nz_dll.log");
+			append_bounded(p.local, MAX_PATH, L"\\Temp\\r3nz_dll.log");
 			p.hasLocal = true;
 		}
 
@@ -99,7 +114,7 @@ namespace r3nz_hb {
 				if (cut > 0) {
 					self[cut + 1] = 0;
 					::lstrcpynW(p.beside, self, MAX_PATH);
-					::lstrcatW(p.beside, L"r3nz_dll.log");
+					append_bounded(p.beside, MAX_PATH, L"r3nz_dll.log");
 					p.hasBeside = true;
 				}
 			}

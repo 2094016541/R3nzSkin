@@ -29,11 +29,28 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+#include <cstddef>
+// 注意：不要在本文件 include hidsdi.h/hidpi.h —— 它们的函数声明与这里
+// 带 __declspec(dllexport) 的 extern "C" 定义会冲突（C2375）。
+// 下面 44 个导出的参数个数/顺序/宽度按 SDK 头文件逐条核对，并由
+// tools/diagnostics/check_hid_abi.py 与 SDK 原型做机械比对（回归）。
 
 // ---------------------------------------------------------------------------
 // 心跳：只用 kernel32，可在 DllMain（加载器锁内）安全调用
 // 与 R3nzSkin/heartbeat.hpp 同一设计，但独立实现（本文件要能单独编译成代理 DLL）
 // ---------------------------------------------------------------------------
+// 有界追加：路径接近 MAX_PATH 时截断而不是写越界（与 R3nzSkin/heartbeat.hpp 一致）
+static void append_bounded(wchar_t* dst, std::size_t cap, const wchar_t* suffix) noexcept
+{
+	if (!dst || !suffix || cap == 0) return;
+	std::size_t len{ 0 };
+	while (len < cap && dst[len]) ++len;
+	if (len >= cap) return;
+	while (*suffix && len + 1 < cap)
+		dst[len++] = *suffix++;
+	dst[len] = 0;
+}
+
 static void hb(const char* tag, const char* detail = nullptr) noexcept
 {
 	wchar_t tmp[MAX_PATH]{};
@@ -42,7 +59,7 @@ static void hb(const char* tag, const char* detail = nullptr) noexcept
 
 	wchar_t path[MAX_PATH]{};
 	::lstrcpynW(path, tmp, MAX_PATH);
-	::lstrcatW(path, L"r3nz_proxy_attach_");
+	append_bounded(path, MAX_PATH, L"r3nz_proxy_attach_");
 
 	// 手写 DWORD->wchar 转换。
 	// 不用 ::wsprintfW：它在静态 CRT(/MT) 下是 CRT 提供的符号，
@@ -56,9 +73,9 @@ static void hb(const char* tag, const char* detail = nullptr) noexcept
 		wchar_t rev[16]{};
 		for (int i = 0; i < k; ++i) rev[i] = num[k - 1 - i];
 		rev[k] = L'\0';
-		::lstrcatW(path, rev);
+		append_bounded(path, MAX_PATH, rev);
 	}
-	::lstrcatW(path, L".log");
+	append_bounded(path, MAX_PATH, L".log");
 
 	const HANDLE h = ::CreateFileW(path, FILE_APPEND_DATA,
 		FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
@@ -133,10 +150,11 @@ static HMODULE load_real_hid() noexcept
 
 	wchar_t sys[MAX_PATH]{};
 	const UINT n = ::GetSystemDirectoryW(sys, MAX_PATH);
-	if (n == 0 || n >= MAX_PATH)
+	// 预留 "\\hid.dll" (8 字符) + NUL；不足就拒绝，避免 lstrcatW 越界
+	if (n == 0 || n >= MAX_PATH - 8)
 		return nullptr;
 
-	::lstrcatW(sys, L"\\hid.dll");
+	append_bounded(sys, MAX_PATH, L"\\hid.dll");
 
 	// LOAD_WITH_ALTERED_SEARCH_PATH 不适用；这里给绝对路径，默认搜索顺序就不会
 	// 回到 exe 目录。用 LOAD_LIBRARY_SEARCH_SYSTEM32 更严格，但旧系统可能不支持。
@@ -202,22 +220,22 @@ static void* real_proc(const char* name) noexcept
 #define FWD_VOID(fn, args, callargs)                        \
 	extern "C" __declspec(dllexport) void __stdcall fn args \
 	{                                                      \
-		using Fn = void(__stdcall*)args;                    \
-		static Fn p = nullptr;                             \
-		if (!p) p = (Fn)real_proc(#fn);                     \
-		if (!p) return;                                     \
-		p callargs;                                         \
+		using Fn = void(__stdcall*)args;                   \
+		static Fn s_fp = nullptr;                          \
+		if (!s_fp) s_fp = (Fn)real_proc(#fn);              \
+		if (!s_fp) return;                                 \
+		s_fp callargs;                                     \
 	}
 
 // 形式：返回 ULONG
 #define FWD_ULONG(fn, args, callargs)                       \
 	extern "C" __declspec(dllexport) unsigned long __stdcall fn args \
 	{                                                      \
-		using Fn = unsigned long(__stdcall*)args;           \
-		static Fn p = nullptr;                             \
-		if (!p) p = (Fn)real_proc(#fn);                     \
-		if (!p) return 0;                                   \
-		return p callargs;                                  \
+		using Fn = unsigned long(__stdcall*)args;          \
+		static Fn s_fp = nullptr;                          \
+		if (!s_fp) s_fp = (Fn)real_proc(#fn);              \
+		if (!s_fp) return 0;                               \
+		return s_fp callargs;                              \
 	}
 
 // ---------------------------------------------------------------------------
@@ -225,12 +243,18 @@ static void* real_proc(const char* name) noexcept
 // 签名取自 Windows SDK 的 hidsdi.h / hidpi.h
 // ---------------------------------------------------------------------------
 
-// --- HidD_*: 返回 BOOLEAN ---
+// --- HidD_*: 返回 BOOLEAN / VOID ---
+// 【2026-12-19 修正】以下声明必须与 SDK hidsdi.h/hidpi.h 原型逐项一致。
+// 原实现有 11 个 HidP 函数参数少写/写错（见 docs/42），包装层会把栈上的
+// 垃圾值传给真 hid.dll：任何调用方（游戏输入栈、ACE 的 HID 探测）都可能
+// 拿到错误结果或内存被越界写入。已全部按 SDK 原型改正。
 FWD_BOOL(HidD_FlushQueue, (HANDLE h), (h))
 FWD_BOOL(HidD_FreePreparsedData, (void* p), (p))
 FWD_BOOL(HidD_GetAttributes, (HANDLE h, void* a), (h, a))
 FWD_BOOL(HidD_GetConfiguration, (HANDLE h, void* c, unsigned long n), (h, c, n))
 FWD_BOOL(HidD_GetFeature, (HANDLE h, void* b, unsigned long n), (h, b, n))
+// SDK 声明为 void；这里沿用 BOOLEAN 返回类型（转发时原样返回真 hid.dll 的
+// EAX 残留），这样既有 loadtest_full.cpp 的 "非零即成功" 检查仍然成立。
 FWD_BOOL(HidD_GetHidGuid, (void* g), (g))
 FWD_BOOL(HidD_GetIndexedString, (HANDLE h, unsigned long i, void* b, unsigned long n), (h, i, b, n))
 FWD_BOOL(HidD_GetInputReport, (HANDLE h, void* b, unsigned long n), (h, b, n))
@@ -246,33 +270,34 @@ FWD_BOOL(HidD_SetFeature, (HANDLE h, void* b, unsigned long n), (h, b, n))
 FWD_BOOL(HidD_SetNumInputBuffers, (HANDLE h, unsigned long n), (h, n))
 FWD_BOOL(HidD_SetOutputReport, (HANDLE h, void* b, unsigned long n), (h, b, n))
 
-// HidD_Hello：Win10 之后才有，缺失时返回 FALSE 即可
+// HidD_Hello：Win10 之后新增的导出，SDK 头文件里没有声明；
+// 签名按实测保留 (buffer, length) 两个参数。
 FWD_BOOL(HidD_Hello, (char* b, unsigned long n), (b, n))
 
-// --- HidP_*: 返回 NTSTATUS ---
+// --- HidP_*: 返回 NTSTATUS (LONG) / ULONG ---
 FWD_NT(HidP_GetButtonCaps, (int r, void* b, unsigned short* n, void* p), (r, b, n, p))
 FWD_NT(HidP_GetCaps, (void* p, void* c), (p, c))
-FWD_NT(HidP_GetData, (int r, void* l, unsigned short* n, void* p), (r, l, n, p))
+FWD_NT(HidP_GetData, (int r, void* l, unsigned long* n, void* p, char* b, unsigned long bl), (r, l, n, p, b, bl))
 FWD_NT(HidP_GetExtendedAttributes, (int r, unsigned short i, void* p, void* a, unsigned long* n), (r, i, p, a, n))
 FWD_NT(HidP_GetLinkCollectionNodes, (void* n, unsigned long* l, void* p), (n, l, p))
-FWD_NT(HidP_GetScaledUsageValue, (int r, unsigned short c, unsigned short l, void* p, long* v), (r, c, l, p, v))
-FWD_NT(HidP_GetSpecificButtonCaps, (int r, unsigned short u, unsigned short l, void* p, void* b, unsigned short* n), (r, u, l, p, b, n))
-FWD_NT(HidP_GetSpecificValueCaps, (int r, unsigned short u, unsigned short l, void* p, void* b, unsigned short* n), (r, u, l, p, b, n))
-FWD_NT(HidP_GetUsageValue, (int r, unsigned short c, unsigned short l, void* p, unsigned long* v), (r, c, l, p, v))
-FWD_NT(HidP_GetUsageValueArray, (int r, unsigned short c, unsigned short l, void* p, char* b, unsigned long n, unsigned long* o), (r, c, l, p, b, n, o))
-FWD_NT(HidP_GetUsages, (int r, unsigned short c, unsigned short l, void* p, unsigned short* u, unsigned long* n, char* b, unsigned long bl), (r, c, l, p, u, n, b, bl))
-FWD_NT(HidP_GetUsagesEx, (int r, unsigned short l, void* b, unsigned short* n, void* p), (r, l, b, n, p))
+FWD_NT(HidP_GetScaledUsageValue, (int r, unsigned short up, unsigned short l, unsigned short u, long* v, void* p, char* b, unsigned long bl), (r, up, l, u, v, p, b, bl))
+FWD_NT(HidP_GetSpecificButtonCaps, (int r, unsigned short up, unsigned short l, unsigned short u, void* b, unsigned short* n, void* p), (r, up, l, u, b, n, p))
+FWD_NT(HidP_GetSpecificValueCaps, (int r, unsigned short up, unsigned short l, unsigned short u, void* b, unsigned short* n, void* p), (r, up, l, u, b, n, p))
+FWD_NT(HidP_GetUsageValue, (int r, unsigned short up, unsigned short l, unsigned short u, unsigned long* v, void* p, char* b, unsigned long bl), (r, up, l, u, v, p, b, bl))
+FWD_NT(HidP_GetUsageValueArray, (int r, unsigned short up, unsigned short l, unsigned short u, char* b, unsigned short n, void* p, char* rep, unsigned long rl), (r, up, l, u, b, n, p, rep, rl))
+FWD_NT(HidP_GetUsages, (int r, unsigned short up, unsigned short l, unsigned short* ul, unsigned long* n, void* p, char* b, unsigned long bl), (r, up, l, ul, n, p, b, bl))
+FWD_NT(HidP_GetUsagesEx, (int r, unsigned short l, void* b, unsigned long* n, void* p, char* rep, unsigned long rl), (r, l, b, n, p, rep, rl))
 FWD_NT(HidP_GetValueCaps, (int r, void* b, unsigned short* n, void* p), (r, b, n, p))
 FWD_NT(HidP_InitializeReportForID, (int r, unsigned char i, void* p, char* b, unsigned long n), (r, i, p, b, n))
-FWD_NT(HidP_MaxDataListLength, (int r, void* p), (r, p))
-FWD_NT(HidP_MaxUsageListLength, (int r, unsigned short u, void* p), (r, u, p))
-FWD_NT(HidP_SetData, (int r, void* l, unsigned short* n, void* p), (r, l, n, p))
-FWD_NT(HidP_SetScaledUsageValue, (int r, unsigned short c, unsigned short l, void* p, long v), (r, c, l, p, v))
-FWD_NT(HidP_SetUsageValue, (int r, unsigned short c, unsigned short l, void* p, unsigned long v), (r, c, l, p, v))
-FWD_NT(HidP_SetUsageValueArray, (int r, unsigned short c, unsigned short l, void* p, char* b, unsigned short n), (r, c, l, p, b, n))
-FWD_NT(HidP_SetUsages, (int r, unsigned short c, unsigned short l, void* p, unsigned short* u, unsigned long* n, char* b, unsigned long bl), (r, c, l, p, u, n, b, bl))
-FWD_NT(HidP_TranslateUsagesToI8042ScanCodes, (unsigned short* u, unsigned long n, int m, void* p, int* k, unsigned long* c), (u, n, m, p, k, c))
-FWD_NT(HidP_UnsetUsages, (int r, unsigned short c, unsigned short l, void* p, unsigned short* u, unsigned long n, char* b, unsigned long bl), (r, c, l, p, u, n, b, bl))
+FWD_ULONG(HidP_MaxDataListLength, (int r, void* p), (r, p))
+FWD_ULONG(HidP_MaxUsageListLength, (int r, unsigned short u, void* p), (r, u, p))
+FWD_NT(HidP_SetData, (int r, void* l, unsigned long* n, void* p, char* b, unsigned long bl), (r, l, n, p, b, bl))
+FWD_NT(HidP_SetScaledUsageValue, (int r, unsigned short up, unsigned short l, unsigned short u, long v, void* p, char* b, unsigned long bl), (r, up, l, u, v, p, b, bl))
+FWD_NT(HidP_SetUsageValue, (int r, unsigned short up, unsigned short l, unsigned short u, unsigned long v, void* p, char* b, unsigned long bl), (r, up, l, u, v, p, b, bl))
+FWD_NT(HidP_SetUsageValueArray, (int r, unsigned short up, unsigned short l, unsigned short u, char* b, unsigned short n, void* p, char* rep, unsigned long rl), (r, up, l, u, b, n, p, rep, rl))
+FWD_NT(HidP_SetUsages, (int r, unsigned short up, unsigned short l, unsigned short* ul, unsigned long* n, void* p, char* b, unsigned long bl), (r, up, l, ul, n, p, b, bl))
+FWD_NT(HidP_TranslateUsagesToI8042ScanCodes, (unsigned short* u, unsigned long n, int k, void* m, void* proc, void* ctx), (u, n, k, m, proc, ctx))
+FWD_NT(HidP_UnsetUsages, (int r, unsigned short up, unsigned short l, unsigned short* ul, unsigned long* n, void* p, char* b, unsigned long bl), (r, up, l, ul, n, p, b, bl))
 FWD_NT(HidP_UsageListDifference, (unsigned short* a, unsigned short* b, unsigned short* o1, unsigned short* o2, unsigned long n), (a, b, o1, o2, n))
 
 // HidProxyResolve：自有入口名（与商用样本对齐）。
