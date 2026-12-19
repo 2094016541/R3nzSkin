@@ -75,13 +75,18 @@ function Find-GameDir {
     # 包含 WeGame 的两种常见布局：
     #   新: D:\Game\weGameApps\英雄联盟\Game
     #   旧: D:\WeGameApps\rail_apps\英雄联盟(N)\Game
+    # 机器上装了多份游戏时不能取"最先扫到的那份"（可能早已不用），
+    # 收集全部候选后按 exe 修改时间取最新的一份。
+    $cands = @()
     foreach ($r in @('D:\Game','D:\WeGameApps','C:\WeGameApps','E:\WeGameApps','F:\WeGameApps','C:\Program Files','D:\Program Files','E:\Game','F:\Game','C:\Game')) {
         if (Test-Path -LiteralPath $r) {
-            $hit = Get-ChildItem -LiteralPath $r -Recurse -Filter 'League of Legends.exe' -ErrorAction SilentlyContinue -Depth 6 | Select-Object -First 1
-            if ($hit) { return $hit.DirectoryName }
+            $hit = Get-ChildItem -LiteralPath $r -Recurse -Filter 'League of Legends.exe' -ErrorAction SilentlyContinue -Depth 6
+            if ($hit) { $cands += $hit }
         }
     }
-    return ''
+    if ($cands.Count -eq 0) { return '' }
+    $best = $cands | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    return $best.DirectoryName
 }
 
 # 判断"这是我们的构建"：官方 System32\hid.dll 只有 ~37KB 且不含我们的导出名。
