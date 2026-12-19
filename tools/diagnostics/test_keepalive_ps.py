@@ -61,6 +61,26 @@ def stop(p):
         p.kill()
 
 
+def wait_watch_started(log, timeout=20.0):
+    """Wait until the watcher has actually written START to its log.
+
+    PowerShell cold start on a busy box can take 2-3 s; fixed sleeps make this
+    test flaky (it once measured 700 ms restores simply because the watcher
+    was still starting up).
+    """
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < timeout:
+        p = Path(log)
+        if p.exists():
+            try:
+                if "START " in p.read_text(encoding="utf-8", errors="replace"):
+                    return True
+            except OSError:
+                pass
+        time.sleep(0.05)
+    return False
+
+
 def wait_for(path, timeout=6.0):
     t0 = time.perf_counter()
     while time.perf_counter() - t0 < timeout:
@@ -117,9 +137,9 @@ def main():
         record("restored copy is byte-identical", sha(dst) == sha(bak))
 
     print("[2] -Watch rebuild latency")
-    log = work / "w.log"
+    log = work / "w1.log"
     p = spawn_watch(ps1, game, bak, log)
-    time.sleep(2.0)
+    record("watcher [2] started", wait_watch_started(log))
     lat = []
     for i in range(3):
         if not robust_unlink(dst):
@@ -140,8 +160,10 @@ def main():
     time.sleep(0.4)
     foreign = b"NOT-OUR-DLL" * 300
     dst.write_bytes(foreign)
-    p2 = spawn_watch(ps1, game, bak, log)
-    time.sleep(2.0)
+    log2 = work / "w2.log"
+    p2 = spawn_watch(ps1, game, bak, log2)
+    wait_watch_started(log2)
+    time.sleep(0.4)
     record("foreign file preserved", dst.read_bytes() == foreign,
            "%d bytes" % len(dst.read_bytes()))
     stop(p2)
@@ -152,9 +174,16 @@ def main():
     new_build = bak.read_bytes() + b"\x00"
     dst.write_bytes(new_build)
     new_hash = hashlib.sha256(new_build).hexdigest().upper()
-    p3 = spawn_watch(ps1, game, bak, log)
-    time.sleep(2.5)
-    record("backup followed the upgrade", sha(bak) == new_hash,
+    log3 = work / "w3.log"
+    p3 = spawn_watch(ps1, game, bak, log3)
+    wait_watch_started(log3)
+    followed = False
+    for _ in range(200):
+        if sha(bak) == new_hash:
+            followed = True
+            break
+        time.sleep(0.05)
+    record("backup followed the upgrade", followed,
            "backup=%s new=%s" % (sha(bak)[:8], new_hash[:8]))
     if robust_unlink(dst):
         ms = wait_for(dst, 6.0)
@@ -163,6 +192,52 @@ def main():
         else:
             record("restored content is the new build", sha(dst) == new_hash, sha(dst)[:8])
     stop(p3)
+
+    print("[6] startup entry stays ASCII when game path has CJK; config carries it")
+    startup = work / "Startup"
+    startup.mkdir()
+    game_cn = work / "\u82f1\u96c4\u8054\u76df(26)" / "Game"
+    game_cn.mkdir(parents=True)
+    target_cn = work / "target_cn"
+    r = run_ps([ps1, "-Install", "-GameDir", game_cn, "-TargetRoot", target_cn,
+                "-StartupDir", startup, "-NoLaunch"])
+    record("install with CJK game dir exits 0", r.returncode == 0, "rc=%s" % r.returncode)
+    cmd_path = startup / "R3nzSkinKeepAlive.cmd"
+    cmd_bytes = cmd_path.read_bytes() if cmd_path.exists() else b""
+    ascii_ok = bool(cmd_bytes) and all(b < 128 for b in cmd_bytes) and b"?" * 4 not in cmd_bytes
+    record("startup cmd is pure ASCII", ascii_ok, "%d bytes" % len(cmd_bytes))
+    record("startup cmd uses -Config", b"-Config" in cmd_bytes)
+    cfg_path = target_cn / "watch.json"
+    cfg_ok = False
+    if cfg_path.exists():
+        import json
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_ok = (Path(cfg["GameDir"]) == game_cn)
+        except Exception:
+            cfg_ok = False
+    record("watch.json keeps CJK game dir intact", cfg_ok)
+    dst_cn = game_cn / "hid.dll"
+    record("hid.dll deployed into CJK game dir", dst_cn.exists())
+
+    print("[7] -Watch works through -Config (the startup entry path)")
+    log_cn = target_cn / "keepalive.log"
+    pcfg = subprocess.Popen(
+        PS + ["-WindowStyle", "Hidden", "-File", str(target_cn / "keepalive.ps1"),
+              "-Watch", "-Config", str(cfg_path)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    record("config watcher started", wait_watch_started(log_cn))
+    if robust_unlink(dst_cn):
+        ms = wait_for(dst_cn, 6.0)
+        if ms is None:
+            record("config-driven watcher restores file", False, "timeout")
+        else:
+            record("config-driven watcher restores file", sha(dst_cn) == sha(target_cn / "hid.dll"),
+                   "%.0f ms" % ms)
+    else:
+        record("config-driven watcher restores file", False, "harness blocked")
+    stop(pcfg)
 
     print("[5] -Status is read-only and does not crash")
     r = run_ps([ps1, "-Status", "-GameDir", game, "-TargetRoot", target])
