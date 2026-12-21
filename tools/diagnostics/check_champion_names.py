@@ -19,7 +19,7 @@ Ground truth: the game's per-champion asset WADs are named after the internal
 model name: Game/DATA/FINAL/Champions/<ModelName>.wad.client
 (e.g. FiddleSticks.wad.client). Data Dragon ids are identical for 172/173
 champions; the only mismatch found was Data Dragon "Fiddlesticks" vs game
-"FiddleSticks" (issue: 稻草人无法换肤, v1.3.5).
+"FiddleSticks" (issue: 稻草人无法换肤, v1.3.4).
 
 Usage:
   python tools/diagnostics/check_champion_names.py [--game-dir <Game dir>]
