@@ -605,8 +605,12 @@ namespace d3d_vtable {
 	//   · 只在用户确实选了皮肤（current_combo_skin_index > 0）时工作 ——
 	//     选了"默认"就不该有任何写入，否则用户回不到原皮。
 	//   · 偏移 / 玩家 / 模型名任一读不到就直接返回，不猜。
-	//   · 漂移要连续 2 次采样才处理：死亡与重生之间有过渡态，单帧采样会把
-	//     过渡态误判成重置而多发一次 update(true)。
+	//   · 【2026-12-21 issue #3】漂移必须**持续 kRespawnSettleMs 才处理**：
+	//     原来只等"连续 2 次采样"（≈100 ms）就立刻调 update(true)。真机反馈
+	//     （卡莎换肤 → 死亡 → 泉水重生）模型变成透明：重置回 0 之后约 100 ms
+	//     正是游戏自己的"重生重建角色外观"还在跑的时候，此时再调一次
+	//     update(true) 会把模型留在半成品状态（透明）。现在改成先等游戏的
+	//     重生流程落定，再下发皮肤 —— 代价只是重生后皮肤晚 ~1.5 s 回来。
 	//   · 同一目标最多每 500 ms 自愈一次；连续自愈超过 4 次说明"写完立刻
 	//     又被重置"，此时退避 10 秒并留一条日志，避免变成每 500 ms 一次的
 	//     写入抖动。
@@ -633,9 +637,14 @@ namespace d3d_vtable {
 		static ::DWORD lastCheck{ 0 };
 		static ::DWORD lastApply{ 0 };
 		static ::DWORD backoffUntil{ 0 };
-		static std::int32_t streak{ 0 };
+		static ::DWORD driftSince{ 0 };
 		static std::int32_t healRun{ 0 };
 		static std::int32_t healTotal{ 0 };
+
+		// 【2026-12-21 issue #3】drift 持续多久才动手。
+		// 100 ms（旧行为：2 次 50 ms 采样）会撞上游戏自己的重生重建窗口；
+		// 1.5 s 让重生流程先落定，再下发皮肤。这是"重生后模型透明"修复的核心。
+		constexpr ::DWORD kRespawnSettleMs{ 1500 };
 
 		const auto now{ ::GetTickCount() };
 
@@ -683,13 +692,24 @@ namespace d3d_vtable {
 			|| (frontSkin >= 0 && frontSkin != targetSkin) };
 
 		if (!drifted) {
-			// 目标状态稳定：清空连续计数，下次重生重新从 0 开始。
-			streak = 0;
+			// 目标状态稳定：清空计数，下次重生重新计时。
+			driftSince = 0;
 			healRun = 0;
 			return;
 		}
 
-		if (++streak < 2)
+		// 【2026-12-21 issue #3】等游戏自己的重生重建走完再下发。
+		//
+		// 旧逻辑：连续 2 次采样（≈100 ms）就立刻 change_skin()，也就是紧跟
+		// 在游戏把 base_skin.skin 重置回 0 之后约 100 ms 调 update(true)。
+		// 真机（卡莎，死亡→泉水重生）反馈此时模型会一直透明 —— 游戏自己的
+		// 重生重建流程还没结束，两次重建交叠，新模型停在半成品状态。
+		// 现在改成"漂移持续 ≥ kRespawnSettleMs 才动手"，多等这 1.5 s
+		// 只是让选中的皮肤晚一点回来，不会漏掉任何一次重生。
+		if (driftSince == 0)
+			driftSince = now;
+		const ::DWORD driftedMs{ now - driftSince };
+		if (driftedMs < kRespawnSettleMs)
 			return;
 
 		if (backoffUntil != 0 && static_cast<std::int32_t>(now - backoffUntil) < 0)
@@ -699,7 +719,7 @@ namespace d3d_vtable {
 			return;
 
 		lastApply = now;
-		streak = 0;
+		driftSince = 0;
 		++healRun;
 		++healTotal;
 
@@ -716,10 +736,12 @@ namespace d3d_vtable {
 
 		// 这条日志是"重置到底发生在哪一层"的证据：base=base_skin，
 		// front=stack 首元素。两者都会让外观回到默认皮肤，但修法不同。
+		// wait= 是这次漂移持续了多久才动手（应 ≥ 1500，见 kRespawnSettleMs）。
 		char detail[128]{};
-		wsprintfA(detail, "base=%ld front=%ld want=%ld n=%ld",
+		wsprintfA(detail, "base=%ld front=%ld want=%ld n=%ld wait=%lums",
 			static_cast<long>(baseSkin), static_cast<long>(frontSkin),
-			static_cast<long>(targetSkin), static_cast<long>(healTotal));
+			static_cast<long>(targetSkin), static_cast<long>(healTotal),
+			static_cast<unsigned long>(driftedMs));
 		r3nz_hb::log("reapply: drift healed", detail);
 
 		player->change_skin(values[idx].model_name, targetSkin);
