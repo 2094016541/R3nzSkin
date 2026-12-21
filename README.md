@@ -211,7 +211,7 @@ DLL 按顺序尝试三个位置，实际只写第一个能用的：
 
 | 现象 | 先查 |
 |---|---|
-| **不确定装的是哪一版** | `hid.dll` 右键属性 → 详细信息 → 文件版本；或看菜单底部（应显示 `v1.3.4`） |
+| **不确定装的是哪一版** | `hid.dll` 右键属性 → 详细信息 → 文件版本；或看菜单底部（应显示 `v1.3.5`） |
 | 进游戏无菜单 | 日志有无 `FIRST CALL`；`hid.dll` 是否还在、哈希是否与 release 一致 |
 | **玩一段时间后菜单没了 / 文件消失** | `Game\hid.dll` 不在客户端文件清单里，**启动游戏时的预检就会删它**（issue #1），不只是手动「修复」时才删。**不需要 Python**：右键 `tools\diagnostics\keepalive.cmd` 以管理员身份运行一次，之后删了会自动补回（实测 55–93ms）。开发机可用 `r3nz_keepalive.py --watch`（35–48ms）。机制见 `docs\38` |
 | 菜单出来但皮肤不变 | `render: calling init()`、是否选了默认皮肤 |
@@ -219,6 +219,7 @@ DLL 按顺序尝试三个位置，实际只写第一个能用的：
 | 皮肤选了没反应 | 是否选了「默认」；`change_skin: dispatch` 的 `layoutOk` 是否为 1 |
 | **死亡重生后皮肤回默认** | v1.1.0 已修；v1.3.4 起会等游戏重生流程落定（约 1.5 秒）再自动切回所选皮肤。若仍异常，看日志的 `reapply: drift healed`（带 `wait=`） |
 | **死亡重生后模型透明** | issue #3；v1.3.4 已修（自愈等 1.5 秒、不再与游戏重生重建交叠）。日志判据：`reapply: drift healed … wait=15xxms` |
+| **稻草人（费德提克）换肤无效** | v1.3.5 已修：游戏模型名是 `FiddleSticks`（大写 S）、表里曾写成 DDragon 的 `Fiddlesticks` → 查表/探针白名单都对不上。日志应出现 `stack probe: FOUND … model=FiddleSticks` |
 | **游戏更新后换肤失效** | 看 `stack probe:` 是 `verified known offset 0x3648`（偏移没变）还是 `verified by layout scan`（偏移变了但已自动找回）。两者都属正常；若出现 `scanned_full=1` 才是真问题 |
 | 游戏闪退 | `SEH caught` 系列、`SIG_GOLDREDIRECT` |
 | 日志找不到 | 三个候选路径（见 4.3） |

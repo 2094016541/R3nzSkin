@@ -28,6 +28,14 @@ import sys
 
 REPO = r"C:\Users\wang\Desktop\R3nzSkin"
 
+# LCU champion alias -> in-game model name (CharacterDataStack.base_skin.model).
+# LCU alias is the Data Dragon id; one champion differs from the game's internal
+# model name: Fiddlesticks -> FiddleSticks (see tools/datamine/gen_skin_table.py
+# GAME_MODEL_NAME and tools/diagnostics/check_champion_names.py).
+GAME_MODEL_NAME = {
+    "Fiddlesticks": "FiddleSticks",
+}
+
 
 def cstr(s):
     return (s or "").replace("\\", "\\\\").replace('"', '\\"')
@@ -62,6 +70,7 @@ def main(argv):
         cname = c.get("name") or ""
         if not alias:
             continue
+        alias = GAME_MODEL_NAME.get(alias, alias)
         for s in c.get("skins", []):
             sid = s.get("skin_id")
             if not isinstance(sid, int):
