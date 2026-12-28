@@ -74,7 +74,7 @@ if exist "%DST%" (
 )
 if exist "%BAK%" echo [info] leftover backup: "%BAK%"
 echo.
-echo heartbeat files (opt-in: set R3NZSKIN_DIAG_LOG=1 before launching the game):
+echo heartbeat files:
 dir /b "%TEMP%\r3nz_proxy_attach_*.log" 2>nul || echo   (none)
 exit /b 0
 
@@ -124,9 +124,7 @@ echo.
 echo NEXT STEPS:
 echo   1. start the game and enter a TRAINING GAME
 echo   2. play ~30 seconds so HID input paths are exercised
-echo   3. diagnostic logs are OFF by default. To get the proxy heartbeat,
-echo      set R3NZSKIN_DIAG_LOG=1 in the environment that launches the game,
-echo      then check the single location (no fallback):
+echo   3. open a terminal, run:
 echo        dir "%%TEMP%%\r3nz_proxy_attach_*.log"
 echo      file r3nz_proxy_attach_^<gamepid^>.log present  =  PROXY LOADED
 echo   4. close the game, then:  %~nx0 --recover

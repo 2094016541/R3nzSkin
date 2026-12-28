@@ -12,12 +12,6 @@
 #   .\collect_hb_log.ps1            # after the game run: print every log found
 #   .\collect_hb_log.ps1 -Key       # after the game run: print only verdict lines
 #
-# R1 (ban-risk research): diagnostic logs are OFF by default. New logs are
-# only written when R3NZSKIN_DIAG_LOG=1 is set in the environment of the game
-# process, and only to the single location GetTempPathW()\r3nz_dll.log (no
-# fallback to LOCALAPPDATA or the DLL/Game directory). This script still
-# scans the legacy locations so old logs remain readable.
-#
 # ASCII only on purpose (no BOM needed, safe under any console code page).
 
 [CmdletBinding()]

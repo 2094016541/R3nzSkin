@@ -10,8 +10,6 @@ REM    4. run the selftest (this loads hid.dll as a proxy)
 REM    5. wait, then check whether hid.dll is GONE
 REM
 REM  This never touches the real game directory.
-REM  R1: heartbeat logs are opt-in; this script sets R3NZSKIN_DIAG_LOG=1
-REM  only for the selftest process so the heartbeat tail below is shown.
 REM ============================================================
 
 setlocal
@@ -39,7 +37,6 @@ dir /b "%T%"
 
 echo.
 echo ===== running selftest (loads hid.dll) =====
-set "R3NZSKIN_DIAG_LOG=1"
 "%T%\proxy_selftest.exe" > "%OUT%\selfclean_selftest_out.txt" 2>&1
 echo selftest exit=%ERRORLEVEL%
 

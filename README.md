@@ -170,19 +170,6 @@ VERDICT: PASS - merged DLL loads and forwards correctly.
 
 ### 4.2 真机验证
 
-> **R1 起诊断日志默认关闭**：正常运行不写任何日志文件。要做下面的真机验证，
-> 先在**启动游戏的那个环境**里显式打开开关（只对本次进程生效）：
->
-> ```powershell
-> $env:R3NZSKIN_DIAG_LOG = "1"
-> # 然后从同一个终端启动游戏；验证完关掉终端或 Remove-Item Env:R3NZSKIN_DIAG_LOG
-> ```
->
-> 开关只接受精确值 `1`；不设或设成别的值都等同关闭。开启后只写一个位置
-> `%TEMP%`（按游戏进程的 `GetTempPathW`），写不进去就放弃，**不会**回退到
-> `%LOCALAPPDATA%\Temp` 或 `hid.dll` 所在目录。既有旧日志不会被删除，但新构建
-> 默认不会再追加。
-
 ```powershell
 # 重置日志基线（关键：否则旧对局日志会污染判读）
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\log_mark.ps1
@@ -194,24 +181,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\report_log
 
 ### 4.3 日志在哪
 
-默认（未设置 `R3NZSKIN_DIAG_LOG=1`）：**不写任何日志**，三类诊断文件都不产生、
-不追加：
+DLL 按顺序尝试三个位置，实际只写第一个能用的：
 
-| 文件 | 来源 | 默认 |
-|---|---|---|
-| `%TEMP%\r3nz_dll.log` | `R3nzSkin/heartbeat.hpp` 心跳/功能日志 | 静默 |
-| `%TEMP%\r3nz_sig.log` | `R3nzSkin/memory.cpp` 特征码扫描报告 | 静默 |
-| `%TEMP%\r3nz_proxy_attach_<pid>.log` | `tools/proxy/hid_proxy.cpp` 代理心跳 | 静默 |
+| 顺序 | 路径 |
+|---|---|
+| 1 | `%TEMP%\r3nz_dll.log` |
+| 2 | `%LOCALAPPDATA%\Temp\r3nz_dll.log` |
+| 3 | `<DLL 所在目录>\r3nz_dll.log` |
 
-显式设置 `R3NZSKIN_DIAG_LOG=1` 后，每个文件只写**一个**位置：
-`%TEMP%\<上面文件名>`（`%TEMP%` 指游戏进程的 `GetTempPathW()`）。
-写入失败即放弃，不回退到 `%LOCALAPPDATA%\Temp` 或 DLL/游戏目录。
-若游戏从被改过 `TEMP` 的终端拉起，日志会落进那个子目录——这是唯一落点。
-
-> 旧构建写下的 `%LOCALAPPDATA%\Temp\r3nz_*.log`、`<DLL 所在目录>\r3nz_dll.log`
-> 以及 `Documents\R3nzSkin\` 下的旧配置可能仍在磁盘上；它们不是开关，也不会
-> 让新构建恢复写盘。需要清理请手动删除。详细步骤见
-> `docs/26-用户维护手册.md`（或 `docs/分支-research-ban-risk-reduction-研究降低封号概率/` 下的操作说明）。
+> 若游戏从被改过 `TEMP` 的终端拉起，日志会落进那个子目录。
+> 按老路径找不到时，去 `%LOCALAPPDATA%\Temp` 找。
 
 ### 4.4 关键日志行
 
