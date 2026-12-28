@@ -157,20 +157,16 @@ R3nzSkin注入程序.exe -Uninstall
 
 ### 想确认 DLL 有没有被加载
 
-诊断日志默认关闭，正常游玩不会生成或追加任何日志文件。需要排查时，
-在**启动游戏的同一个终端**里显式打开开关，再启动游戏：
+日志位置（DLL 按顺序尝试，实际只写第一个能写的）：
 
-```powershell
-$env:R3NZSKIN_DIAG_LOG = "1"
-```
+| 顺序 | 路径 |
+|---|---|
+| 1 | `%TEMP%\r3nz_dll.log` |
+| 2 | `%LOCALAPPDATA%\Temp\r3nz_dll.log` |
+| 3 | `<hid.dll 所在目录>\r3nz_dll.log` |
 
-开关只接受精确值 `1`。开启后日志只写一个位置：
-`%TEMP%\r3nz_dll.log`（`%TEMP%` 指游戏进程的临时目录）。
-如果这个位置写不进去，DLL 会直接放弃写日志，不会改写到
-`%LOCALAPPDATA%\Temp`，也不会写进 `hid.dll` 所在目录。
-验证完关掉终端（或 `Remove-Item Env:R3NZSKIN_DIAG_LOG`）即恢复默认静默。
-
-磁盘上若还留有旧版本写下的 `r3nz_*.log`，它们只是历史文件，不影响开关。
+如果按 `%TEMP%` 找不到，去 `%LOCALAPPDATA%\Temp` 找。
+游戏若从被改过 `TEMP` 的环境启动，日志会落在那个子目录里。
 
 日志里几行值得看：
 
