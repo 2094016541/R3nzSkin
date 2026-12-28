@@ -928,21 +928,25 @@ static bool RunChild(const std::vector<std::wstring>& args, DWORD& exitCode, std
     HANDLE hNul = INVALID_HANDLE_VALUE;
     std::wstring outPath;
     if (outText) {
+        std::wstring cands[2];
         wchar_t tmp[MAX_PATH * 2]{};
         DWORD n = GetTempPathW(_countof(tmp), tmp);
-        if (n > 0 && n < _countof(tmp)) {
-            outPath = Join(std::wstring(tmp), L"r3nz_injector_last.log");
-            SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
-            hOut = CreateFileW(outPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        if (n > 0 && n < _countof(tmp)) cands[0] = Join(std::wstring(tmp), L"r3nz_injector_last.log");
+        cands[1] = Join(g_selfDir, L"r3nz_injector_last.log");
+        SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
+        for (int i = 0; i < 2 && hOut == INVALID_HANDLE_VALUE; ++i) {
+            if (cands[i].empty()) continue;
+            hOut = CreateFileW(cands[i].c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                 &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (hOut != INVALID_HANDLE_VALUE) {
-                hNul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-                si.dwFlags |= STARTF_USESTDHANDLES;
-                si.hStdOutput = hOut;
-                si.hStdError = hOut;
-                si.hStdInput = (hNul != INVALID_HANDLE_VALUE) ? hNul : nullptr;
-            }
+            if (hOut != INVALID_HANDLE_VALUE) outPath = cands[i];
+        }
+        if (hOut != INVALID_HANDLE_VALUE) {
+            hNul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            si.dwFlags |= STARTF_USESTDHANDLES;
+            si.hStdOutput = hOut;
+            si.hStdError = hOut;
+            si.hStdInput = (hNul != INVALID_HANDLE_VALUE) ? hNul : nullptr;
         }
     }
 
@@ -1187,21 +1191,61 @@ static int CmdInstall()
     bool deployOk = true;
     if (!FileExists(dst)) {
         const std::wstring tmpDeploy = Join(g_opt.gameDir, L"hid.r3nz.install.tmp");
+        auto copyRetry = [](const std::wstring& src, const std::wstring& to, DWORD& errOut) -> bool {
+            for (int i = 0; i < 6; ++i) {
+                if (CopyFileW(src.c_str(), to.c_str(), FALSE)) { errOut = 0; return true; }
+                errOut = GetLastError();
+                if (errOut != ERROR_SHARING_VIOLATION && errOut != ERROR_ACCESS_DENIED &&
+                    errOut != ERROR_LOCK_VIOLATION) break;
+                Sleep(150);
+            }
+            return false;
+        };
         DWORD ce = 0;
-        if (CopyFileW(instDll.c_str(), tmpDeploy.c_str(), FALSE)) {
-            if (!MoveFileExW(tmpDeploy.c_str(), dst.c_str(), 0)) ce = GetLastError();
-        } else {
-            ce = GetLastError();
+        bool ok = false;
+        for (int attempt = 0; attempt < 4 && !ok; ++attempt) {
+            DWORD te = 0;
+            if (copyRetry(instDll, tmpDeploy, te)) {
+                if (MoveFileExW(tmpDeploy.c_str(), dst.c_str(), 0)) { ok = true; break; }
+                ce = GetLastError();
+                DeleteFileW(tmpDeploy.c_str());
+                Sleep(150);
+            } else {
+                ce = te;
+            }
         }
-        if (ce != 0 || !FileExists(dst)) {
+        if (!ok && !FileExists(dst)) {
+            // 安全软件有时会拦截「临时文件 + 改名」或刚写入的备份文件：
+            // 退化为直接写入，先试备份副本，再试随包 hid.dll。
+            if (copyRetry(instDll, dst, ce)) ok = true;
+            else if (copyRetry(srcDll, dst, ce)) ok = true;
+        }
+        if (!ok && !FileExists(dst)) {
+            // 最后手段：通过系统自带 cmd.exe 复制（部分安全软件只拦截本进程写盘）。
+            std::wstring cmd = L"cmd.exe /d /c copy /y \"" + instDll + L"\" \"" + dst + L"\"";
+            STARTUPINFOW si2{};
+            si2.cb = sizeof(si2);
+            si2.dwFlags = STARTF_USESHOWWINDOW;
+            si2.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi2{};
+            std::vector<wchar_t> cb(cmd.begin(), cmd.end());
+            cb.push_back(0);
+            if (CreateProcessW(nullptr, cb.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                nullptr, nullptr, &si2, &pi2)) {
+                WaitForSingleObject(pi2.hProcess, 10000);
+                CloseHandle(pi2.hThread);
+                CloseHandle(pi2.hProcess);
+            }
+            if (FileExists(dst)) ok = true;
+        }
+        if (!ok || !FileExists(dst)) {
             DeleteFileW(tmpDeploy.c_str());
             if (ce == 0) ce = ERROR_ACCESS_DENIED;
-            if (!FileExists(dst)) {
-                OutLine(Format(L"[FAIL] 写入游戏目录 hid.dll 失败（错误 %lu：%s）：%s", (unsigned long)ce,
-                    ce == ERROR_ACCESS_DENIED ? L"拒绝访问，请关闭游戏/以管理员运行/检查安全软件" : L"写入失败",
-                    dst.c_str()));
-                deployOk = false;
-            }
+            OutLine(Format(L"[FAIL] 写入游戏目录 hid.dll 失败（错误 %lu：%s）：%s", (unsigned long)ce,
+                ce == ERROR_ACCESS_DENIED ? L"拒绝访问，可能被安全软件拦截或游戏正在运行" : L"写入失败",
+                dst.c_str()));
+            OutLine(L"       请关闭游戏，并将本程序与 hid.dll 加入杀毒软件白名单，或右键以管理员身份运行。");
+            deployOk = false;
         } else {
             OutLine(L"已放回：" + dst);
         }
@@ -1739,6 +1783,19 @@ static void DrawButton(HDC dc, const std::wstring& text, const RECT& r, int id, 
     DrawTextIn(dc, text, r, ui.fBold, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+static std::wstring CodeHint(DWORD code)
+{
+    switch (code) {
+    case 3:  return L"没找到游戏目录或目录无效";
+    case 6:  return L"无法写入安装目录（可能被安全软件拦截），请加白名单或以管理员身份运行";
+    case 8:  return L"写入安装目录失败（可能被安全软件拦截）";
+    case 9:  return L"写入配置文件失败";
+    case 10: return L"无法把 hid.dll 写入游戏目录（可能被占用或被安全软件拦截），请关闭游戏并加白名单/以管理员运行";
+    case 11: return L"后台守护启动失败（可能被安全软件拦截）";
+    default: return Format(L"退出码 %lu", (unsigned long)code);
+    }
+}
+
 static std::wstring FailLine(const std::wstring& t)
 {
     std::wstring lastAny, lastWarn, lastFail;
@@ -1793,7 +1850,7 @@ static void DoInstall()
         }
     } else {
         std::wstring detail = FailLine(out);
-        if (detail.empty()) detail = Format(L"退出码 %lu", (unsigned long)code);
+        if (detail.empty()) detail = CodeHint(code);
         SetMsg(L"安装未完成：" + detail, K_DANGER);
         if (!out.empty()) MessageBoxW(ui.hwnd, out.c_str(), L"安装失败详情", MB_OK | MB_ICONWARNING);
     }
@@ -1829,7 +1886,7 @@ static void DoUninstall()
         SetMsg(L"已卸载：后台守护、安装目录与游戏目录中由本程序放入的 hid.dll 均已清理。", K_OK);
     } else {
         std::wstring detail = FailLine(out);
-        if (detail.empty()) detail = Format(L"退出码 %lu", (unsigned long)code);
+        if (detail.empty()) detail = CodeHint(code);
         SetMsg(L"卸载未完成：" + detail, K_DANGER);
         if (!out.empty()) MessageBoxW(ui.hwnd, out.c_str(), L"卸载失败详情", MB_OK | MB_ICONWARNING);
     }
