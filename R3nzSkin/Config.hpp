@@ -3,6 +3,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <string>
+
+#include "config_paths.hpp"
 
 #include "json/json.hpp"
 
@@ -83,5 +86,12 @@ public:
 	std::map<std::uint64_t, std::int32_t> current_combo_jungle_mob_skin_index;
 private:
 	std::filesystem::path path;
+
+	// 上次**成功落盘**的 payload 字节。空 = 本进程还没有成功写过任何东西
+	// （此时一律照常写，不做跳过判定）。
+	// 只在"确实写成功了"之后更新：写失败/提交失败时不更新，否则下一次会被
+	// 错误地判定为 no-op 而永久跳过，磁盘上永远补不上这次改动。
+	std::string lastCommittedPayload;
+
 	json config_json{ json() };
 };

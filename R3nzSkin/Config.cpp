@@ -11,6 +11,61 @@
 #include "Memory.hpp"
 #include "Utils.hpp"
 #include "heartbeat.hpp"
+#include "config_write_throttle.hpp"
+
+namespace {
+
+	// ========================================================================
+	//  写盘原子性：临时文件 + 同目录原子替换。
+	//
+	// 问题（实测）：save() 直接 ofstream(target) 打开最终文件，ofstream 默认
+	// 带 trunc —— **打开瞬间文件就被清空**（实测 377 -> 0 字节），内容是在之后
+	// 才写回的。这个窗口里若进程被崩溃/强杀/断电打断，磁盘上留下的是 0 字节或
+	// 半截 JSON，即"配置被写坏"。
+	//
+	// 现在：先写同目录下的 <name>.tmp，写完 close 释放句柄，再用 MoveFileExW
+	// (MOVEFILE_REPLACE_EXISTING) 一次性替换目标。任何一步失败都删掉临时文件、
+	// **目标文件保持原内容不动** —— 最坏情况是"这次改动没生效"，而不是"配置没了"。
+	//
+	// 为什么一定同卷：临时文件与目标在**同一个目录**（this->path），所以必然
+	// 同一卷，MoveFileExW 走的是 rename 而非 copy+delete，不存在跨卷截断。
+	//
+	// 开关：R3NZSKIN_CONFIG_ATOMIC_WRITE，默认开启；置 0/false/n 回到旧直写路径
+	// （运行时回滚，不需要重建 DLL）。
+	//
+	// 单变量纪律：这里只改"字节怎么落到磁盘"，不改 JSON 字段、不改路径、不改
+	// 加载兼容、不改按英雄持久化语义（docs/47）、不改任何调用点、不改写盘时机与次数。
+	// ========================================================================
+
+	[[nodiscard]] bool atomic_write_enabled() noexcept
+	{
+		return r3nz_config_path::env_flag_default_on(r3nz_config_path::kEnvAtomicWrite);
+	}
+
+	[[nodiscard]] std::filesystem::path temp_path_for(const std::filesystem::path& target)
+	{
+		std::filesystem::path tmp{ target };
+		tmp += r3nz_config_path::kTempFileSuffix;
+		return tmp;
+	}
+
+	// 临时文件 -> 目标文件的原子替换。失败时清理临时文件，目标保持原样。
+	//
+	// 返回是否真的替换成功：调用方要用它决定"能不能更新上次落盘快照"。
+	// 提交失败却更新快照，会让下一次被误判成 no-op 而永久跳过。
+	[[nodiscard]] bool commit_temp_file(const std::filesystem::path& tmp,
+	                                    const std::filesystem::path& target) noexcept
+	{
+		if (!::MoveFileExW(tmp.c_str(), target.c_str(),
+		                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+			std::error_code ec;
+			std::filesystem::remove(tmp, ec);
+			return false;
+		}
+		return true;
+	}
+
+} // namespace
 
 void Config::init() noexcept
 {
@@ -19,18 +74,12 @@ void Config::init() noexcept
 		CoTaskMemFree(pathToDocuments);
 	}
 
-	this->path /= "R3nzSkin";
+	this->path /= r3nz_config_path::kDirName;
 }
 
 void Config::save() noexcept
 {
 	const auto player{ cheatManager.memory->localPlayer };
-	std::error_code ec;
-	std::filesystem::create_directory(this->path, ec);
-	auto out{ std::ofstream(this->path / u8"R3nzSkin64")};
-
-	if (!out.good())
-		return;
 
 	// 【2026-12-06 闪退修复】get_character_data_stack() 在字段偏移不可用时会返回
 	// nullptr（见 SDK/AIBaseCommon.hpp 的 kMaxFieldOffset 守卫），而这里原来只判了
@@ -71,8 +120,68 @@ void Config::save() noexcept
 	for (const auto& [fst, snd] : this->current_combo_jungle_mob_skin_index)
 		config_json["current_combo_jungle_mob_skin_index"][std::to_string(fst)] = snd;
 
-	out << config_json.dump();
+	// ========================================================================
+	//  dirty 判定：这次的字节和磁盘上已有的一样，就不写。
+	//
+	// 到此为止 payload 已经在 config_json 里组装完（上面的字段赋值一个没少、
+	// 顺序没变），下面只是决定"要不要把它落盘"。判定读的是**将要写出的
+	// 同一份 dump()**，不是某个摘要 —— 所以不存在"摘要相同内容不同"的空间。
+	//
+	// 短路顺序（有意）：
+	//   1. 开关关闭                 -> 写（回到旧行为）
+	//   2. 本进程从没写成功过       -> 写（lastCommittedPayload 为空）
+	//   3. payload != 上次成功的字节 -> 写（最常见：用户真的改了设置）
+	//   4. 前三步都说"可能可以跳过"时，才去读一遍磁盘逐字节确认
+	//      —— 见 config_write_throttle.hpp 里"为什么必须比对磁盘"的说明。
+	// ========================================================================
+	const auto payload{ config_json.dump() };
+	const bool throttleOn{ r3nz_write_throttle::enabled() };
+	const auto target{ this->path / r3nz_config_path::kFileName };
+	if (throttleOn && !this->lastCommittedPayload.empty()
+	    && this->lastCommittedPayload == payload
+	    && r3nz_write_throttle::file_matches(target, payload)) {
+		// 可证明的 no-op：目标文件已经是这份字节，再写一次只会改 mtime。
+		return;
+	}
+
+	std::error_code ec;
+	std::filesystem::create_directory(this->path, ec);
+	// 原子写：打开的是同目录临时文件 <name>.tmp，而不是最终文件 —— 这样
+	// 「打开即截断」落在临时文件上，目标文件在整个写入期间保持旧内容完整。
+	// 写完 close 后再用 MoveFileExW 原子替换（见 commit_temp_file）。
+	// 开关关闭时 sink == target，行为与改动之前逐字一致。
+	const bool atomicWrite{ atomic_write_enabled() };
+	const auto sink{ atomicWrite ? temp_path_for(target) : target };
+	auto out{ std::ofstream(sink) };
+
+	if (!out.good()) {
+		if (atomicWrite) {
+			std::error_code rmEc;
+			std::filesystem::remove(sink, rmEc);
+		}
+		// 写失败：**不更新** lastCommittedPayload，下一次照样会尝试写。
+		return;
+	}
+
+	out << payload;
 	out.close();
+
+	// 提交：临时文件原子替换目标文件。
+	// 失败时不抛（save() 是 noexcept，且在 wndProc / 热键路径上），
+	// 只是保留上一份完整配置 —— 旧行为在这一步已经把目标写坏了。
+	//
+	// 只有**确实落盘成功**才更新快照：提交失败时快照若跟着变，下一次会被判成
+	// no-op 而永久跳过，磁盘永远补不上。
+	if (atomicWrite) {
+		if (!commit_temp_file(sink, target))
+			return;
+	} else if (!out.good()) {
+		// 直写路径的失败信号只能靠流状态；坏掉就不认这次落盘。
+		return;
+	}
+
+	if (throttleOn)
+		this->lastCommittedPayload = payload;
 }
 
 std::int32_t Config::saved_skin_index_for_model(const char* model) const noexcept
@@ -90,7 +199,7 @@ std::int32_t Config::saved_skin_index_for_model(const char* model) const noexcep
 void Config::load() noexcept
 {
 	const auto player{ cheatManager.memory->localPlayer };
-	auto in{ std::ifstream(this->path / u8"R3nzSkin64") };
+	auto in{ std::ifstream(this->path / r3nz_config_path::kFileName) };
 
 	if (!in.good())
 		return;
@@ -197,11 +306,29 @@ void Config::load() noexcept
 	if (migrated) {
 		std::error_code ec;
 		std::filesystem::create_directory(this->path, ec);
-		auto out{ std::ofstream(this->path / u8"R3nzSkin64") };
+		const auto target{ this->path / r3nz_config_path::kFileName };
+		// 同一变量的第二个写点：迁移落盘也走临时文件 + 原子替换。
+		// 这里不修的话有一条真实的数据丢失路径：迁移写坏（半截 JSON 但
+		// size>0）-> 旧文件被当成可用的配置 -> 下次启动读到坏内容。
+		//
+		// 同时记录这次迁移是否真的落盘成功：成功才更新 lastCommittedPayload，
+		// 否则下一次 save() 会把"没写上"当成已写而跳过写盘。
+		const bool atomicWrite{ atomic_write_enabled() };
+		const auto sink{ atomicWrite ? temp_path_for(target) : target };
+		const auto migratePayload{ config_json.dump() };
+		bool migratedToDisk{ false };
+		auto out{ std::ofstream(sink) };
 		if (out.good()) {
-			out << config_json.dump();
+			out << migratePayload;
 			out.close();
+			migratedToDisk = atomicWrite ? commit_temp_file(sink, target) : out.good();
 		}
+		else if (atomicWrite) {
+			std::error_code rmEc;
+			std::filesystem::remove(sink, rmEc);
+		}
+		if (migratedToDisk && r3nz_write_throttle::enabled())
+			this->lastCommittedPayload = migratePayload;
 	}
 }
 
