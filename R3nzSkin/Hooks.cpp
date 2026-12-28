@@ -1479,6 +1479,37 @@ void Hooks::init() noexcept
 	// change_skin / get_character_data_stack / get_team。
 	const auto player{ verified };
 
+	// ====================================================================
+	// 【2026-12-28 issue #4】按英雄恢复上次保存的皮肤选择。
+	//
+	// 为什么不在 Config::load() 里做：load() 在 DllAttach 早期、Search 之前
+	// 调用，那时 localPlayer 尚未解析（stack 偏移也没测出），按模型名读 key
+	// 的分支根本进不去 → 每次进游戏都是默认皮肤，必须手动重选。
+	// 这里等 player 通过实证、模型名可读后再读，并交给下面的 forceApply
+	// 正常下发（首帧 forceApply 初值就是 true）。
+	//
+	// 只在该英雄首次被确认时恢复一次（lastRestoredHash 守卫）：否则后续
+	// 每次 init() 都会把用户本局刚改的选择覆盖回旧记录。
+	// ====================================================================
+	if (player) {
+		if (const auto model{ player->get_model_str() }; model && model[0]) {
+			static std::uint64_t lastRestoredHash{ 0 };
+			const auto modelHash{ fnv::hash_runtime(model) };
+			if (modelHash != lastRestoredHash) {
+				lastRestoredHash = modelHash;
+				auto saved{ cheatManager.config->saved_skin_index_for_model(model) };
+				const auto& values{ cheatManager.database->champions_skins[modelHash] };
+				if (saved < 0 || static_cast<std::size_t>(saved) > values.size()) {
+					r3nz_hb::logv("config: saved skin out of range, reset to default", "saved", saved);
+					saved = 0;
+				}
+				cheatManager.config->current_combo_skin_index = saved;
+				r3nz_hb::logv("config: restored saved skin for champion", "idx", saved);
+				cheatManager.hooks->requestForceApply();
+			}
+		}
+	}
+
 	// 【2026-12-06 崩溃修复】verified 只证明 player 指针及其 model 可读，
 	// 但下面所有下发仍然会反复调 get_character_data_stack()。该函数在字段
 	// 偏移不可用时返回 nullptr，原实现在这里直接链式解引用 -> 空指针。

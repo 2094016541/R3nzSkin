@@ -69,7 +69,7 @@
 
 1. 启动游戏
 2. 按 `Insert` 呼出菜单
-3. 在「全局皮肤」页选择皮肤
+3. 在「全局皮肤」页选择皮肤（**按英雄自动记住**，下次进入同一英雄会自动恢复上次选择）
 4. `PageUp` / `PageDown` 切换
 5. 再按 `Insert` 关闭菜单
 
@@ -211,12 +211,13 @@ DLL 按顺序尝试三个位置，实际只写第一个能用的：
 
 | 现象 | 先查 |
 |---|---|
-| **不确定装的是哪一版** | `hid.dll` 右键属性 → 详细信息 → 文件版本；或看菜单底部（应显示 `v1.3.4`） |
+| **不确定装的是哪一版** | `hid.dll` 右键属性 → 详细信息 → 文件版本；或看菜单底部（应显示 `v1.3.5`） |
 | 进游戏无菜单 | 日志有无 `FIRST CALL`；`hid.dll` 是否还在、哈希是否与 release 一致 |
 | **玩一段时间后菜单没了 / 文件消失** | `Game\hid.dll` 不在客户端文件清单里，**启动游戏时的预检就会删它**（issue #1），不只是手动「修复」时才删。**不需要 Python**：右键 `tools\diagnostics\keepalive.cmd` 以管理员身份运行一次，之后删了会自动补回（实测 55–93ms）。开发机可用 `r3nz_keepalive.py --watch`（35–48ms）。机制见 `docs\38` |
 | 菜单出来但皮肤不变 | `render: calling init()`、是否选了默认皮肤 |
 | 进对局卡住几秒 | `list probe: BEGIN` 的 tid 是否等于 Present 的 tid |
 | 皮肤选了没反应 | 是否选了「默认」；`change_skin: dispatch` 的 `layoutOk` 是否为 1 |
+| **选好的皮肤下次进游戏又变回默认** | v1.3.5 起会按英雄记住上次选择（`文档\R3nzSkin\R3nzSkin64` 里的 `<英雄模型名>.current_combo_skin_index`）。日志应出现 `config: restored saved skin for champion  idx=N` |
 | **死亡重生后皮肤回默认** | v1.1.0 已修；v1.3.4 起会等游戏重生流程落定（约 1.5 秒）再自动切回所选皮肤。若仍异常，看日志的 `reapply: drift healed`（带 `wait=`） |
 | **死亡重生后模型透明** | issue #3；v1.3.4 已修（自愈等 1.5 秒、不再与游戏重生重建交叠）。日志判据：`reapply: drift healed … wait=15xxms` |
 | **稻草人（费德提克）换肤无效** | v1.3.4 已修：游戏模型名是 `FiddleSticks`（大写 S）、表里曾写成 DDragon 的 `Fiddlesticks` → 查表/探针白名单都对不上。日志应出现 `stack probe: FOUND … model=FiddleSticks` |

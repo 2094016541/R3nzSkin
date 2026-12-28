@@ -75,6 +75,18 @@ void Config::save() noexcept
 	out.close();
 }
 
+std::int32_t Config::saved_skin_index_for_model(const char* model) const noexcept
+{
+	if (!model || !model[0])
+		return 0;
+	const auto key{ std::string(model) + ".current_combo_skin_index" };
+	const auto it{ config_json.find(key) };
+	if (it == config_json.end() || !it->is_number_integer())
+		return 0;
+	const auto v{ it->get<std::int32_t>() };
+	return v < 0 ? 0 : v;
+}
+
 void Config::load() noexcept
 {
 	const auto player{ cheatManager.memory->localPlayer };

@@ -37,6 +37,12 @@ public:
 	// player
 	std::int32_t current_combo_skin_index{ 0 };
 
+	// 【2026-12-28 issue #4】按英雄读取上次保存的皮肤序号。
+	// 0 = 默认皮肤；>0 = champions_skins 下标 + 1。
+	// 供 Hooks::init() 在确认当前玩家模型名后调用（Config::load() 太早，
+	// 那时 localPlayer / 模型名还不可读）。
+	[[nodiscard]] std::int32_t saved_skin_index_for_model(const char* model) const noexcept;
+
 	// 【2026-12-05】炫彩选择（0 = 无炫彩，>0 = chroma_names 的下标 + 1）。
 	// 对应游戏里的 CharacterDataStack::base_skin.gear。
 	std::int32_t current_combo_chroma_index{ 0 };

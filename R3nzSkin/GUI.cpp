@@ -257,6 +257,9 @@ void GUI::render() noexcept
 								const auto model{ playerModel };
 								if (model)
 									player->change_skin(model, 0);
+								// 【2026-12-28 issue #4】手动选回默认也要更新持久化记录，
+								// 否则下次进游戏又会恢复成之前选过的皮肤。
+								cheatManager.config->save();
 							}
 						}
 
@@ -341,6 +344,8 @@ void GUI::render() noexcept
 							const auto pick{ random(1ull, vals.size()) };
 							cheatManager.config->current_combo_skin_index = static_cast<std::int32_t>(pick);
 							player->change_skin(vals[pick - 1].model_name, vals[pick - 1].skin_id);
+							// 【2026-12-28 issue #4】随机换肤也是一次手动选择，同步保存。
+							cheatManager.config->save();
 						}
 					} ImGui::hoverInfo("只随机更换你自己英雄的皮肤。");
 				}
