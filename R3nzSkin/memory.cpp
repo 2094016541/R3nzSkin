@@ -15,6 +15,7 @@
 #include "Memory.hpp"
 #include "Offsets.hpp"
 #include "heartbeat.hpp"
+#include "diag_log.hpp"
 
 // A4: 重试上限。旧实现是 while(true) + sleep 2s + MessageBoxA，
 // 全屏时弹框不可见，表现为"游戏卡死"。这里改为有上限，超限即降级退出。
@@ -371,45 +372,25 @@ std::uint64_t Memory::recover_stack_offset_from_player_sig(FILE* fp) const noexc
 void Memory::dumpSignatureReport() const noexcept
 {
 	// P4: 进程内扫描结果的唯一出口。
-	// 【2026-12-05】原来只写 %TEMP%\r3nz_sig.log。真机上这个路径并不可靠：
-	// 宿主若从被改过 TEMP 的终端拉起，文件会落到那个子目录；
-	// 而受控宿主里 %TEMP% 干脆写不进去。结果就是"扫描跑完了但没证据"。
-	// 现在与心跳一致，写三处，任一处可用即可取到。
+	// 【R1（降低封号概率研究）】诊断写盘默认静默：
+	//   · 环境变量 R3NZSKIN_DIAG_LOG 不是精确的 "1" 时不打开/创建任何文件，
+	//     但仍执行 recover_stack_offset_from_player_sig(nullptr) —— 它只读内存、
+	//     通过模型校验时才会安装 CharacterDataStack 偏移，属于换肤核心行为，
+	//     不能因为关日志而省掉（保持与旧版一致）。
+	//   · 开启后只写单一位置 %TEMP%\r3nz_sig.log（进程 GetTempPathW）；
+	//     写失败直接放弃，不再回退 %LOCALAPPDATA%\Temp，更不回退 DLL / 游戏目录。
+	if (!r3nz_diag::log_enabled()) {
+		(void)this->recover_stack_offset_from_player_sig(nullptr);
+		return;
+	}
+
 	wchar_t tmp[MAX_PATH]{};
-	const auto haveTmp{ ::GetTempPathW(MAX_PATH, tmp) > 0 };
-
-	std::wstring pTmp;
-	if (haveTmp) { pTmp = tmp; pTmp += L"r3nz_sig.log"; }
-
-	wchar_t local[MAX_PATH]{};
-	std::wstring pLocal;
-	if (::GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0 && local[0]) {
-		pLocal = local; pLocal += L"\\Temp\\r3nz_sig.log";
-	}
-
-	std::wstring pBeside;
-	{
-		wchar_t self[MAX_PATH]{};
-		HMODULE hSelf{ nullptr };
-		// 取本模块路径。这里必须传一个**本模块内的数据地址**：
-		// &dumpSignatureReport 是成员函数指针，不能作为 FROM_ADDRESS 的输入。
-		static const int anchor{ 0 };
-		if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-			| GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-			reinterpret_cast<LPCWSTR>(&anchor), &hSelf) && hSelf) {
-			if (::GetModuleFileNameW(hSelf, self, MAX_PATH) > 0) {
-				int cut{ -1 };
-				for (int i{ 0 }; self[i]; ++i) if (self[i] == L'\\') cut = i;
-				if (cut > 0) { self[cut + 1] = 0; pBeside = self; pBeside += L"r3nz_sig.log"; }
-			}
-		}
-	}
-
+	if (::GetTempPathW(MAX_PATH, tmp) == 0 || !tmp[0])
+		return;
+	std::wstring pTmp{ tmp };
+	pTmp += L"r3nz_sig.log";
 	FILE* fp{ nullptr };
-	if (haveTmp) ::_wfopen_s(&fp, pTmp.c_str(), L"w");
-	if (!fp && !pLocal.empty()) ::_wfopen_s(&fp, pLocal.c_str(), L"w");
-	if (!fp && !pBeside.empty()) ::_wfopen_s(&fp, pBeside.c_str(), L"w");
-	if (!fp)
+	if (::_wfopen_s(&fp, pTmp.c_str(), L"w") != 0 || !fp)
 		return;
 
 	std::fprintf(fp, "# R3nzSkin 进程内扫描报告\n");
@@ -1032,6 +1013,10 @@ static void dump_gameclient_probe(const void* self, FILE* fp, std::uintptr_t bas
 
 void Memory::dumpGameClientProbe(const char* label) noexcept
 {
+	// R1：诊断写盘默认静默；仅显式 R3NZSKIN_DIAG_LOG=1 时写 %TEMP%\r3nz_gc_<label>.txt。
+	if (!r3nz_diag::log_enabled())
+		return;
+
 	wchar_t tmp[MAX_PATH]{};
 	if (!::GetTempPathW(MAX_PATH, tmp)) return;
 

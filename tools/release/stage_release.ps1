@@ -37,9 +37,9 @@ $dllPath     = Join-Path $RepoRoot 'artifacts\proxy\hid.dll'
 $guidePath   = Join-Path $RepoRoot 'tools\release\user-guide.md'
 $notePath    = Join-Path $RepoRoot 'tools\release\install_note.txt'
 $licensePath = Join-Path $RepoRoot 'LICENSE'
-# 守护程序随包发布：用户机器上通常没有 Python，用单文件 keepalive.exe 自助恢复
-# 被客户端删掉的 hid.dll（图形界面 + 命令行，源码见 tools/keepalive/）。
-# 它由 tools\keepalive\build_keepalive.bat 构建到 artifacts\keepalive\。
+# 注入程序随包发布：用户机器上通常没有 Python，用单文件图形界面程序自助部署/恢复
+# 被客户端删掉的 hid.dll（源码见 tools\keepalive\，构建产物内部名 keepalive.exe）。
+# 打包时对外改名为中文名，界面/窗口/图标统一为「R3nzSkin 注入程序」。
 $keepExePath = Join-Path $RepoRoot 'artifacts\keepalive\keepalive.exe'
 
 # Names as they should appear to the user inside the zip.
@@ -48,7 +48,7 @@ $targets = @(
     @{ Src = $guidePath; Name = 'README-使用方法.md' },
     @{ Src = $notePath;  Name = '安装说明.txt' },
     @{ Src = $licensePath; Name = 'LICENSE' },
-    @{ Src = $keepExePath; Name = 'keepalive.exe' }
+    @{ Src = $keepExePath; Name = 'R3nzSkin注入程序.exe' }
 )
 
 foreach ($t in $targets) {

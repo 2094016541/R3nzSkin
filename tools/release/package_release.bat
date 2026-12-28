@@ -75,18 +75,31 @@ if not exist "%ROOT%\artifacts\keepalive\keepalive.exe" (
     exit /b 1
 )
 
-REM ---- refuse to ship a stale build ---------------------------------
+REM ---- refuse to ship a stale build --------------------------------
 REM The DLL must not be older than any source file, otherwise the zip would
-REM carry code that predates the commit being released.
+REM carry code that predates the working tree. Standalone `package_release`
+REM used to abort here (leaving the previous zip in place, which looks like
+REM "packaging produced a zip without the new exe"). Now we rebuild hid.dll
+REM automatically and continue; a build failure still stops the release.
+set "STALE=0"
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$dll=Get-Item -LiteralPath '%DLL%';" ^
   "$src=@(Get-ChildItem -LiteralPath '%ROOT%\R3nzSkin' -Recurse -Include *.cpp,*.hpp);" ^
   "$src+=(Get-Item -LiteralPath '%ROOT%\tools\proxy\hid_proxy.cpp');" ^
   "$new=$src | Where-Object { $_.LastWriteTime -gt $dll.LastWriteTime };" ^
-  "if ($new) { $new | ForEach-Object { Write-Host ('[FAIL] stale build: ' + $_.Name + ' is newer than hid.dll') }; exit 1 }"
-if errorlevel 1 (
-    echo        Rebuild: tools\proxy\build_proxy_full.bat clean then build
-    exit /b 1
+  "if ($new) { $new | ForEach-Object { Write-Host ('[stale] ' + $_.Name + ' is newer than hid.dll') }; exit 1 }"
+if errorlevel 1 set "STALE=1"
+if "%STALE%"=="1" (
+    echo [0b/4] hid.dll is stale - rebuilding
+    call "%ROOT%\tools\proxy\build_proxy_full.bat"
+    if errorlevel 1 (
+        echo [FAIL] hid.dll rebuild failed - run tools\proxy\build_proxy_full.bat to see why
+        exit /b 1
+    )
+    if not exist "%DLL%" (
+        echo [FAIL] rebuild reported success but hid.dll is missing
+        exit /b 1
+    )
 )
 
 if not exist "%REL%" mkdir "%REL%"
@@ -111,20 +124,19 @@ REM Hashes go in a file NEXT TO the zip, not inside it. A checksum list that
 REM travels inside the archive it describes is circular: if the zip were
 REM tampered with, the attacker would rewrite the list too. Keeping it beside
 REM the zip lets the user verify the download before opening it.
-REM Every payload file that ends up executable/user-visible gets a line, so a
-REM user can also verify the keepalive scripts they are told to run.
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$items=@(@('%DLL%','hid.dll'),@('%ROOT%\artifacts\keepalive\keepalive.exe','keepalive.exe'));" ^
-  "$lines=foreach($i in $items){ $h=(Get-FileHash -LiteralPath $i[0] -Algorithm SHA256).Hash.ToLower(); $h + '  ' + $i[1] };" ^
-  "Set-Content -LiteralPath '%REL%\SHA256SUMS.txt' -Value $lines -Encoding ASCII"
+REM write_sums.ps1 hashes hid.dll and the staged injector exe (whose Chinese
+REM filename cannot be written inline in this ASCII-only .bat).
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\tools\release\write_sums.ps1" ^
+  -StageDir "%STAGE%" -OutFile "%REL%\SHA256SUMS.txt"
 if errorlevel 1 goto fail
 
 echo [3/4] zipping
 set "ZIP=%REL%\R3nzSkin-CN-%TAG%.zip"
 if exist "%ZIP%" del /q "%ZIP%"
-REM Only the four payload files. -LiteralPath per item so CJK names survive.
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "Compress-Archive -LiteralPath (Get-ChildItem -LiteralPath '%STAGE%' -File | ForEach-Object { $_.FullName }) -DestinationPath '%ZIP%' -Force"
+REM make_zip.ps1 adds all staged files explicitly (CJK exe name survives) and
+REM verifies the archive really contains hid.dll + an .exe.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\tools\release\make_zip.ps1" ^
+  -StageDir "%STAGE%" -ZipPath "%ZIP%"
 if errorlevel 1 goto fail
 if not exist "%ZIP%" goto fail
 

@@ -4,6 +4,10 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\report_logs.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\report_logs.ps1 -Key
 #
+# R1: diagnostic logs are opt-in (R3NZSKIN_DIAG_LOG=1 in the game process
+# environment) and written to a single location only (no fallback). If every
+# verdict is False on a new build, first check that the switch was exported.
+#
 # ---------------------------------------------------------------------------
 # HISTORY: three bugs fixed here. All three were in THIS script, not in the DLL.
 #

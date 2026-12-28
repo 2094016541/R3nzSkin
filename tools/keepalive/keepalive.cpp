@@ -1,20 +1,25 @@
-// keepalive.exe -- R3nzSkin 的 hid.dll 守护（WPF -> 原生 Win32 单文件 EXE）
+// keepalive.exe -- "R3nzSkin 注入程序"：hid.dll 部署 + 后台守护（原生 Win32 单文件 EXE）
 //
-// 功能与 2026-12-28 的 keepalive.ps1 等价：
-//   双击（无参数）      -> 图形界面（安装 / 刷新 / 卸载 / 打开目录）
-//   -Install            -> 备份 hid.dll、写登录自启、放回、后台起守护
-//   -Watch              -> 守护本体（由安装器/启动项调用，无窗口）
-//   -Status             -> 只报告状态，不写文件
-//   -Uninstall          -> 停守护、删启动项、删安装目录
+// 对外显示名：R3nzSkin 注入程序（发布包内文件名 R3nzSkin注入程序.exe；内部仍用
+// keepalive.exe 便于构建脚本保持纯 ASCII、登录自启路径保持纯 ASCII）。
+//   双击（无参数）      -> 图形界面（安装 / 刷新状态 / 卸载）
+//   -Install            -> 备份 hid.dll、放回、按需后台起守护；默认不写登录自启
+//   -InstallStartup     -> 配合 -Install：显式写中性名登录自启 HidKeepAlive.cmd
+//   -Watch              -> 守护本体（无窗口）：等待游戏进程出现 -> 运行期间补回 ->
+//                          游戏退出即自动结束；等待超过 -GameWaitMs 仍无游戏也结束
+//   -Status             -> 只报告状态（含 hid.dll 版本），不写文件
+//   -Uninstall          -> 停守护、删启动项（中性名与旧版品牌名）、删游戏目录中本程序的 hid.dll、删安装目录
 //   -GameDir/-Backup/-TargetRoot/-StartupDir/-Config/-IntervalMs/-Log
-//   -NoStartup/-NoLaunch/-Gui/-GuiSelfTest
+//   -ProcName/-GameWaitMs/-Persistent（-Persistent 仅显式自启启动项使用）
+//   -NoStartup（旧调用兼容，现为默认）/-NoLaunch/-Gui/-GuiSelfTest
 //
 // 安全约束保持不变：
 //   1. 只在目标 hid.dll 不存在时写入 -> 绝不覆盖客户端放回的官方文件
 //   2. 原子写：先 .tmp 再 MoveFile -> 游戏不会读到半写 DLL
 //   3. 只碰 Game\hid.dll 这一个路径
-//   4. 安装只写文件，不建计划任务、不写注册表
+//   4. 安装只写文件，不建计划任务、不写注册表；默认不写登录自启
 //   5. 升级跟随：游戏目录里换成我们的新版构建时，备份自动更新
+//   6. 守护不隐藏：普通进程、无窗口；只读枚举进程名判断游戏是否在运行
 
 #ifndef UNICODE
 #define UNICODE
@@ -25,9 +30,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <windowsx.h>
+#include <winver.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <objbase.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cctype>
@@ -41,6 +49,9 @@
 
 // ---------------------------------------------------------------- 全局
 
+static const wchar_t* kDefaultProcName = L"League of Legends.exe";
+static const int kDefaultGameWaitMs = 120000;
+
 struct Options {
     bool install = false;
     bool watch = false;
@@ -48,7 +59,8 @@ struct Options {
     bool uninstall = false;
     bool gui = false;
     bool guiSelfTest = false;
-    bool noStartup = false;
+    bool installStartup = false;   // R2：默认不写登录自启；-InstallStartup 才写（中性名）
+    bool persistent = false;       // 仅显式自启的启动项使用：登录后一直等到游戏出现
     bool noLaunch = false;
     std::wstring gameDir;
     std::wstring backup;
@@ -56,7 +68,9 @@ struct Options {
     std::wstring startupDir;
     std::wstring config;
     std::wstring log;
+    std::wstring procName;         // 空 = 默认 League of Legends.exe（-ProcName 覆盖）
     int intervalMs = 50;
+    int gameWaitMs = kDefaultGameWaitMs;  // -Watch 等待游戏出现的窗口；0=立即判断
 };
 
 static Options g_opt;
@@ -108,6 +122,13 @@ static std::wstring DirName(const std::wstring& p)
     size_t pos = p.find_last_of(L"\\/");
     if (pos == std::wstring::npos) return L"";
     return p.substr(0, pos);
+}
+
+static std::wstring FileName(const std::wstring& p)
+{
+    size_t pos = p.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) return p;
+    return p.substr(pos + 1);
 }
 
 static bool FileExists(const std::wstring& p)
@@ -263,7 +284,11 @@ static std::wstring StartupDir()
     return KnownFolder(FOLDERID_Startup);
 }
 
-static std::wstring StartupCmd() { return Join(StartupDir(), L"R3nzSkinKeepAlive.cmd"); }
+// R2：默认不写登录自启；显式 -InstallStartup 时使用中性文件名。
+static std::wstring StartupCmd() { return Join(StartupDir(), L"HidKeepAlive.cmd"); }
+// 旧版本写下的品牌名启动项，仅用于升级/卸载时清理。
+static std::wstring LegacyStartupCmd() { return Join(StartupDir(), L"R3nzSkinKeepAlive.cmd"); }
+static std::wstring ProcName() { return g_opt.procName.empty() ? std::wstring(kDefaultProcName) : g_opt.procName; }
 static std::wstring InstalledExe() { return Join(TargetRoot(), L"keepalive.exe"); }
 static std::wstring InstalledDll() { return Join(TargetRoot(), L"hid.dll"); }
 static std::wstring InstalledLog() { return Join(TargetRoot(), L"keepalive.log"); }
@@ -373,6 +398,7 @@ static void WriteWatchConfig(const std::wstring& path)
 {
     std::wstring j = L"{\"GameDir\":\"" + JsonEscape(g_opt.gameDir) + L"\",\"Backup\":\"" +
         JsonEscape(InstalledDll()) + L"\",\"Log\":\"" + JsonEscape(InstalledLog()) +
+        L"\",\"ProcName\":\"" + JsonEscape(ProcName()) +
         L"\",\"IntervalMs\":" + std::to_wstring(g_opt.intervalMs) + L"}";
     WriteAllText(path, j, false);
 }
@@ -386,12 +412,28 @@ static bool LoadWatchConfig(const std::wstring& path)
     if (g_opt.gameDir.empty() && JsonFindString(t, L"GameDir", s)) g_opt.gameDir = s;
     if (g_opt.backup.empty() && JsonFindString(t, L"Backup", s)) g_opt.backup = s;
     if (g_opt.log.empty() && JsonFindString(t, L"Log", s)) g_opt.log = s;
+    if (g_opt.procName.empty() && JsonFindString(t, L"ProcName", s)) g_opt.procName = s;
     int iv = 0;
     if (JsonFindInt(t, L"IntervalMs", iv) && iv > 0) g_opt.intervalMs = iv;
     return true;
 }
 
+// GameDir recorded by the last -Install (watch.json next to the backup).
+// Returns empty when not installed or the folder no longer exists.
+static std::wstring ConfigGameDir()
+{
+    std::wstring cfg = Join(TargetRoot(), L"watch.json");
+    bool ok = false;
+    std::wstring t = ReadTextAuto(cfg, ok);
+    if (!ok) return L"";
+    std::wstring s;
+    if (!JsonFindString(t, L"GameDir", s)) return L"";
+    return DirExists(s) ? s : L"";
+}
+
 // ---------------------------------------------------------------- 游戏目录
+
+static bool IsOurBuild(const std::wstring& p);
 
 static void ScanForGame(const std::wstring& dir, int depth, int maxDepth,
     std::vector<std::pair<std::wstring, FILETIME>>& out)
@@ -425,9 +467,24 @@ static std::wstring FindGameDir()
         if (DirExists(r)) ScanForGame(r, 0, 6, cands);
     }
     if (cands.empty()) return L"";
+    // A machine can have two League installs (Riot client + WeGame). Picking
+    // purely by League of Legends.exe mtime selected the unused one and made
+    // the UI report "hid.dll missing" while the DLL was present in the Game
+    // folder the user actually plays. Prefer the install that already carries
+    // OUR hid.dll; fall back to the most recently updated install.
+    auto score = [](const std::pair<std::wstring, FILETIME>& c) -> int {
+        std::wstring dll = Join(c.first, L"hid.dll");
+        if (!FileExists(dll)) return 0;
+        return IsOurBuild(dll) ? 1 : 0;
+    };
     auto best = cands.begin();
-    for (auto it = cands.begin(); it != cands.end(); ++it) {
-        if (CompareFileTime(&it->second, &best->second) > 0) best = it;
+    int bestScore = score(*best);
+    for (auto it = cands.begin() + 1; it != cands.end(); ++it) {
+        int sc = score(*it);
+        if (sc > bestScore || (sc == bestScore && CompareFileTime(&it->second, &best->second) > 0)) {
+            best = it;
+            bestScore = sc;
+        }
     }
     return best->first;
 }
@@ -442,6 +499,127 @@ static bool IsOurBuild(const std::wstring& p)
     if (b.size() < nlen) return false;
     auto it = std::search(b.begin(), b.end(), needle, needle + nlen);
     return it != b.end();
+}
+
+// ---------------------------------------------------------------- 文件信息
+
+struct HidInfo {
+    bool exists = false;
+    bool ours = false;
+    unsigned long long size = 0;
+    std::wstring version;
+};
+
+// Reads FileVersion from the PE version resource. Works for both our hid.dll
+// (1.3.5.0) and an official Riot hid.dll, so the GUI can show what is actually
+// sitting in the Game folder instead of just "exists / missing".
+static std::wstring ReadFileVersion(const std::wstring& path)
+{
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+    if (sz == 0) return L"";
+    std::vector<BYTE> buf(sz);
+    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data())) return L"";
+
+    auto query = [&](const std::wstring& key) -> std::wstring {
+        void* p = nullptr;
+        UINT len = 0;
+        if (!VerQueryValueW(buf.data(), key.c_str(), &p, &len) || !p || len == 0) return L"";
+        const wchar_t* s = (const wchar_t*)p;
+        size_t n = 0;
+        // For string values VerQueryValueW reports puLen in WCHARs, not bytes.
+        size_t cap = len;
+        while (n < cap && s[n]) ++n;
+        return Trim(std::wstring(s, n));
+    };
+
+    struct Lang { WORD lang; WORD cp; };
+    Lang* tr = nullptr;
+    UINT trLen = 0;
+    if (VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation", (LPVOID*)&tr, &trLen) &&
+        tr && trLen >= sizeof(Lang)) {
+        UINT count = trLen / sizeof(Lang);
+        for (UINT i = 0; i < count; ++i) {
+            wchar_t key[128]{};
+            swprintf_s(key, L"\\StringFileInfo\\%04x%04x\\FileVersion", tr[i].lang, tr[i].cp);
+            std::wstring v = query(key);
+            if (!v.empty()) return v;
+        }
+    }
+    const wchar_t* keys[] = {
+        L"\\StringFileInfo\\040904b0\\FileVersion",
+        L"\\StringFileInfo\\040904e4\\FileVersion",
+        L"\\StringFileInfo\\080404b0\\FileVersion",
+    };
+    for (auto k : keys) {
+        std::wstring v = query(k);
+        if (!v.empty()) return v;
+    }
+    VS_FIXEDFILEINFO* fi = nullptr;
+    UINT fl = 0;
+    if (VerQueryValueW(buf.data(), L"\\", (LPVOID*)&fi, &fl) && fi && fl >= sizeof(VS_FIXEDFILEINFO)) {
+        if (fi->dwFileVersionMS || fi->dwFileVersionLS) {
+            return Format(L"%u.%u.%u.%u",
+                (unsigned)HIWORD(fi->dwFileVersionMS), (unsigned)LOWORD(fi->dwFileVersionMS),
+                (unsigned)HIWORD(fi->dwFileVersionLS), (unsigned)LOWORD(fi->dwFileVersionLS));
+        }
+    }
+    return L"";
+}
+
+static HidInfo ProbeHid(const std::wstring& path)
+{
+    HidInfo info;
+    WIN32_FILE_ATTRIBUTE_DATA ad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &ad)) return info;
+    if (ad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return info;
+    info.exists = true;
+    info.size = ((unsigned long long)ad.nFileSizeHigh << 32) | ad.nFileSizeLow;
+    info.ours = IsOurBuild(path);
+    info.version = ReadFileVersion(path);
+    return info;
+}
+
+static std::wstring HumanSize(unsigned long long n)
+{
+    if (n >= 1024ull * 1024ull) return Format(L"%.2f MB", (double)n / (1024.0 * 1024.0));
+    if (n >= 1024ull) return Format(L"%.1f KB", (double)n / 1024.0);
+    return Format(L"%llu B", n);
+}
+
+// Windows PE file versions are 4-part (e.g. 1.3.5.0). Show 1.3.5.0 as 1.3.5 so
+// the UI matches the release tag style; the value itself always comes from the
+// hid.dll file's own version resource, never from this program's version.
+static std::wstring DisplayVersion(const std::wstring& v)
+{
+    if (v.empty()) return v;
+    std::wstring s = v;
+    while (true) {
+        size_t dots = 0;
+        for (wchar_t c : s) if (c == L'.') ++dots;
+        if (dots < 3) break;
+        if (s.size() >= 2 && s.compare(s.size() - 2, 2, L".0") == 0) {
+            s.resize(s.size() - 2);
+            continue;
+        }
+        break;
+    }
+    return s;
+}
+
+// Compares dotted numeric versions (up to 4 parts). Empty sorts lowest.
+static int CompareVersionStrings(const std::wstring& a, const std::wstring& b)
+{
+    size_t ia = 0, ib = 0;
+    for (int part = 0; part < 4; ++part) {
+        long va = 0, vb = 0;
+        while (ia < a.size() && iswdigit(a[ia])) { va = va * 10 + (a[ia] - L'0'); ++ia; }
+        while (ib < b.size() && iswdigit(b[ib])) { vb = vb * 10 + (b[ib] - L'0'); ++ib; }
+        if (va != vb) return va < vb ? -1 : 1;
+        if (ia < a.size() && a[ia] == L'.') ++ia;
+        if (ib < b.size() && b[ib] == L'.') ++ib;
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------- 守护
@@ -469,6 +647,18 @@ static void UpdateBackupIfUpgraded(const std::wstring& dst, const std::wstring& 
     if (!FileExists(dst)) return;
     if (!IsOurBuild(dst)) return;
     if (FilesEqual(dst, backup)) return;
+    // Version-agnostic rule: a hid.dll update only needs the new DLL dropped
+    // into the Game folder -- the injector never needs to be re-downloaded.
+    // Follow any newer our-build hid.dll, but never roll the backup back to an
+    // older version (e.g. an old injector that still ships an older DLL).
+    if (FileExists(backup) && IsOurBuild(backup)) {
+        std::wstring dv = ReadFileVersion(dst);
+        std::wstring bv = ReadFileVersion(backup);
+        if (!dv.empty() && !bv.empty() && CompareVersionStrings(dv, bv) < 0) {
+            WriteLog(L"BACKUP-KEEP newer backup " + bv + L" > game " + dv);
+            return;
+        }
+    }
     if (CopyFileW(dst.c_str(), backup.c_str(), FALSE)) {
         WriteLog(L"BACKUP-UPDATED");
     } else {
@@ -507,6 +697,30 @@ static DWORD ReadWatcherPid()
     return ProcessAlive(pid) ? pid : 0;
 }
 
+static uint64_t NowMs() { return (uint64_t)GetTickCount64(); }
+
+// 只按映像名做只读枚举（Toolhelp 快照）：不打开、不注入、不修改任何游戏进程。
+static bool FindProcessByName(const std::wstring& name, DWORD* pidOut)
+{
+    if (name.empty()) return false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (EqualsNoCase(std::wstring(pe.szExeFile), name)) {
+                found = true;
+                if (pidOut) *pidOut = pe.th32ProcessID;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
 static int StartWatch()
 {
     if (!g_opt.config.empty()) {
@@ -539,14 +753,25 @@ static int StartWatch()
     const std::wstring tmp = Join(g_opt.gameDir, L"hid.r3nz.tmp");
     const std::wstring stopFlag = StopFlagPath(g_opt.backup);
     const std::wstring pidPath = PidFilePath(g_opt.backup);
+    const std::wstring procName = ProcName();
+    const int waitMs = g_opt.gameWaitMs < 0 ? 0 : g_opt.gameWaitMs;
+    const uint64_t pollMs = (uint64_t)(g_opt.intervalMs > 0 ? g_opt.intervalMs : 50);
+    uint64_t procEvery = pollMs * 4;
+    if (procEvery < 200) procEvery = 200;
 
     WriteLog(L"START gamedir=" + g_opt.gameDir + L" backup=" + g_opt.backup +
-        L" interval=" + std::to_wstring(g_opt.intervalMs) + L"ms");
+        L" interval=" + std::to_wstring(g_opt.intervalMs) + L"ms proc=" + procName +
+        L" waitMs=" + (g_opt.persistent ? std::wstring(L"persistent") : std::to_wstring(waitMs)) +
+        L" persistent=" + (g_opt.persistent ? L"1" : L"0"));
     WritePidFile(pidPath);
     RestoreHid(dst, tmp, g_opt.backup);
     UpdateBackupIfUpgraded(dst, g_opt.backup);
 
     uint64_t lastSig = 0;
+    const uint64_t t0 = NowMs();
+    uint64_t nextProcCheck = 0;
+    bool seenGame = false;
+    bool loggedFound = false;
     for (;;) {
         if (FileExists(stopFlag)) {
             WriteLog(L"STOP requested by uninstall");
@@ -567,7 +792,27 @@ static int StartWatch()
                 UpdateBackupIfUpgraded(dst, g_opt.backup);
             }
         }
-        Sleep((DWORD)(g_opt.intervalMs > 0 ? g_opt.intervalMs : 50));
+        const uint64_t now = NowMs();
+        if (now >= nextProcCheck) {
+            nextProcCheck = now + procEvery;
+            DWORD gamePid = 0;
+            const bool alive = FindProcessByName(procName, &gamePid);
+            if (alive) {
+                if (!loggedFound) {
+                    WriteLog(Format(L"GAME-FOUND proc=%s pid=%lu", procName.c_str(), (unsigned long)gamePid));
+                    loggedFound = true;
+                }
+                seenGame = true;
+            } else if (seenGame) {
+                WriteLog(Format(L"GAME-EXIT proc=%s", procName.c_str()));
+                break;
+            } else if (!g_opt.persistent && now - t0 >= (uint64_t)waitMs) {
+                WriteLog(Format(L"NO-GAME-EXIT waited=%llums proc=%s",
+                    (unsigned long long)(now - t0), procName.c_str()));
+                break;
+            }
+        }
+        Sleep((DWORD)pollMs);
     }
     DeleteFileW(pidPath.c_str());
     return 0;
@@ -626,7 +871,10 @@ static bool RunChild(const std::vector<std::wstring>& args, DWORD& exitCode)
 static DWORD SpawnWatcher()
 {
     std::wstring cmd = QuoteArg(InstalledExe()) + L" -Watch -GameDir " + QuoteArg(g_opt.gameDir) +
-        L" -Backup " + QuoteArg(InstalledDll()) + L" -Log " + QuoteArg(InstalledLog());
+        L" -Backup " + QuoteArg(InstalledDll()) + L" -Log " + QuoteArg(InstalledLog()) +
+        L" -ProcName " + QuoteArg(ProcName()) +
+        L" -GameWaitMs " + std::to_wstring(g_opt.gameWaitMs) +
+        L" -IntervalMs " + std::to_wstring(g_opt.intervalMs);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
@@ -650,20 +898,23 @@ static int CmdStatus()
 {
     std::wstring gd = FindGameDir();
     OutLine(L"安装目录 ：" + TargetRoot());
-    OutLine(L"备份文件 ：" + InstalledDll() + (FileExists(InstalledDll()) ? L"  [存在]" : L"  [缺失]"));
-    OutLine(L"登录自启 ：" + StartupCmd() + (FileExists(StartupCmd()) ? L"  [已启用]" : L"  [未启用]"));
+    HidInfo bak = ProbeHid(InstalledDll());
+    OutLine(L"备份文件 ：" + InstalledDll() + (bak.exists
+        ? L"  [存在" + (bak.version.empty() ? L"" : L" 版本 " + DisplayVersion(bak.version)) + L"]"
+        : L"  [缺失]"));
+    OutLine(L"登录自启 ：" + StartupCmd() +
+        (FileExists(StartupCmd()) ? L"  [已启用（显式安装）]" : L"  [未启用（默认）]"));
+    if (FileExists(LegacyStartupCmd())) OutLine(L"旧版启动项 ：发现旧名称启动项（安装/卸载会清理）：" + LegacyStartupCmd());
     DWORD pid = ReadWatcherPid();
     if (pid) OutLine(L"守护进程 ：运行中（PID " + std::to_wstring(pid) + L"）");
     else OutLine(L"守护进程 ：未运行");
     if (!gd.empty()) {
         std::wstring d = Join(gd, L"hid.dll");
-        if (FileExists(d)) {
-            WIN32_FILE_ATTRIBUTE_DATA ad{};
-            uint64_t len = 0;
-            if (GetFileAttributesExW(d.c_str(), GetFileExInfoStandard, &ad))
-                len = ((uint64_t)ad.nFileSizeHigh << 32) | ad.nFileSizeLow;
-            OutLine(L"游戏目录 ：" + d + L"  [存在 " + std::to_wstring(len) + L" 字节 / " +
-                (IsOurBuild(d) ? L"我们的构建" : L"非我们的文件") + L"]");
+        HidInfo hi = ProbeHid(d);
+        if (hi.exists) {
+            OutLine(L"游戏目录 ：" + d + L"  [存在 " + std::to_wstring(hi.size) + L" 字节 / " +
+                (hi.version.empty() ? L"版本未知" : L"版本 " + DisplayVersion(hi.version)) + L" / " +
+                (hi.ours ? L"我们的构建" : L"非我们的文件") + L"]");
         } else {
             OutLine(L"游戏目录 ：" + d + L"  [缺失]");
         }
@@ -678,13 +929,13 @@ static int CmdInstall()
     const std::wstring srcDll = Join(g_selfDir, L"hid.dll");
     if (!FileExists(srcDll)) {
         OutLine(L"[FAIL] 同目录下没有 hid.dll：" + srcDll);
-        OutLine(L"       请把 hid.dll 与 keepalive.exe 放在同一个文件夹里。");
+        OutLine(L"       请把 hid.dll 与 " + FileName(g_selfPath) + L" 放在同一个文件夹里。");
         return 1;
     }
     std::wstring gd = FindGameDir();
     if (gd.empty() || !DirExists(gd)) {
         OutLine(L"[FAIL] 没找到 League of Legends.exe，请指定游戏目录，例如：");
-        OutLine(L"       keepalive.exe -Install -GameDir \"D:\\Game\\weGameApps\\英雄联盟\\Game\"");
+        OutLine(L"       " + FileName(g_selfPath) + L" -Install -GameDir \"D:\\Game\\weGameApps\\英雄联盟\\Game\"");
         return 3;
     }
     g_opt.gameDir = gd;
@@ -693,15 +944,55 @@ static int CmdInstall()
     const std::wstring root = TargetRoot();
     if (!DirExists(root)) CreateDirectoryW(root.c_str(), nullptr);
 
+    // 版本无关：hid.dll 更新时只把新 DLL 放进游戏目录即可，注入程序无需重新下载。
+    // 备份来源在「游戏目录现有 hid.dll / 已有备份 / 同目录随包 hid.dll」里取版本最高者
+    // （版本相同优先取游戏目录，即用户刚替换的新构建）。这样旧注入程序不会把新
+    // hid.dll 降级；游戏目录缺文件时也会用版本最高的那份补回。
+    const std::wstring dst = Join(g_opt.gameDir, L"hid.dll");
+    struct BackupCand {
+        std::wstring path;
+        std::wstring ver;
+        bool fromGame;
+        bool exists;
+        bool ours;
+        const wchar_t* label;
+    };
+    auto makeCand = [](const std::wstring& p, bool fromGame, const wchar_t* label) {
+        HidInfo hi = ProbeHid(p);
+        BackupCand c{ p, hi.version, fromGame, hi.exists, hi.ours, label };
+        return c;
+    };
+    BackupCand cGame = makeCand(dst, true, L"游戏目录");
+    BackupCand cBak = makeCand(InstalledDll(), false, L"已有备份");
+    BackupCand cSrc = makeCand(srcDll, false, L"随包 hid.dll");
+    BackupCand* pick = nullptr;
+    auto consider = [&](BackupCand& c) {
+        if (!c.exists || !c.ours) return;
+        if (!pick) { pick = &c; return; }
+        int cmp = CompareVersionStrings(c.ver, pick->ver);
+        if (cmp > 0 || (cmp == 0 && c.fromGame && !pick->fromGame)) pick = &c;
+    };
+    consider(cGame);
+    consider(cBak);
+    consider(cSrc);
+    if (!pick) { OutLine(L"[FAIL] 同目录下的 hid.dll 不可用：" + srcDll); return 1; }
+    std::wstring backupSrc = pick->path;
+    std::wstring backupVer = pick->ver;
+    std::wstring backupFrom = pick->label;
+
     const std::wstring instExe = InstalledExe();
     if (!EqualsNoCase(g_selfPath, instExe)) CopyFileW(g_selfPath.c_str(), instExe.c_str(), FALSE);
-    CopyFileW(srcDll.c_str(), InstalledDll().c_str(), FALSE);
-    OutLine(L"已备份到：" + root);
+    if (!EqualsNoCase(backupSrc, InstalledDll())) {
+        if (!CopyFileW(backupSrc.c_str(), InstalledDll().c_str(), FALSE))
+            OutLine(L"[WARN] 写入备份失败：" + std::to_wstring(GetLastError()));
+    }
+    OutLine(L"已备份到：" + root + (backupVer.empty() ? L"" : L"（hid.dll " + DisplayVersion(backupVer) + L"，来源：" + backupFrom + L"）"));
 
     const std::wstring cfgPath = Join(root, L"watch.json");
     WriteWatchConfig(cfgPath);
 
-    if (!g_opt.noStartup) {
+    // R2：默认不写任何登录自启；只有显式 -InstallStartup 才写，且用中性文件名。
+    if (g_opt.installStartup) {
         bool sameRoot = false;
         std::wstring defRoot = Join(LocalAppData(), L"R3nzSkin");
         sameRoot = EqualsNoCase(
@@ -720,17 +1011,23 @@ static int CmdInstall()
         for (wchar_t c : cfgRef) if (c > 127) ascii = false;
         if (ascii) {
             std::wstring line = L"@echo off\r\n"
-                L"rem R3nzSkin keepalive - generated by keepalive.exe -Install\r\n"
+                L"rem HidKeepAlive - generated by keepalive.exe -InstallStartup\r\n"
                 L"rem delete this .cmd to disable autostart\r\n"
-                L"start \"\" /min \"" + exeRef + L"\" -Watch -Config \"" + cfgRef + L"\"\r\n";
+                L"start \"\" /min \"" + exeRef + L"\" -Watch -Config \"" + cfgRef + L"\" -Persistent\r\n";
             WriteAllText(StartupCmd(), line, false);
-            OutLine(L"已添加登录自启：" + StartupCmd());
+            OutLine(L"已添加登录自启（显式选择，中性文件名）：" + StartupCmd());
         } else {
             OutLine(L"[WARN] 安装目录路径含非 ASCII 字符，未写登录自启（可手动创建快捷方式）");
         }
+    } else {
+        OutLine(L"登录自启：未写入（默认不写；如需登录后自动守护请加 -InstallStartup）");
+    }
+    // 旧版本默认写下的品牌名启动项：升级安装时清理，不再保留品牌痕迹。
+    if (FileExists(LegacyStartupCmd())) {
+        if (DeleteFileW(LegacyStartupCmd().c_str())) OutLine(L"已清理旧版品牌名启动项：" + LegacyStartupCmd());
+        else OutLine(L"[WARN] 旧版启动项清理失败：" + LegacyStartupCmd());
     }
 
-    const std::wstring dst = Join(g_opt.gameDir, L"hid.dll");
     if (!FileExists(dst)) {
         const std::wstring tmpDeploy = Join(g_opt.gameDir, L"hid.r3nz.install.tmp");
         if (CopyFileW(InstalledDll().c_str(), tmpDeploy.c_str(), FALSE) &&
@@ -748,15 +1045,16 @@ static int CmdInstall()
     if (!g_opt.noLaunch) {
         DeleteFileW(StopFlagPath(InstalledDll()).c_str());
         DWORD pid = SpawnWatcher();
-        if (pid) OutLine(L"守护已在后台启动（PID " + std::to_wstring(pid) + L"）。");
+        if (pid) OutLine(L"守护已在后台启动（PID " + std::to_wstring(pid) + L"），等待游戏运行；游戏退出后自动结束。");
         else OutLine(L"[WARN] 后台启动失败：" + std::to_wstring(GetLastError()));
     }
 
     OutLine(L"");
-    OutLine(L"完成。以后不需要再手动复制 hid.dll；被删会自动补回（约 50ms 内）。");
-    OutLine(L"查看状态：keepalive.exe -Status");
-    OutLine(L"取消自启：删除 " + StartupCmd());
-    OutLine(L"彻底卸载：keepalive.exe -Uninstall");
+    OutLine(L"完成。守护只在游戏运行期间补回被删的 hid.dll（约 50ms 内）；游戏退出后自动结束。");
+    OutLine(L"查看状态：" + FileName(g_selfPath) + L" -Status");
+    if (g_opt.installStartup) OutLine(L"取消自启：" + FileName(g_selfPath) + L" -Uninstall，或删除 " + StartupCmd());
+    else OutLine(L"登录自启：未启用（默认不写）");
+    OutLine(L"彻底卸载：" + FileName(g_selfPath) + L" -Uninstall");
     return 0;
 }
 
@@ -765,9 +1063,17 @@ static int CmdUninstall()
     DWORD pid = ReadWatcherPid();
     const std::wstring root = TargetRoot();
     const std::wstring stopFlag = Join(root, L"stop.flag");
+    int rc = 0;
+
+    // Resolve the game folder BEFORE the install dir (watch.json) is removed.
+    std::wstring gd = g_opt.gameDir;
+    if (gd.empty() || !DirExists(gd)) gd = ConfigGameDir();
+    if (gd.empty() || !DirExists(gd)) gd = FindGameDir();
+    const std::wstring bakPath = InstalledDll();
+
     if (pid) {
         WriteAllText(stopFlag, L"stop", false);
-        OutLine(L"已请求守护进程退出（等待 2 秒）...");
+        OutLine(L"已请求守护进程退出（等待 3 秒）...");
         for (int i = 0; i < 20; ++i) {
             Sleep(200);
             if (!ProcessAlive(pid)) break;
@@ -777,9 +1083,46 @@ static int CmdUninstall()
         OutLine(L"守护进程：未在运行");
     }
 
-    if (FileExists(StartupCmd())) {
-        if (DeleteFileW(StartupCmd().c_str())) OutLine(L"已删除登录自启：" + StartupCmd());
-        else OutLine(L"[WARN] 启动项删除失败：" + StartupCmd());
+    // 清理中性名启动项与旧版品牌名启动项（卸载要删净）。
+    const std::wstring startupFiles[2] = { StartupCmd(), LegacyStartupCmd() };
+    for (const auto& sc : startupFiles) {
+        if (FileExists(sc)) {
+            if (DeleteFileW(sc.c_str())) OutLine(L"已删除登录自启：" + sc);
+            else OutLine(L"[WARN] 启动项删除失败：" + sc);
+        }
+    }
+
+    // Remove the hid.dll this program deployed into the Game folder, but ONLY
+    // when it is really ours -- never delete an official Riot DLL or a foreign
+    // file the user put there. Leftover .tmp files from our atomic writes are
+    // also cleaned.
+    if (!gd.empty()) {
+        const std::wstring dst = Join(gd, L"hid.dll");
+        HidInfo hi = ProbeHid(dst);
+        if (hi.exists) {
+            bool ours = hi.ours || (FileExists(bakPath) && FilesEqual(dst, bakPath));
+            if (ours) {
+                DeleteFileW(dst.c_str());
+                if (FileExists(dst)) {
+                    Sleep(300);
+                    DeleteFileW(dst.c_str());
+                }
+                if (FileExists(dst)) {
+                    OutLine(L"[WARN] 游戏目录 hid.dll 删除失败（游戏可能正在运行，请关闭游戏后重试）：" + dst);
+                    rc = 4;
+                } else {
+                    OutLine(L"已删除游戏目录 hid.dll：" + dst);
+                }
+            } else {
+                OutLine(L"游戏目录 hid.dll 不是本程序的版本，未删除：" + dst);
+            }
+        } else {
+            OutLine(L"游戏目录没有 hid.dll：" + dst);
+        }
+        DeleteFileW(Join(gd, L"hid.r3nz.tmp").c_str());
+        DeleteFileW(Join(gd, L"hid.r3nz.install.tmp").c_str());
+    } else {
+        OutLine(L"未找到游戏目录，跳过游戏目录 hid.dll 清理（可用 -GameDir 指定）");
     }
 
     if (DirExists(root)) {
@@ -829,11 +1172,13 @@ static int CmdUninstall()
                 FindClose(h);
             }
             OutLine(L"       通常是被安全软件扫描占用，过几秒再运行一次 -Uninstall 即可。");
+            if (rc == 0) rc = 5;
         }
     }
     OutLine(L"");
-    OutLine(L"卸载完成。游戏目录里的 hid.dll 未动（需要的话手动删除）。");
-    return 0;
+    if (rc == 0) OutLine(L"卸载完成。游戏目录中由本程序放入的 hid.dll 已一并删除。");
+    else OutLine(L"卸载未完全成功，请查看上面的提示。");
+    return rc;
 }
 
 // ---------------------------------------------------------------- GUI（Win32 + GDI）
@@ -843,28 +1188,30 @@ namespace gui {
 struct Rect { int l, t, r, b; };
 static bool InRect(const RECT& r, int x, int y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
 
-enum Btn { BTN_NONE = -1, BTN_INSTALL = 0, BTN_REFRESH, BTN_OPEN, BTN_UNINSTALL, BTN_BROWSE, BTN_LOG, BTN_COUNT };
+enum Btn { BTN_NONE = -1, BTN_INSTALL = 0, BTN_REFRESH, BTN_UNINSTALL, BTN_BROWSE, BTN_COUNT };
 enum Kind { K_MUTED = 0, K_TEXT, K_OK, K_WARN, K_DANGER };
+
+#define IDI_APP 101
 
 struct UiState {
     HWND hwnd = nullptr;
     HWND hEdit = nullptr;
-    HFONT fTitle = nullptr, fUi = nullptr, fBold = nullptr, fSmall = nullptr, fMono = nullptr;
+    HFONT fTitle = nullptr, fUi = nullptr, fBold = nullptr, fSmall = nullptr, fTiny = nullptr;
     HBRUSH brWhite = nullptr;
+    HICON hIconBig = nullptr;
     int dpi = 96;
     int hover = BTN_NONE;
     int pressed = BTN_NONE;
     bool busy = false;
     bool tracking = false;
 
-    RECT rcEdit{}, rcBrowse{}, rcInstall{}, rcRefresh{}, rcOpen{}, rcUninstall{}, rcLogLink{};
+    RECT rcEdit{}, rcBrowse{}, rcInstall{}, rcRefresh{}, rcUninstall{};
 
-    // 状态卡片内容
-    std::wstring gameVal, dllVal, procVal, autoVal, bakVal;
-    int gameKind = K_MUTED, dllKind = K_MUTED, procKind = K_MUTED, autoKind = K_MUTED, bakKind = K_MUTED;
-    std::wstring badge = L"守护未运行";
+    // 状态卡片内容（4 行：游戏目录 / hid.dll / 后台守护 / 备份文件）
+    std::wstring dirVal, dllVal, procVal, autoVal, bakVal;
+    int dirKind = K_MUTED, dllKind = K_MUTED, procKind = K_MUTED, autoKind = K_MUTED, bakKind = K_MUTED;
+    std::wstring badge = L"未安装";
     int badgeKind = K_MUTED;
-    std::wstring logText = L"（暂无日志）";
     std::wstring msg = L"准备就绪。";
     int msgKind = K_MUTED;
     bool autoFound = false;
@@ -914,92 +1261,97 @@ static void DrawTextIn(HDC dc, const std::wstring& s, RECT r, HFONT f, COLORREF 
 
 static void UpdateStatus(bool probe)
 {
-    std::wstring text;
     wchar_t buf[1024]{};
+    std::wstring gd;
     if (ui.hEdit) {
         int n = GetWindowTextW(ui.hEdit, buf, _countof(buf));
-        text = n > 0 ? Trim(buf) : L"";
+        gd = n > 0 ? Trim(buf) : L"";
     }
-    std::wstring gd = text;
     if (gd.empty() && probe) {
-        gd = FindGameDir();
+        // 1) game dir recorded by the last install; 2) auto-detect that
+        // prefers the install already carrying our hid.dll (multi-install fix).
+        gd = ConfigGameDir();
+        if (gd.empty()) gd = FindGameDir();
         if (!gd.empty() && ui.hEdit) {
             SetWindowTextW(ui.hEdit, gd.c_str());
             ui.autoFound = true;
         }
     }
-    if (!gd.empty()) {
-        ui.gameVal = gd;
-        ui.gameKind = K_TEXT;
-        std::wstring d = Join(gd, L"hid.dll");
-        if (FileExists(d)) {
-            WIN32_FILE_ATTRIBUTE_DATA ad{};
-            uint64_t len = 0;
-            if (GetFileAttributesExW(d.c_str(), GetFileExInfoStandard, &ad))
-                len = ((uint64_t)ad.nFileSizeHigh << 32) | ad.nFileSizeLow;
-            std::wstring k = IsOurBuild(d) ? L"我们的构建" : L"非我们的文件";
-            ui.dllVal = Format(L"存在 · %llu 字节 · %s", (unsigned long long)len, k.c_str());
-            ui.dllKind = IsOurBuild(d) ? K_OK : K_WARN;
+
+    bool dirExists = !gd.empty() && DirExists(gd);
+    bool dirHasExe = dirExists && FileExists(Join(gd, L"League of Legends.exe"));
+    HidInfo gameDll;
+    if (dirExists) gameDll = ProbeHid(Join(gd, L"hid.dll"));
+
+    if (gd.empty()) {
+        ui.dirVal = L"未选择目录";
+        ui.dirKind = K_WARN;
+    } else if (!dirExists) {
+        ui.dirVal = L"目录不存在";
+        ui.dirKind = K_DANGER;
+    } else if (!dirHasExe) {
+        ui.dirVal = L"无效（缺少 League of Legends.exe）";
+        ui.dirKind = K_WARN;
+    } else {
+        ui.dirVal = L"有效（已找到 League of Legends.exe）";
+        ui.dirKind = K_OK;
+    }
+
+    if (gameDll.exists) {
+        std::wstring ver = gameDll.version.empty() ? L"版本未知" : L"版本 " + DisplayVersion(gameDll.version);
+        if (gameDll.ours) {
+            ui.dllVal = ver + L" · 已部署 · " + HumanSize(gameDll.size);
+            ui.dllKind = K_OK;
         } else {
-            ui.dllVal = L"缺失";
+            ui.dllVal = ver + L" · 非本程序文件";
             ui.dllKind = K_WARN;
         }
-    } else {
-        ui.gameVal = L"未找到（请点「选择文件夹」）";
-        ui.gameKind = K_WARN;
+    } else if (!dirHasExe) {
         ui.dllVal = L"—";
         ui.dllKind = K_MUTED;
+    } else {
+        ui.dllVal = L"缺失（点「安装」放入）";
+        ui.dllKind = K_WARN;
     }
+
     DWORD pid = ReadWatcherPid();
     if (pid) {
-        ui.procVal = Format(L"运行中 · 1 个（PID %lu）", (unsigned long)pid);
+        ui.procVal = Format(L"运行中 · PID %lu", (unsigned long)pid);
         ui.procKind = K_OK;
-        ui.badge = L"守护运行中";
-        ui.badgeKind = K_OK;
     } else {
         ui.procVal = L"未运行";
-        ui.procKind = K_WARN;
-        ui.badge = L"守护未运行";
-        ui.badgeKind = K_MUTED;
+        ui.procKind = gameDll.ours ? K_WARN : K_MUTED;
     }
-    if (FileExists(StartupCmd())) { ui.autoVal = L"已启用"; ui.autoKind = K_OK; }
-    else { ui.autoVal = L"未启用"; ui.autoKind = K_MUTED; }
-    if (FileExists(InstalledDll())) {
-        WIN32_FILE_ATTRIBUTE_DATA ad{};
-        uint64_t len = 0;
-        if (GetFileAttributesExW(InstalledDll().c_str(), GetFileExInfoStandard, &ad))
-            len = ((uint64_t)ad.nFileSizeHigh << 32) | ad.nFileSizeLow;
-        ui.bakVal = Format(L"存在 · %llu 字节", (unsigned long long)len);
+
+    if (FileExists(StartupCmd())) { ui.autoVal = L"已启用（显式安装 · HidKeepAlive.cmd）"; ui.autoKind = K_OK; }
+    else if (FileExists(LegacyStartupCmd())) { ui.autoVal = L"旧版品牌启动项（重装/卸载会清理）"; ui.autoKind = K_WARN; }
+    else { ui.autoVal = L"未启用（默认）"; ui.autoKind = K_MUTED; }
+
+    HidInfo bak = ProbeHid(InstalledDll());
+    if (bak.exists) {
+        std::wstring ver = bak.version.empty() ? L"版本未知" : L"版本 " + DisplayVersion(bak.version);
+        ui.bakVal = ver + L" · " + HumanSize(bak.size);
         ui.bakKind = K_TEXT;
+        if (gameDll.exists && gameDll.ours && bak.ours &&
+            !gameDll.version.empty() && !bak.version.empty() &&
+            CompareVersionStrings(gameDll.version, bak.version) != 0) {
+            ui.bakVal += L" · 与游戏目录不一致";
+            ui.bakKind = K_WARN;
+        }
     } else {
         ui.bakVal = L"缺失（尚未安装）";
         ui.bakKind = K_MUTED;
     }
 
-    // 最近 5 行日志
-    ui.logText = L"（暂无日志）";
-    bool ok = false;
-    std::wstring t = ReadTextAuto(InstalledLog(), ok);
-    if (ok && !t.empty()) {
-        std::vector<std::wstring> lines;
-        size_t p = 0;
-        while (p <= t.size()) {
-            size_t q = t.find(L'\n', p);
-            std::wstring ln = q == std::wstring::npos ? t.substr(p) : t.substr(p, q - p);
-            while (!ln.empty() && (ln.back() == L'\r' || ln.back() == L'\n')) ln.pop_back();
-            if (!ln.empty()) lines.push_back(ln);
-            if (q == std::wstring::npos) break;
-            p = q + 1;
-        }
-        if (!lines.empty()) {
-            size_t start = lines.size() > 5 ? lines.size() - 5 : 0;
-            std::wstring txt;
-            for (size_t i = start; i < lines.size(); ++i) {
-                if (i > start) txt += L"\r\n";
-                txt += lines[i];
-            }
-            ui.logText = txt;
-        }
+    if (pid) {
+        ui.badge = L"守护运行中";
+        ui.badgeKind = K_OK;
+    } else if (gameDll.ours) {
+        ui.badge = L"已部署 · 未守护";
+        ui.badgeKind = K_WARN;
+    } else {
+        ui.badge = L"未安装";
+        ui.badgeKind = K_MUTED;
     }
 }
 
@@ -1030,21 +1382,19 @@ static void Layout()
     HDC dc = GetDC(ui.hwnd);
     if (dc) { dpiX = GetDeviceCaps(dc, LOGPIXELSX); ReleaseDC(ui.hwnd, dc); }
     ui.dpi = dpiX;
-    ui.rcEdit = { S(104), S(88), S(484), S(122) };
-    ui.rcBrowse = { S(492), S(88), S(592), S(122) };
-    ui.rcInstall = { S(28), S(486), S(212), S(528) };
-    ui.rcRefresh = { S(232), S(486), S(326), S(528) };
-    ui.rcOpen = { S(338), S(486), S(452), S(528) };
-    ui.rcUninstall = { S(464), S(486), S(558), S(528) };
-    ui.rcLogLink = { S(470), S(352), S(580), S(376) };
+    ui.rcEdit = { S(28), S(154), S(492), S(190) };
+    ui.rcBrowse = { S(502), S(154), S(612), S(190) };
+    ui.rcInstall = { S(28), S(436), S(252), S(480) };
+    ui.rcRefresh = { S(264), S(436), S(424), S(480) };
+    ui.rcUninstall = { S(436), S(436), S(612), S(480) };
 }
 
 static void CreateFonts()
 {
-    int hTitle = -MulDiv(24, ui.dpi, 96);
+    int hTitle = -MulDiv(25, ui.dpi, 96);
     int hUi = -MulDiv(13, ui.dpi, 96);
     int hSmall = -MulDiv(12, ui.dpi, 96);
-    int hMono = -MulDiv(11, ui.dpi, 96);
+    int hTiny = -MulDiv(11, ui.dpi, 96);
     const wchar_t* fam = L"Microsoft YaHei UI";
     ui.fTitle = CreateFontW(hTitle, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, fam);
@@ -1054,85 +1404,136 @@ static void CreateFonts()
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, fam);
     ui.fSmall = CreateFontW(hSmall, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, fam);
-    ui.fMono = CreateFontW(hMono, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Consolas");
+    ui.fTiny = CreateFontW(hTiny, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, fam);
 }
 
 static int HitButton(int x, int y)
 {
     if (InRect(ui.rcInstall, x, y)) return BTN_INSTALL;
     if (InRect(ui.rcRefresh, x, y)) return BTN_REFRESH;
-    if (InRect(ui.rcOpen, x, y)) return BTN_OPEN;
     if (InRect(ui.rcUninstall, x, y)) return BTN_UNINSTALL;
     if (InRect(ui.rcBrowse, x, y)) return BTN_BROWSE;
-    if (InRect(ui.rcLogLink, x, y)) return BTN_LOG;
     return BTN_NONE;
 }
 
 static void DrawButton(HDC dc, const std::wstring& text, const RECT& r, int id, int kind);
 
+static void DrawDot(HDC dc, int cx, int cy, int r, COLORREF col)
+{
+    HBRUSH br = CreateSolidBrush(col);
+    HPEN pen = CreatePen(PS_SOLID, 1, col);
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, pen);
+    Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
 static void Paint(HDC target)
 {
     RECT cr;
     GetClientRect(ui.hwnd, &cr);
-    HBRUSH bg = CreateSolidBrush(RGB(248, 250, 252));
+    HBRUSH bg = CreateSolidBrush(RGB(244, 246, 251));
     FillRect(target, &cr, bg);
     DeleteObject(bg);
 
-    // 双击缓冲
-    // 标题 + 徽标
-    RECT rt = { S(30), S(20), S(420), S(60) };
-    DrawTextIn(target, L"R3nzSkin 守护", rt, ui.fTitle, RGB(15, 23, 42), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // ---- 顶部深色标题栏（与程序图标同色系：深海军蓝 + 亮蓝细线）----
+    const int headerH = S(112);
+    const int bands = 28;
+    for (int i = 0; i < bands; ++i) {
+        int y0 = headerH * i / bands;
+        int y1 = headerH * (i + 1) / bands;
+        int t = i * 100 / (bands - 1);
+        int r = 10 + (24 - 10) * t / 100;
+        int g = 19 + (42 - 19) * t / 100;
+        int b = 36 + (78 - 36) * t / 100;
+        HBRUSH band = CreateSolidBrush(RGB(r, g, b));
+        RECT rr = { 0, y0, cr.right, y1 + 1 };
+        FillRect(target, &rr, band);
+        DeleteObject(band);
+    }
+    RECT accent = { 0, S(110), cr.right, S(112) };
+    HBRUSH acc = CreateSolidBrush(RGB(37, 99, 235));
+    FillRect(target, &accent, acc);
+    DeleteObject(acc);
 
-    int badgeW = S(112);
-    RECT rb = { S(600) - badgeW, S(24), S(600), S(52) };
-    COLORREF badgeBg = ui.badgeKind == K_OK ? RGB(220, 252, 231) : RGB(226, 232, 240);
-    FillRound(target, rb, S(13), badgeBg, 0x00FFFFFF);
-    DrawTextIn(target, ui.badge, rb, ui.fBold, Col((Kind)ui.badgeKind), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    RECT rs = { S(30), S(56), S(610), S(80) };
-    DrawTextIn(target, L"自动放回被客户端删除的 hid.dll · 删除后约 50ms 恢复", rs, ui.fSmall,
-        RGB(100, 116, 139), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    // 游戏目录行
-    RECT rl = { S(30), S(88), S(100), S(122) };
-    DrawTextIn(target, L"游戏目录", rl, ui.fSmall, RGB(100, 116, 139), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    FillRound(target, ui.rcEdit, S(5), RGB(255, 255, 255), RGB(203, 213, 225));
-    DrawButton(target, L"选择文件夹", ui.rcBrowse, BTN_BROWSE, 0 /*secondary*/);
-
-    // 状态卡片
-    RECT card = { S(28), S(138), S(592), S(336) };
-    FillRound(target, card, S(8), RGB(255, 255, 255), RGB(226, 232, 240));
-    const wchar_t* labels[5] = { L"游戏目录", L"hid.dll", L"守护进程", L"登录自启", L"备份文件" };
-    std::wstring vals[5] = { ui.gameVal, ui.dllVal, ui.procVal, ui.autoVal, ui.bakVal };
-    int kinds[5] = { ui.gameKind, ui.dllKind, ui.procKind, ui.autoKind, ui.bakKind };
-    for (int i = 0; i < 5; ++i) {
-        int y = S(154 + i * 36);
-        RECT rk = { S(50), y, S(160), y + S(24) };
-        DrawTextIn(target, labels[i], rk, ui.fSmall, RGB(100, 116, 139), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        RECT rv = { S(168), y, S(574), y + S(24) };
-        DrawTextIn(target, vals[i], rv, ui.fSmall, Col((Kind)kinds[i]), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // 图标
+    if (ui.hIconBig) {
+        DrawIconEx(target, S(26), S(23), ui.hIconBig, S(64), S(64), 0, nullptr, DI_NORMAL);
     }
 
-    // 日志卡片
-    RECT lcard = { S(28), S(348), S(592), S(476) };
-    FillRound(target, lcard, S(8), RGB(255, 255, 255), RGB(226, 232, 240));
-    RECT rlh = { S(46), S(354), S(300), S(376) };
-    DrawTextIn(target, L"最近日志", rlh, ui.fSmall, RGB(100, 116, 139), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT rlink = ui.rcLogLink;
-    DrawTextIn(target, L"打开日志文件", rlink, ui.fSmall, RGB(30, 58, 138),
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    RECT rlog = { S(46), S(382), S(574), S(468) };
-    DrawTextIn(target, ui.logText, rlog, ui.fMono, RGB(100, 116, 139), DT_LEFT | DT_TOP | DT_WORDBREAK);
+    // 标题 / 副标题
+    RECT rt = { S(106), S(20), S(470), S(58) };
+    DrawTextIn(target, L"R3nzSkin 注入程序", rt, ui.fTitle, RGB(255, 255, 255),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT rs = { S(108), S(60), S(470), S(84) };
+    DrawTextIn(target, L"英雄联盟换肤 · 按需守护 hid.dll · 版本读取自 hid.dll", rs, ui.fTiny, RGB(158, 176, 204),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    // 按钮
-    DrawButton(target, L"安装并启动守护", ui.rcInstall, BTN_INSTALL, 1 /*primary*/);
+    // 状态徽标
+    RECT rb = { S(480), S(28), S(612), S(58) };
+    COLORREF badgeBg, badgeFg;
+    if (ui.badgeKind == K_OK) {
+        badgeBg = RGB(20, 83, 57); badgeFg = RGB(209, 250, 229);
+    } else if (ui.badgeKind == K_WARN) {
+        badgeBg = RGB(124, 45, 18); badgeFg = RGB(254, 215, 170);
+    } else {
+        badgeBg = RGB(51, 65, 85); badgeFg = RGB(226, 232, 240);
+    }
+    FillRound(target, rb, S(15), badgeBg, 0x00FFFFFF);
+    DrawTextIn(target, ui.badge, rb, ui.fBold, badgeFg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    // ---- 游戏目录 ----
+    RECT rl = { S(28), S(128), S(300), S(150) };
+    DrawTextIn(target, L"游戏目录", rl, ui.fSmall, RGB(100, 116, 139),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    FillRound(target, ui.rcEdit, S(6), RGB(255, 255, 255), RGB(203, 213, 225));
+    DrawButton(target, L"浏览…", ui.rcBrowse, BTN_BROWSE, 0);
+
+    // ---- 状态卡片（4 行：游戏目录 / hid.dll / 后台守护 / 备份文件）----
+    RECT cardShadow = { S(28), S(209), S(612), S(373) };
+    FillRound(target, cardShadow, S(10), RGB(226, 232, 240), 0x00FFFFFF);
+    RECT card = { S(28), S(206), S(612), S(370) };
+    FillRound(target, card, S(10), RGB(255, 255, 255), RGB(226, 232, 240));
+
+    const wchar_t* labels[4] = { L"游戏目录", L"hid.dll", L"后台守护", L"备份文件" };
+    std::wstring vals[4] = { ui.dirVal, ui.dllVal, ui.procVal, ui.bakVal };
+    int kinds[4] = { ui.dirKind, ui.dllKind, ui.procKind, ui.bakKind };
+    for (int i = 0; i < 4; ++i) {
+        int cy = S(216 + i * 36 + 18);
+        if (i > 0) {
+            RECT dv = { S(48), S(216 + i * 36), S(592), S(216 + i * 36) + 1 };
+            HBRUSH db = CreateSolidBrush(RGB(241, 245, 249));
+            FillRect(target, &dv, db);
+            DeleteObject(db);
+        }
+        DrawDot(target, S(48), cy, S(4), Col((Kind)kinds[i]));
+        RECT rk = { S(64), cy - S(12), S(160), cy + S(12) };
+        DrawTextIn(target, labels[i], rk, ui.fSmall, RGB(100, 116, 139),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT rv = { S(168), cy - S(12), S(594), cy + S(12) };
+        DrawTextIn(target, vals[i], rv, ui.fSmall, Col((Kind)kinds[i]),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    // ---- 说明文字（不显示日志内容；hid.dll 自带日志）----
+    RECT rh1 = { S(30), S(384), S(612), S(402) };
+    DrawTextIn(target, L"安装：部署 hid.dll 并在游戏运行期间守护（被删约 50ms 补回，退出即停）。", rh1,
+        ui.fTiny, RGB(100, 116, 139), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    RECT rh2 = { S(30), S(402), S(612), S(420) };
+    DrawTextIn(target, L"日志：由 hid.dll 自行记录（r3nz_dll.log），此处不再重复显示。", rh2,
+        ui.fTiny, RGB(100, 116, 139), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // ---- 按钮 ----
+    DrawButton(target, L"安装", ui.rcInstall, BTN_INSTALL, 1 /*primary*/);
     DrawButton(target, L"刷新状态", ui.rcRefresh, BTN_REFRESH, 0);
-    DrawButton(target, L"打开安装目录", ui.rcOpen, BTN_OPEN, 0);
-    DrawButton(target, L"卸载守护", ui.rcUninstall, BTN_UNINSTALL, 2 /*danger*/);
+    DrawButton(target, L"卸载", ui.rcUninstall, BTN_UNINSTALL, 2 /*danger*/);
 
-    // 消息
-    RECT rm = { S(30), S(544), S(602), S(590) };
+    // ---- 消息 ----
+    RECT rm = { S(30), S(496), S(612), S(548) };
     DrawTextIn(target, ui.msg, rm, ui.fSmall, Col((Kind)ui.msgKind), DT_LEFT | DT_TOP | DT_WORDBREAK);
 }
 
@@ -1143,12 +1544,12 @@ static void DrawButton(HDC dc, const std::wstring& text, const RECT& r, int id, 
     bool pressed = enabled && ui.pressed == id;
     COLORREF bg, fg, border = 0x00FFFFFF;
     if (kind == 1) {
-        bg = pressed ? RGB(23, 45, 110) : (hover ? RGB(30, 64, 175) : RGB(30, 58, 138));
+        bg = pressed ? RGB(30, 64, 175) : (hover ? RGB(29, 78, 216) : RGB(37, 99, 235));
         fg = RGB(255, 255, 255);
     } else if (kind == 2) {
         bg = pressed ? RGB(254, 226, 226) : (hover ? RGB(254, 242, 242) : RGB(255, 255, 255));
-        fg = RGB(220, 38, 38);
-        border = RGB(254, 202, 202);
+        fg = RGB(185, 28, 28);
+        border = RGB(252, 165, 165);
     } else {
         bg = pressed ? RGB(219, 234, 254) : (hover ? RGB(239, 246, 255) : RGB(255, 255, 255));
         fg = RGB(30, 58, 138);
@@ -1158,7 +1559,7 @@ static void DrawButton(HDC dc, const std::wstring& text, const RECT& r, int id, 
         if (kind == 1) bg = RGB(147, 160, 190);
         else fg = RGB(148, 163, 184);
     }
-    FillRound(dc, r, S(6), bg, border);
+    FillRound(dc, r, S(8), bg, border);
     DrawTextIn(dc, text, r, ui.fBold, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
@@ -1173,54 +1574,95 @@ static void DoInstall()
         return;
     }
     if (!FileExists(Join(g_selfDir, L"hid.dll"))) {
-        SetMsg(L"当前文件夹里没有 hid.dll，请把 hid.dll 与 keepalive.exe 放在同一文件夹。", K_DANGER);
+        SetMsg(L"当前文件夹里没有 hid.dll，请把 hid.dll 与本程序放在同一文件夹。", K_DANGER);
         return;
     }
     SetBusy(true);
-    SetMsg(L"正在安装并启动守护…", K_MUTED);
+    SetMsg(L"正在安装：部署 hid.dll 并启动按需守护…", K_MUTED);
     DWORD code = 1;
     RunChild({ L"-Install", L"-GameDir", gd }, code);
     SetBusy(false);
-    UpdateStatus(false);
-    if (code == 0) SetMsg(L"安装完成，守护已在后台运行；以后被删会自动补回。", K_OK);
-    else SetMsg(Format(L"安装失败（退出码 %lu）。可用 keepalive.exe -Install 查看详细输出。", (unsigned long)code), K_DANGER);
+    UpdateStatus(false);   // 安装完成后自动刷新一次
+    if (code == 0) SetMsg(L"安装完成：hid.dll 已部署，后台守护已启动（等待游戏运行；游戏退出后自动结束）。", K_OK);
+    else SetMsg(Format(L"安装失败（退出码 %lu）。可在命令行运行 keepalive.exe -Install 查看详细输出。", (unsigned long)code), K_DANGER);
     InvalidateRect(ui.hwnd, nullptr, FALSE);
     UpdateWindow(ui.hwnd);
 }
 
 static void DoUninstall()
 {
+    wchar_t buf[1024]{};
+    GetWindowTextW(ui.hEdit, buf, _countof(buf));
+    std::wstring gd = Trim(buf);
     int ans = MessageBoxW(ui.hwnd,
-        L"确定要卸载守护吗？\r\n\r\n将停止守护进程、删除登录自启与安装目录。\r\n游戏目录里的 hid.dll 不会被删除。",
+        L"确定要卸载吗？\r\n\r\n将停止后台守护、清理安装目录（含可能存在的启动项），\r\n"
+        L"并删除游戏目录中由本程序放入的 hid.dll。\r\n"
+        L"（其他文件不受影响）",
         L"卸载确认", MB_YESNO | MB_ICONQUESTION);
     if (ans != IDYES) return;
     SetBusy(true);
     SetMsg(L"正在停止守护并清理…", K_MUTED);
     DWORD code = 1;
-    RunChild({ L"-Uninstall" }, code);
+    if (!gd.empty()) RunChild({ L"-Uninstall", L"-GameDir", gd }, code);
+    else RunChild({ L"-Uninstall" }, code);
     SetBusy(false);
-    UpdateStatus(false);
-    if (code == 0) SetMsg(L"已卸载完成。需要时重新点「安装并启动守护」即可。", K_OK);
+    UpdateStatus(false);   // 卸载完成后自动刷新一次
+    if (code == 0) SetMsg(L"已卸载：后台守护、安装目录与游戏目录中由本程序放入的 hid.dll 均已清理。", K_OK);
+    else if (code == 4) SetMsg(L"守护与安装目录已清理，但游戏目录的 hid.dll 未能删除（游戏可能正在运行，关闭游戏后重试卸载）。", K_DANGER);
     else SetMsg(Format(L"卸载未完全成功（退出码 %lu）。请稍后重试。", (unsigned long)code), K_DANGER);
     InvalidateRect(ui.hwnd, nullptr, FALSE);
     UpdateWindow(ui.hwnd);
 }
 
+// 现代文件夹选择对话框（IFileOpenDialog + FOS_PICKFOLDERS），替代旧版树形浏览框。
+static bool PickFolder(std::wstring& out)
+{
+    IFileOpenDialog* dlg = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&dlg));
+    if (FAILED(hr) || !dlg) return false;
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    dlg->SetTitle(L"选择 League of Legends.exe 所在的 Game 目录");
+
+    wchar_t buf[1024]{};
+    if (ui.hEdit) {
+        GetWindowTextW(ui.hEdit, buf, _countof(buf));
+        std::wstring cur = Trim(buf);
+        if (!cur.empty() && DirExists(cur)) {
+            IShellItem* folder = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(cur.c_str(), nullptr, IID_PPV_ARGS(&folder))) && folder) {
+                dlg->SetFolder(folder);
+                folder->Release();
+            }
+        }
+    }
+
+    bool ok = false;
+    if (SUCCEEDED(dlg->Show(ui.hwnd))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p) {
+                out = p;
+                CoTaskMemFree(p);
+                ok = true;
+            }
+            item->Release();
+        }
+    }
+    dlg->Release();
+    return ok;
+}
+
 static void DoBrowse()
 {
-    BROWSEINFOW bi{};
-    bi.hwndOwner = ui.hwnd;
-    bi.lpszTitle = L"选择 League of Legends.exe 所在的 Game 目录";
-    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
-    if (!pidl) return;
-    wchar_t path[MAX_PATH]{};
-    if (SHGetPathFromIDListW(pidl, path)) {
-        SetWindowTextW(ui.hEdit, path);
-        UpdateStatus(false);
-        SetMsg(L"已更新游戏目录。", K_MUTED);
-    }
-    CoTaskMemFree(pidl);
+    std::wstring path;
+    if (!PickFolder(path)) return;
+    SetWindowTextW(ui.hEdit, path.c_str());
+    UpdateStatus(false);
+    SetMsg(L"已更新游戏目录。", K_MUTED);
 }
 
 static void Activate(int id)
@@ -1229,22 +1671,14 @@ static void Activate(int id)
     case BTN_INSTALL: DoInstall(); break;
     case BTN_REFRESH:
         SetBusy(true);
-        UpdateStatus(false);
+        UpdateStatus(true);
         SetBusy(false);
         SetMsg(L"状态已刷新。", K_MUTED);
         InvalidateRect(ui.hwnd, nullptr, FALSE);
         UpdateWindow(ui.hwnd);
         break;
-    case BTN_OPEN:
-        if (DirExists(TargetRoot())) ShellExecuteW(nullptr, L"open", TargetRoot().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        else SetMsg(L"安装目录还不存在：" + TargetRoot() + L"（尚未安装）", K_MUTED);
-        break;
     case BTN_UNINSTALL: DoUninstall(); break;
     case BTN_BROWSE: DoBrowse(); break;
-    case BTN_LOG:
-        if (FileExists(InstalledLog())) ShellExecuteW(nullptr, L"open", L"notepad.exe", InstalledLog().c_str(), nullptr, SW_SHOWNORMAL);
-        else SetMsg(L"还没有日志（守护尚未运行过）。", K_MUTED);
-        break;
     default: break;
     }
     InvalidateRect(ui.hwnd, nullptr, FALSE);
@@ -1255,19 +1689,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CREATE: {
         ui.hwnd = hwnd;
-        CreateFonts();
-        ui.brWhite = CreateSolidBrush(RGB(255, 255, 255));
         HDC dc = GetDC(hwnd);
         ui.dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
         if (dc) ReleaseDC(hwnd, dc);
+        CreateFonts();
         Layout();
+        ui.brWhite = CreateSolidBrush(RGB(255, 255, 255));
+        ui.hIconBig = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+            S(64), S(64), LR_DEFAULTCOLOR);
         ui.hEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-            ui.rcEdit.left + S(4), ui.rcEdit.top + S(4),
-            ui.rcEdit.right - ui.rcEdit.left - S(8), ui.rcEdit.bottom - ui.rcEdit.top - S(8),
+            ui.rcEdit.left + S(8), ui.rcEdit.top + S(6),
+            ui.rcEdit.right - ui.rcEdit.left - S(16), ui.rcEdit.bottom - ui.rcEdit.top - S(12),
             hwnd, (HMENU)1001, g_inst, nullptr);
         SendMessageW(ui.hEdit, WM_SETFONT, (WPARAM)ui.fUi, TRUE);
-        SendMessageW(ui.hEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(4), S(4)));
-        SetTimer(hwnd, 1, 40, nullptr);
+        SendMessageW(ui.hEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(2), S(2)));
+        SetTimer(hwnd, 1, 40, nullptr);   // 首次自动探测游戏目录
+        SetTimer(hwnd, 2, 1200, nullptr); // 轻量实时刷新（安装/卸载外也能跟上状态变化）
         return 0;
     }
     case WM_TIMER:
@@ -1278,7 +1715,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 SetMsg(L"正在查找游戏目录…", K_MUTED);
                 UpdateStatus(true);
                 SetCursor(old);
-                SetMsg(L"准备就绪。点击「安装并启动守护」即可。", K_MUTED);
+                if (!ui.autoFound) SetMsg(L"未自动找到游戏目录，请点「浏览…」选择 League of Legends.exe 所在目录。", K_WARN);
+                else SetMsg(L"准备就绪。确认游戏目录后点「安装」即可。", K_MUTED);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        } else if (wp == 2) {
+            if (!ui.busy) {
+                UpdateStatus(false);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
@@ -1369,14 +1812,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, 1);
+        KillTimer(hwnd, 2);
         if (ui.fTitle) DeleteObject(ui.fTitle);
         if (ui.fUi) DeleteObject(ui.fUi);
         if (ui.fBold) DeleteObject(ui.fBold);
         if (ui.fSmall) DeleteObject(ui.fSmall);
-        if (ui.fMono) DeleteObject(ui.fMono);
+        if (ui.fTiny) DeleteObject(ui.fTiny);
         if (ui.brWhite) DeleteObject(ui.brWhite);
-        ui.fTitle = ui.fUi = ui.fBold = ui.fSmall = ui.fMono = nullptr;
+        if (ui.hIconBig) DestroyIcon(ui.hIconBig);
+        ui.fTitle = ui.fUi = ui.fBold = ui.fSmall = ui.fTiny = nullptr;
         ui.brWhite = nullptr;
+        ui.hIconBig = nullptr;
         PostQuitMessage(0);
         return 0;
     }
@@ -1391,14 +1837,22 @@ static HWND CreateGuiWindow(bool show)
     wc.lpfnWndProc = WndProc;
     wc.hInstance = g_inst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(RGB(248, 250, 252));
-    wc.lpszClassName = L"R3nzSkinKeepAliveGui";
+    wc.hIcon = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    wc.hIconSm = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    wc.hbrBackground = CreateSolidBrush(RGB(244, 246, 251));
+    wc.lpszClassName = L"R3nzSkinInjectorGui";
     RegisterClassExW(&wc);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    int dpi = 96;
-    HDC sdc = GetDC(nullptr);
-    if (sdc) { dpi = GetDeviceCaps(sdc, LOGPIXELSX); ReleaseDC(nullptr, sdc); }
-    RECT wr{ 0, 0, MulDiv(640, dpi, 96), MulDiv(606, dpi, 96) };
+    HWND h = CreateWindowExW(0, wc.lpszClassName, L"R3nzSkin 注入程序", style,
+        0, 0, 100, 100, nullptr, nullptr, g_inst, nullptr);
+    if (!h) return nullptr;
+
+    // WM_CREATE measured the window's real DPI (GetDC(nullptr) reports 96 even
+    // in a DPI-aware process, which used to make the window too small for the
+    // scaled layout and clip the right-hand controls at 125%/150% scaling).
+    RECT wr{ 0, 0, MulDiv(640, ui.dpi > 0 ? ui.dpi : 96, 96), MulDiv(558, ui.dpi > 0 ? ui.dpi : 96, 96) };
     AdjustWindowRectEx(&wr, style, FALSE, 0);
     int winW = wr.right - wr.left;
     int winH = wr.bottom - wr.top;
@@ -1406,10 +1860,7 @@ static HWND CreateGuiWindow(bool show)
     int scrH = GetSystemMetrics(SM_CYSCREEN);
     int px = scrW > winW ? (scrW - winW) / 2 : 0;
     int py = scrH > winH ? (scrH - winH) / 2 : 0;
-    HWND h = CreateWindowExW(0, wc.lpszClassName, L"R3nzSkin 守护", style,
-        px, py, winW, winH,
-        nullptr, nullptr, g_inst, nullptr);
-    if (!h) return nullptr;
+    SetWindowPos(h, nullptr, px, py, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
     if (show) {
         ShowWindow(h, SW_SHOWNORMAL);
         UpdateWindow(h);
@@ -1427,10 +1878,13 @@ static int RunGui(bool selfTest)
     if (selfTest) {
         // 同步填充一次并输出，不进入消息循环
         std::wstring gd = FindGameDir();
-        if (!gd.empty()) SetWindowTextW(ui.hEdit, gd.c_str());
+        if (!gd.empty())         SetWindowTextW(ui.hEdit, gd.c_str());
         UpdateStatus(false);
-        OutLine(Format(L"GUI_SELFTEST OK gamedir=%s watchers=%s backup=%s startup=%s",
-            ui.gameVal.c_str(), ui.procVal.c_str(), ui.bakVal.c_str(), ui.autoVal.c_str()));
+        RECT cr{};
+        GetClientRect(h, &cr);
+        OutLine(Format(L"GUI_SELFTEST OK dpi=%d client=%ldx%ld gamedir=%s dirstat=%s dll=%s watchers=%s backup=%s startup=%s",
+            ui.dpi, (long)cr.right, (long)cr.bottom, gd.c_str(), ui.dirVal.c_str(), ui.dllVal.c_str(),
+            ui.procVal.c_str(), ui.bakVal.c_str(), ui.autoVal.c_str()));
         DestroyWindow(h);
         return 0;
     }
@@ -1470,8 +1924,15 @@ static void ParseArgs(int argc, wchar_t** argv)
         else if (lo == L"-uninstall") g_opt.uninstall = true;
         else if (lo == L"-gui") g_opt.gui = true;
         else if (lo == L"-guiselftest") g_opt.guiSelfTest = true;
-        else if (lo == L"-nostartup") g_opt.noStartup = true;
+        else if (lo == L"-installstartup") g_opt.installStartup = true;
+        else if (lo == L"-nostartup") g_opt.installStartup = false;  // 兼容旧调用：现在默认就不写
+        else if (lo == L"-persistent") g_opt.persistent = true;
         else if (lo == L"-nolaunch") g_opt.noLaunch = true;
+        else if (lo == L"-procname") next(g_opt.procName);
+        else if (lo == L"-gamewaitms") {
+            std::wstring v;
+            if (next(v)) g_opt.gameWaitMs = _wtoi(v.c_str());
+        }
         else if (lo == L"-gamedir") next(g_opt.gameDir);
         else if (lo == L"-backup") next(g_opt.backup);
         else if (lo == L"-targetroot") next(g_opt.targetRoot);
@@ -1490,16 +1951,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 {
     g_inst = inst;
     InitSelfPath();
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
         ParseArgs(argc, argv);
         LocalFree(argv);
     }
-    if (g_opt.watch) return StartWatch();
-    if (g_opt.uninstall) return CmdUninstall();
-    if (g_opt.status) return CmdStatus();
-    if (g_opt.install) return CmdInstall();
-    if (g_opt.gui || g_opt.guiSelfTest) return gui::RunGui(g_opt.guiSelfTest);
-    return gui::RunGui(false);
+    int rc = 0;
+    if (g_opt.watch) rc = StartWatch();
+    else if (g_opt.uninstall) rc = CmdUninstall();
+    else if (g_opt.status) rc = CmdStatus();
+    else if (g_opt.install) rc = CmdInstall();
+    else if (g_opt.gui || g_opt.guiSelfTest) rc = gui::RunGui(g_opt.guiSelfTest);
+    else rc = gui::RunGui(false);
+    CoUninitialize();
+    return rc;
 }

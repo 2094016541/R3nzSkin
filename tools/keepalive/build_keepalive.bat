@@ -1,7 +1,8 @@
 @echo off
 REM ============================================================
-REM  Build keepalive.exe (R3nzSkin hid.dll watchdog + WPF-like GUI).
+REM  Build keepalive.exe (R3nzSkin injector: native Win32 GUI + watchdog).
 REM  ASCII only, CRLF. Output: artifacts\keepalive\keepalive.exe
+REM  Release zip ships this exe as R3nzSkin注入程序.exe (see stage_release.ps1).
 REM
 REM  Usage:
 REM    tools\keepalive\build_keepalive.bat          incremental build
@@ -76,11 +77,15 @@ echo [env] SDK  = %SDKROOT%\%SDKVER%
 
 :env_ready
 set "CFLAGS=/nologo /utf-8 /MT /O2 /W3 /EHsc /std:c++17 /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /DNDEBUG"
-set "LIBS=libcpmt.lib libcmt.lib libvcruntime.lib libucrt.lib user32.lib gdi32.lib shell32.lib ole32.lib advapi32.lib"
+set "LIBS=libcpmt.lib libcmt.lib libvcruntime.lib libucrt.lib user32.lib gdi32.lib shell32.lib ole32.lib advapi32.lib version.lib"
 
 echo [1/3] version resource
-rc /nologo /fo "%OBJ%\keepalive.res" "%ROOT%\tools\keepalive\keepalive.rc"
-if errorlevel 1 goto fail
+REM app.ico is referenced relative to the .rc file, so run rc from its folder.
+pushd "%ROOT%\tools\keepalive"
+rc /nologo /fo "%OBJ%\keepalive.res" "keepalive.rc"
+set "RCERR=%ERRORLEVEL%"
+popd
+if not "%RCERR%"=="0" goto fail
 
 echo [2/3] compile keepalive.cpp
 cl %CFLAGS% /Fo:"%OBJ%\keepalive.obj" /c "%ROOT%\tools\keepalive\keepalive.cpp"

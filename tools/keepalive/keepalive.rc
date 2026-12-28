@@ -1,6 +1,10 @@
 // keepalive.exe version resource. ASCII only, CRLF.
 #include <winver.h>
 
+// Application icon (multi-resolution ICO built by make_icon.ps1 from
+// app-icon.jpg). Resource id 101 -> IDI_APP in keepalive.cpp.
+101 ICON "app.ico"
+
 1 VERSIONINFO
 FILEVERSION     1,3,5,0
 PRODUCTVERSION  1,3,5,0
@@ -15,12 +19,12 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName",      "R3nzSkin CN"
-            VALUE "FileDescription",  "R3nzSkin keepalive"
+            VALUE "FileDescription",  "R3nzSkin Injector"
             VALUE "FileVersion",      "1.3.5.0"
             VALUE "InternalName",     "keepalive"
             VALUE "LegalCopyright",   "MIT License; R3nzSkin CN"
             VALUE "OriginalFilename", "keepalive.exe"
-            VALUE "ProductName",      "R3nzSkin Keepalive"
+            VALUE "ProductName",      "R3nzSkin Injector"
             VALUE "ProductVersion",   "1.3.5.0"
         END
     END

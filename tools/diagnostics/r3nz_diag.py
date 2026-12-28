@@ -225,6 +225,8 @@ def read_reg_lol_path() -> str | None:
 
 
 def sig_log_path() -> str:
+    # R1：r3nz_sig.log 默认不再产生；只有游戏进程环境里显式设置
+    # R3NZSKIN_DIAG_LOG=1 时才写入 %TEMP%\\r3nz_sig.log（单落点、无回退）。
     return os.path.join(os.environ.get("TEMP", "."), "r3nz_sig.log")
 
 

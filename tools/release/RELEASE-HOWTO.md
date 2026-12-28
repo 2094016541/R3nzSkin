@@ -101,20 +101,23 @@ cmd /c "tools\release\package_release.bat v1.0.1"
 | 文件 | 用途 |
 |---|---|
 | `artifacts\release\R3nzSkin-CN-<tag>.zip` | **上传这个** |
-| `artifacts\release\SHA256SUMS.txt` | **也上传这个**（两行：DLL 与 zip 的哈希） |
+| `artifacts\release\SHA256SUMS.txt` | **也上传这个**（三行：`hid.dll`、注入程序 exe、zip 的哈希） |
 
-zip 内只有四个文件：
+zip 内恰好五个文件：
 
 | 文件 | 说明 |
 |---|---|
 | `hid.dll` | 产物本体 |
+| `R3nzSkin注入程序.exe` | 图形界面注入程序（源码/构建产物名 `keepalive.exe`，打包时改名） |
 | `README-使用方法.md` | 安装/卸载/排错，中文 |
 | `安装说明.txt` | 最短安装步骤（防用户不看长文档） |
 | `LICENSE` | MIT，上游许可要求 |
 
-> 脚本会**拒绝打包陈旧构建**：只要有任何 `.cpp`/`.hpp` 比 `hid.dll` 新，
-> 就直接失败。这条检查是有代价的（跑一次目录遍历），但本项目曾经发布过
-> 早于源码的产物，修复成本远高于检查成本。
+> 脚本会检查构建是否陈旧：只要有任何 `.cpp`/`.hpp` 比 `hid.dll` 新，
+> 就会**自动重建 `hid.dll`**（再继续打包）；重建失败则中止。zip 由
+> `tools\release\make_zip.ps1` 逐个显式写入，并在写完后**重新打开压缩包
+> 校验 `hid.dll` 与 `.exe` 都在**；校验失败会删除坏 zip 并报错，避免出现
+> "打包成功但包里没有 exe"。
 
 ### 2.4 提交并打 tag
 
@@ -210,6 +213,7 @@ C:\Python314\python.exe tools\release\ensure_ps1_bom.py "tools\release\*.ps1"
 | 打包脚本报 `'lease:' is not recognized` 之类 | `.bat` 含非 ASCII 或 LF 换行 | 跑 `normalize_bat.py --apply` |
 | `missing source: ...娴ｈ法鏁...` | `.ps1` 缺 UTF-8 BOM | 跑 `ensure_ps1_bom.py --apply` |
 | zip 名是 `R3nzSkin-CN-.zip` | `VERSION` 为空或 tag 参数没传 | 检查 `VERSION` 内容 |
+| 压缩包内没有 exe / `[FAIL] zip verification failed` | 阶段目录缺 exe 或压缩包写入异常 | 看 `[1/4] staging` 是否列出 `R3nzSkin注入程序.exe`；`make_zip.ps1` 会删掉坏 zip 并报错 |
 | 用户报告"解压后没有 hid.dll" | 杀软删了 | 让用户在杀软隔离区恢复，或加白名单 |
 | 用户装了但游戏起不来 | 路径不对 / DLL 与游戏版本不符 | 让用户删掉 `hid.dll` 跑客户端修复，再用对应版本的包 |
 
@@ -220,9 +224,9 @@ C:\Python314\python.exe tools\release\ensure_ps1_bom.py "tools\release\*.ps1"
 - [ ] `build_proxy_full.bat clean` + 重建，输出 `BUILD OK`
 - [ ] `loadtest_full.exe` → `pass=5 fail=0`
 - [ ] `VERSION` 内容与要打的 tag 一致
-- [ ] `package_release.bat` 输出 `RELEASE OK`
-- [ ] zip 内恰好 4 个文件，`hid.dll` 非 0 字节
-- [ ] `SHA256SUMS.txt` 两行，且第 1 行与 `artifacts\proxy\hid.dll` 的哈希一致
+- [ ] `package_release.bat` 输出 `RELEASE OK` 且 `make_zip.ps1` 显示 `verified 5 entries, exe: R3nzSkin注入程序.exe`
+- [ ] zip 内恰好 5 个文件（含 `.exe`），`hid.dll` 非 0 字节
+- [ ] `SHA256SUMS.txt` 三行（hid.dll / 注入程序 exe / zip），第 1 行与 `artifacts\proxy\hid.dll` 的哈希一致
 - [ ] `git status` clean，tag 已推送
 - [ ] Release 附件两个都传了
 - [ ] 在无 VS 的机器上试装一次

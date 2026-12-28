@@ -1,35 +1,32 @@
 #pragma once
 
-// 极小心跳日志：把"走到哪一步"同时写进多个位置。
+// 极小心跳日志：把"走到哪一步"写进一个位置 —— 但只在显式诊断开关打开时。
 //
-// 【为什么需要它】
-// 2026-12-04 12:14 的真机复测里，注入器在装钩后 2000ms 内探测超时、
-// 两种钩子都没触发、`EnumProcessModulesEx` 又被 ACE 拒绝（Win32=5），
-// 结果 **DLL 侧一条证据都没有**（r3nz_sig.log 未生成）。
-//
-// 【2026-12-05 第二次修正：必须写多处】
-// 真机反复出现"日志文件根本不存在"，排查后发现两个成因：
-//   1. `GetTempPathW()` 返回的是**宿主进程**的 TEMP。游戏若从一个被改过
-//      TEMP 的终端（例如 DSH 会话，TEMP=...\Temp\dsh-XXXX）拉起，
-//      日志就落进那个子目录，按老文档的 TEMP 根路径去找必然找不到。
-//   2. 那个 dsh-XXXX 目录会随会话结束被清理，历史证据直接消失
-//      （pid=16116 那次日志就是这么丢的）。
-//
-// 现在每次打点同时写三处，任一处可用即可取到证据：
-//   · %TEMP%\r3nz_dll.log                      —— 常规
-//   · %LOCALAPPDATA%\Temp\r3nz_dll.log         —— TEMP 被重定向时的真实位置
-//   · <本 DLL 所在目录>\r3nz_dll.log            —— 跟着游戏目录走，不会被清理
+// 【R1（降低封号概率研究）：默认静默，显式 opt-in，单一落点】
+// 旧版每次打点无条件同时写三处（%TEMP%、%LOCALAPPDATA%\Temp、DLL 所在目录），
+// 其中 DLL 所在目录在部署形态下就是游戏 Game 目录，会留下长期可见的文件痕迹。
+// 现在改为：
+//   · 默认（环境变量 R3NZSKIN_DIAG_LOG 未设置或不是精确的 "1"）直接返回：
+//     不格式化、不解析路径、不 CreateFileW，不产生任何新文件；
+//   · 只有用户显式设置 R3NZSKIN_DIAG_LOG=1 才写日志；
+//   · 绝不把旧日志文件存在当作开启信号；
+//   · 开启后只写单一位置 %TEMP%\r3nz_dll.log（进程 GetTempPathW）；
+//     写失败就放弃，不再回退 %LOCALAPPDATA%\Temp，更不回退 DLL / 游戏目录。
+// 开关定义在 diag_log.hpp（三个日志实现共用同一常量）。
 //
 // 【约束】本头文件的函数必须能在 DllMain（加载器锁内）安全调用：
-//   · 只用 kernel32 裸 API（CreateFileW / WriteFile / CloseHandle）
+//   · 只用 kernel32 裸 API（GetEnvironmentVariableW / GetTempPathW /
+//     CreateFileW / WriteFile / CloseHandle）
 //   · 不用 CRT（不用 fopen / std::string / std::fopen）
 //   · 不分配堆、不做格式化以外的计算
 //   · 任何失败都静默返回，绝不影响宿主
 //
-// 【用法】只在关键节点打点，不要放进热路径（每次调用要开关最多 3 个文件）。
+// 【用法】只在关键节点打点，不要放进热路径。
 
 #include <Windows.h>
 #include <cstddef>
+
+#include "diag_log.hpp"
 
 namespace r3nz_hb {
 
@@ -47,20 +44,12 @@ namespace r3nz_hb {
 		dst[len] = 0;
 	}
 
-	// 目标路径在首次调用时解析一次（三处），之后复用。
+	// 目标路径在首次调用时解析一次（单一落点），之后复用。
 	// 用 InterlockedCompareExchange 做无锁一次初始化：多线程同时首次打点也不会重复解析。
 	struct paths_t {
 		wchar_t tmp[MAX_PATH]{};
-		wchar_t local[MAX_PATH]{};
-		wchar_t beside[MAX_PATH]{};
 		bool    hasTmp{ false };
-		bool    hasLocal{ false };
-		bool    hasBeside{ false };
-		// 【2026-12-05】初始化完成标志。
-		// 原实现用 CAS 抢到锁的线程填字段，抢不到的线程立刻返回 p ——
-		// 此时 p 可能只填了一半（例如 hasTmp 已置 true 但 tmp 还是空串），
-		// 调用方就会拿空路径去 CreateFileW。这里要求"填完才置 ready"，
-		// 未 ready 时调用方直接放弃本次打点（宁可丢一两行日志，也不用半初始化的路径）。
+		// 初始化完成标志：填完才置 ready，避免调用方拿到半初始化的空路径。
 		volatile LONG ready{ 0 };
 	};
 
@@ -70,13 +59,6 @@ namespace r3nz_hb {
 		static volatile LONG init{ 0 };
 
 		if (::InterlockedCompareExchange(&init, 1, 0) != 0) {
-			// 别人正在/已经初始化。只在 ready 后才返回可用路径。
-			// 未 ready 时返回空对象（三个开关全假），log() 会静默跳过 ——
-			// 宁可丢一两行日志，也不用半初始化的路径去 CreateFileW。
-			//
-			// 这里用 InterlockedOr(&ready, 0) 做一次原子读：
-			// 它在读的同时写回 0，等价于带完整屏障的读取，
-			// 且不依赖 volatile 在优化下的可见性语义。
 			if (::InterlockedOr(&p.ready, 0) == 0) {
 				static paths_t empty{};
 				return empty;
@@ -84,7 +66,8 @@ namespace r3nz_hb {
 			return p;
 		}
 
-		// 1) %TEMP%
+		// R1：只解析一个位置 —— 进程 %TEMP%。不再解析 %LOCALAPPDATA%\Temp，
+		// 也不再解析 DLL 所在目录（部署后即游戏 Game 目录），杜绝回退落盘。
 		wchar_t tmp[MAX_PATH]{};
 		if (::GetTempPathW(MAX_PATH, tmp) > 0) {
 			::lstrcpynW(p.tmp, tmp, MAX_PATH);
@@ -92,35 +75,7 @@ namespace r3nz_hb {
 			p.hasTmp = true;
 		}
 
-		// 2) %LOCALAPPDATA%\Temp
-		wchar_t local[MAX_PATH]{};
-		if (::GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0 && local[0]) {
-			::lstrcpynW(p.local, local, MAX_PATH);
-			append_bounded(p.local, MAX_PATH, L"\\Temp\\r3nz_dll.log");
-			p.hasLocal = true;
-		}
-
-		// 3) 本 DLL 所在目录（GetModuleFileNameW 用本模块句柄拿自己的路径）
-		wchar_t self[MAX_PATH]{};
-		HMODULE hSelf{ nullptr };
-		if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-			| GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-			reinterpret_cast<LPCWSTR>(&paths), &hSelf) && hSelf) {
-			if (::GetModuleFileNameW(hSelf, self, MAX_PATH) > 0) {
-				// 截到最后一个反斜杠
-				int cut{ -1 };
-				for (int i{ 0 }; self[i]; ++i)
-					if (self[i] == L'\\') cut = i;
-				if (cut > 0) {
-					self[cut + 1] = 0;
-					::lstrcpynW(p.beside, self, MAX_PATH);
-					append_bounded(p.beside, MAX_PATH, L"r3nz_dll.log");
-					p.hasBeside = true;
-				}
-			}
-		}
-
-		// 全部字段填完才公开 ready，供并发调用者安全读取。
+		// 字段填完才公开 ready，供并发调用者安全读取。
 		::InterlockedExchange(&p.ready, 1);
 		return p;
 	}
@@ -141,10 +96,14 @@ namespace r3nz_hb {
 		::CloseHandle(h);
 	}
 
-	// 把一行动点写到全部可用位置。
+	// 把一行动点写到唯一位置（%TEMP%\r3nz_dll.log）；默认关闭时直接返回。
 	inline void log(const char* tag, const char* detail = nullptr) noexcept
 	{
 		if (!tag)
+			return;
+
+		// R1：诊断写盘默认静默；只有显式 R3NZSKIN_DIAG_LOG=1 才继续。
+		if (!r3nz_diag::log_enabled())
 			return;
 
 		// 时间戳：用 GetLocalTime，不碰 CRT 的 time()/localtime()
@@ -235,34 +194,10 @@ namespace r3nz_hb {
 			if (victim) { victim->hash = h; victim->tick = nowTick; }
 		}
 
+		// R1：单一落点，写失败也不回退其它目录。
 		const auto& p{ paths() };
-
-		// 【2026-12-05】三个落点可能**指向同一个文件**，必须去重。
-		//
-		// 实测：本机 %TEMP% 与 %LOCALAPPDATA%\Temp 是同一个目录，
-		// 于是 p.tmp 与 p.local 完全相同，同一行被写了两次 ——
-		// 真机日志里 174 行 = 87 条唯一行 × 2，看起来像"重复初始化"，
-		// 实际只是重复写盘，会误导排查。
-		//
-		// 用指针相等做判重：同一目录拼出的路径字符串必然一致。
-		const wchar_t* written[3]{ nullptr, nullptr, nullptr };
-		int writtenCount{ 0 };
-
-		const auto emit = [&](const wchar_t* path, bool enabled) noexcept {
-			if (!enabled || !path || !path[0])
-				return;
-			for (int i{ 0 }; i < writtenCount; ++i) {
-				if (::lstrcmpW(written[i], path) == 0)
-					return;          // 已经写过这个文件
-			}
-			if (writtenCount < 3)
-				written[writtenCount++] = path;
-			write_one(path, buf, len);
-		};
-
-		emit(p.tmp, p.hasTmp);
-		emit(p.local, p.hasLocal);
-		emit(p.beside, p.hasBeside);
+		if (p.hasTmp)
+			write_one(p.tmp, buf, len);
 	}
 
 	// 【2026-12-06 清理】diag_requested() 已删除。

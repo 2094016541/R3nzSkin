@@ -44,12 +44,13 @@
 3. **关闭游戏**（含客户端），把 `hid.dll` 复制到游戏的 `Game` 目录
    默认类似 `D:\Game\weGameApps\英雄联盟\Game\`
    （判断对不对：那个目录里应该有 `League of Legends.exe`）
-4. **建议顺手做一次**：右键 `keepalive.exe` → 以管理员身份运行（打开图形界面，点「安装并启动守护」）。
+4. **建议顺手做一次**：右键 `R3nzSkin注入程序.exe` → 以管理员身份运行（打开图形界面；会自动识别游戏目录并显示 `hid.dll` 版本，版本号读自 `hid.dll` 文件本身：`1.3.5.0` 显示为 `1.3.5`）。
    客户端会在**启动游戏时**把 `Game\hid.dll` 当多余文件删掉（issue #1），
-   这一步让它被删后约 50ms 自动补回。**不需要装 Python。**
+   点界面上的「安装」后，后台守护会在游戏运行期间把被删的文件约 50ms 内自动补回（默认不写登录自启）。**不需要装 Python。**
+   以后 `hid.dll` 更新时只需把新 `hid.dll` 放进游戏目录，注入程序无需重新下载。
 5. 启动游戏，进对局，按 `Insert` 打开菜单
 
-卸载：删掉游戏 `Game` 目录下的 `hid.dll`。
+卸载：在界面点「卸载」（停止守护、清理安装目录，并删除游戏目录中由本程序放入的 `hid.dll`；官方/其他 `hid.dll` 不会动）。
 若删完游戏起不来，用游戏客户端自带的「修复」功能恢复。
 
 压缩包内：
@@ -57,7 +58,7 @@
 | 文件 | 说明 |
 |---|---|
 | `hid.dll` | 产物 |
-| `keepalive.exe` | 单文件守护程序 + 图形界面：安装 / 状态 / 卸载（不需要 Python、PowerShell 脚本）；同时兼容命令行 `-Install / -Watch / -Status / -Uninstall` |
+| `R3nzSkin注入程序.exe` | 单文件图形界面（源码/构建产物内部名 `keepalive.exe`）：自动识别游戏目录、显示 `hid.dll` 版本、安装 / 刷新状态 / 卸载（不需要 Python、PowerShell 脚本）；兼容命令行 `-Install / -Watch / -Status / -Uninstall` |
 | `README-使用方法.md` | 完整说明 |
 | `安装说明.txt` | 最短步骤 |
 | `LICENSE` | MIT |
@@ -169,6 +170,19 @@ VERDICT: PASS - merged DLL loads and forwards correctly.
 
 ### 4.2 真机验证
 
+> **R1 起诊断日志默认关闭**：正常运行不写任何日志文件。要做下面的真机验证，
+> 先在**启动游戏的那个环境**里显式打开开关（只对本次进程生效）：
+>
+> ```powershell
+> $env:R3NZSKIN_DIAG_LOG = "1"
+> # 然后从同一个终端启动游戏；验证完关掉终端或 Remove-Item Env:R3NZSKIN_DIAG_LOG
+> ```
+>
+> 开关只接受精确值 `1`；不设或设成别的值都等同关闭。开启后只写一个位置
+> `%TEMP%`（按游戏进程的 `GetTempPathW`），写不进去就放弃，**不会**回退到
+> `%LOCALAPPDATA%\Temp` 或 `hid.dll` 所在目录。既有旧日志不会被删除，但新构建
+> 默认不会再追加。
+
 ```powershell
 # 重置日志基线（关键：否则旧对局日志会污染判读）
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\log_mark.ps1
@@ -180,16 +194,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\report_log
 
 ### 4.3 日志在哪
 
-DLL 按顺序尝试三个位置，实际只写第一个能用的：
+默认（未设置 `R3NZSKIN_DIAG_LOG=1`）：**不写任何日志**，三类诊断文件都不产生、
+不追加：
 
-| 顺序 | 路径 |
-|---|---|
-| 1 | `%TEMP%\r3nz_dll.log` |
-| 2 | `%LOCALAPPDATA%\Temp\r3nz_dll.log` |
-| 3 | `<DLL 所在目录>\r3nz_dll.log` |
+| 文件 | 来源 | 默认 |
+|---|---|---|
+| `%TEMP%\r3nz_dll.log` | `R3nzSkin/heartbeat.hpp` 心跳/功能日志 | 静默 |
+| `%TEMP%\r3nz_sig.log` | `R3nzSkin/memory.cpp` 特征码扫描报告 | 静默 |
+| `%TEMP%\r3nz_proxy_attach_<pid>.log` | `tools/proxy/hid_proxy.cpp` 代理心跳 | 静默 |
 
-> 若游戏从被改过 `TEMP` 的终端拉起，日志会落进那个子目录。
-> 按老路径找不到时，去 `%LOCALAPPDATA%\Temp` 找。
+显式设置 `R3NZSKIN_DIAG_LOG=1` 后，每个文件只写**一个**位置：
+`%TEMP%\<上面文件名>`（`%TEMP%` 指游戏进程的 `GetTempPathW()`）。
+写入失败即放弃，不回退到 `%LOCALAPPDATA%\Temp` 或 DLL/游戏目录。
+若游戏从被改过 `TEMP` 的终端拉起，日志会落进那个子目录——这是唯一落点。
+
+> 旧构建写下的 `%LOCALAPPDATA%\Temp\r3nz_*.log`、`<DLL 所在目录>\r3nz_dll.log`
+> 以及 `Documents\R3nzSkin\` 下的旧配置可能仍在磁盘上；它们不是开关，也不会
+> 让新构建恢复写盘。需要清理请手动删除。详细步骤见
+> `docs/26-用户维护手册.md`（或 `docs/分支-research-ban-risk-reduction-研究降低封号概率/` 下的操作说明）。
 
 ### 4.4 关键日志行
 
@@ -212,7 +234,7 @@ DLL 按顺序尝试三个位置，实际只写第一个能用的：
 |---|---|
 | **不确定装的是哪一版** | `hid.dll` 右键属性 → 详细信息 → 文件版本；或看菜单底部（应显示 `v1.3.5`） |
 | 进游戏无菜单 | 日志有无 `FIRST CALL`；`hid.dll` 是否还在、哈希是否与 release 一致 |
-| **玩一段时间后菜单没了 / 文件消失** | `Game\hid.dll` 不在客户端文件清单里，**启动游戏时的预检就会删它**（issue #1），不只是手动「修复」时才删。**不需要 Python**：右键 `artifacts\keepalive\keepalive.exe`（发布包内为 `keepalive.exe`）以管理员身份运行 → 在图形界面点「安装并启动守护」，之后删了会自动补回（实测约 60–75ms），源码/构建见 `tools\keepalive\`。开发机可用 `r3nz_keepalive.py --watch`。机制见 `docs\38`、`docs\48` |
+| **玩一段时间后菜单没了 / 文件消失** | `Game\hid.dll` 不在客户端文件清单里，**启动游戏时的预检就会删它**（issue #1），不只是手动「修复」时才删。**不需要 Python**：右键 `artifacts\keepalive\keepalive.exe`（发布包内为 `R3nzSkin注入程序.exe`）以管理员身份运行 → 在图形界面点「安装」，之后游戏运行期间被删会自动补回（实测约 60–100ms），源码/构建见 `tools\keepalive\`。机制见 `docs\38`、`docs\48` |
 | 菜单出来但皮肤不变 | `render: calling init()`、是否选了默认皮肤 |
 | 进对局卡住几秒 | `list probe: BEGIN` 的 tid 是否等于 Present 的 tid |
 | 皮肤选了没反应 | 是否选了「默认」；`change_skin: dispatch` 的 `layoutOk` 是否为 1 |

@@ -13,6 +13,9 @@
 #
 # ASCII only. Run from the repo root:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\log_mark.ps1
+#
+# R1: diagnostic logs are opt-in (R3NZSKIN_DIAG_LOG=1) and single-location
+# (GetTempPathW of the process). Without the switch no new bytes are appended.
 
 $ErrorActionPreference = 'SilentlyContinue'
 
