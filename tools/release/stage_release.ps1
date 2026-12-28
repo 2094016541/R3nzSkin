@@ -37,10 +37,10 @@ $dllPath     = Join-Path $RepoRoot 'artifacts\proxy\hid.dll'
 $guidePath   = Join-Path $RepoRoot 'tools\release\user-guide.md'
 $notePath    = Join-Path $RepoRoot 'tools\release\install_note.txt'
 $licensePath = Join-Path $RepoRoot 'LICENSE'
-# 守护脚本随包发布：用户的机器上通常没有 Python，靠这两个文件自助恢复
-# 被客户端删掉的 hid.dll（见 docs/38）。它们是普通数据文件，不是构建产物。
-$keepPs1Path = Join-Path $RepoRoot 'tools\diagnostics\keepalive.ps1'
-$keepCmdPath = Join-Path $RepoRoot 'tools\diagnostics\keepalive.cmd'
+# 守护程序随包发布：用户机器上通常没有 Python，用单文件 keepalive.exe 自助恢复
+# 被客户端删掉的 hid.dll（图形界面 + 命令行，源码见 tools/keepalive/）。
+# 它由 tools\keepalive\build_keepalive.bat 构建到 artifacts\keepalive\。
+$keepExePath = Join-Path $RepoRoot 'artifacts\keepalive\keepalive.exe'
 
 # Names as they should appear to the user inside the zip.
 $targets = @(
@@ -48,8 +48,7 @@ $targets = @(
     @{ Src = $guidePath; Name = 'README-使用方法.md' },
     @{ Src = $notePath;  Name = '安装说明.txt' },
     @{ Src = $licensePath; Name = 'LICENSE' },
-    @{ Src = $keepPs1Path; Name = 'keepalive.ps1' },
-    @{ Src = $keepCmdPath; Name = 'keepalive.cmd' }
+    @{ Src = $keepExePath; Name = 'keepalive.exe' }
 )
 
 foreach ($t in $targets) {

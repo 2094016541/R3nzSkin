@@ -11,7 +11,7 @@
 | 文件 | 必需吗 | 作用 |
 |---|---|---|
 | `hid.dll` | **必需** | 产品本体，复制到游戏 `Game\` 目录 |
-| `keepalive.cmd` + `keepalive.ps1` | 可选，**强烈建议** | 文件被客户端删掉时自动补回 |
+| `keepalive.exe` | 可选，**强烈建议** | 单文件守护程序（图形界面）：文件被客户端删掉时自动补回 |
 
 | 项 | 要求 |
 |---|---|
@@ -20,7 +20,7 @@
 | 权限 | 能往游戏目录写文件（可能需要管理员） |
 
 **不需要**装 Visual Studio，**不需要**注入器或启动器。
-两个守护脚本用的是 Windows 自带的 PowerShell，**也不需要装 Python**。
+守护程序是单个原生 Windows 可执行文件，**不需要装 Python 或 PowerShell 脚本**。
 
 ---
 
@@ -67,23 +67,19 @@ certutil -hashfile "D:\Game\weGameApps\英雄联盟\Game\hid.dll" SHA256
 国服客户端在**启动游戏时**就会把 `Game\hid.dll` 当多余文件删掉（issue #1），
 不只是手动点「修复」时才删。做完这一步就不用再管这件事。
 
-1. 解压后让 `hid.dll`、`keepalive.cmd`、`keepalive.ps1` 待在**同一个文件夹**
-2. **右键 `keepalive.cmd` → 以管理员身份运行**，打开图形界面
+1. 解压后让 `hid.dll`、`keepalive.exe` 待在**同一个文件夹**
+2. **右键 `keepalive.exe` → 以管理员身份运行**，打开图形界面
 3. 点「安装并启动守护」，直到界面提示「安装完成」、右上角变成「守护运行中」即可
 
 它做四件事：备份 `hid.dll` → 放回游戏目录 → 加登录自启 → 后台起守护。
 之后文件被删会在约 50ms 内补回。
 
-| 命令 | 作用 |
+| 操作 | 作用 |
 |---|---|
-| 双击 `keepalive.cmd` | 打开图形界面（点「安装并启动守护」） |
+| 双击 `keepalive.exe` | 打开图形界面（点「安装并启动守护」） |
 | 界面「刷新状态」/「卸载守护」 | 查看状态 / 取消自启并卸载（可手动选择游戏目录） |
-| `keepalive.cmd -Status` | 命令行查看当前状态（与界面等价） |
-| `keepalive.cmd -Uninstall` | 命令行卸载 |
-
-> 一定要用 `keepalive.cmd` 启动，**不要**直接双击 `.ps1` ——
-> 双击 `.ps1` 默认是用记事本打开。`.cmd` 里已经带好 `-ExecutionPolicy Bypass`，
-> 所以不会遇到「未数字签名，已阻止运行」的提示。
+| `keepalive.exe -Status` | 命令行查看当前状态（与界面等价） |
+| `keepalive.exe -Uninstall` | 命令行卸载 |
 
 > 升级 `hid.dll` 时：把新文件拷进游戏目录即可，**不需要重跑安装**，
 > 守护会自动把备份换成新版。
@@ -112,7 +108,7 @@ certutil -hashfile "D:\Game\weGameApps\英雄联盟\Game\hid.dll" SHA256
 先停掉守护（否则它会把文件补回来）：
 
 ```
-keepalive.cmd -Uninstall
+keepalive.exe -Uninstall
 ```
 
 然后删掉游戏 `Game` 目录下的 `hid.dll`。
@@ -190,8 +186,7 @@ MIT，与上游 R3nzSkin 一致。
 | 文件 | 说明 |
 |---|---|
 | `hid.dll` | 产品本体，复制到游戏 `Game\` 目录 |
-| `keepalive.cmd` | 守护图形界面入口，右键以管理员身份运行 |
-| `keepalive.ps1` | 守护本体 + WPF 界面（安装 / 运行 / 状态 / 卸载都在这里） |
+| `keepalive.exe` | 单文件守护程序 + 图形界面（安装 / 运行 / 状态 / 卸载都在这里） |
 | `README-使用方法.md` | 本文件 |
 | `安装说明.txt` | 最短安装步骤 |
 | `LICENSE` | MIT 许可证 |

@@ -44,7 +44,7 @@
 3. **关闭游戏**（含客户端），把 `hid.dll` 复制到游戏的 `Game` 目录
    默认类似 `D:\Game\weGameApps\英雄联盟\Game\`
    （判断对不对：那个目录里应该有 `League of Legends.exe`）
-4. **建议顺手做一次**：右键 `keepalive.cmd` → 以管理员身份运行（打开图形界面，点「安装并启动守护」）。
+4. **建议顺手做一次**：右键 `keepalive.exe` → 以管理员身份运行（打开图形界面，点「安装并启动守护」）。
    客户端会在**启动游戏时**把 `Game\hid.dll` 当多余文件删掉（issue #1），
    这一步让它被删后约 50ms 自动补回。**不需要装 Python。**
 5. 启动游戏，进对局，按 `Insert` 打开菜单
@@ -57,8 +57,7 @@
 | 文件 | 说明 |
 |---|---|
 | `hid.dll` | 产物 |
-| `keepalive.cmd` | 守护图形界面入口：右键以管理员身份运行，双击打开 WPF 窗口（安装 / 状态 / 卸载，不需要 Python） |
-| `keepalive.ps1` | 守护本体 + WPF 界面；兼容命令行 `-Install / -Watch / -Status / -Uninstall` |
+| `keepalive.exe` | 单文件守护程序 + 图形界面：安装 / 状态 / 卸载（不需要 Python、PowerShell 脚本）；同时兼容命令行 `-Install / -Watch / -Status / -Uninstall` |
 | `README-使用方法.md` | 完整说明 |
 | `安装说明.txt` | 最短步骤 |
 | `LICENSE` | MIT |
@@ -213,7 +212,7 @@ DLL 按顺序尝试三个位置，实际只写第一个能用的：
 |---|---|
 | **不确定装的是哪一版** | `hid.dll` 右键属性 → 详细信息 → 文件版本；或看菜单底部（应显示 `v1.3.5`） |
 | 进游戏无菜单 | 日志有无 `FIRST CALL`；`hid.dll` 是否还在、哈希是否与 release 一致 |
-| **玩一段时间后菜单没了 / 文件消失** | `Game\hid.dll` 不在客户端文件清单里，**启动游戏时的预检就会删它**（issue #1），不只是手动「修复」时才删。**不需要 Python**：右键 `tools\diagnostics\keepalive.cmd` 以管理员身份运行 → 在图形界面点「安装并启动守护」，之后删了会自动补回（实测 55–93ms）。开发机可用 `r3nz_keepalive.py --watch`（35–48ms）。机制见 `docs\38` |
+| **玩一段时间后菜单没了 / 文件消失** | `Game\hid.dll` 不在客户端文件清单里，**启动游戏时的预检就会删它**（issue #1），不只是手动「修复」时才删。**不需要 Python**：右键 `artifacts\keepalive\keepalive.exe`（发布包内为 `keepalive.exe`）以管理员身份运行 → 在图形界面点「安装并启动守护」，之后删了会自动补回（实测约 60–75ms），源码/构建见 `tools\keepalive\`。开发机可用 `r3nz_keepalive.py --watch`。机制见 `docs\38`、`docs\48` |
 | 菜单出来但皮肤不变 | `render: calling init()`、是否选了默认皮肤 |
 | 进对局卡住几秒 | `list probe: BEGIN` 的 tid 是否等于 Present 的 tid |
 | 皮肤选了没反应 | 是否选了「默认」；`change_skin: dispatch` 的 `layoutOk` 是否为 1 |

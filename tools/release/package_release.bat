@@ -61,6 +61,20 @@ if not exist "%ROOT%\LICENSE" (
     exit /b 1
 )
 
+REM ---- build keepalive.exe (watchdog + GUI, single exe) --------------
+if exist "%ROOT%\tools\keepalive\build_keepalive.bat" (
+    echo [0/4] building keepalive.exe
+    call "%ROOT%\tools\keepalive\build_keepalive.bat" >nul
+    if errorlevel 1 (
+        echo [FAIL] keepalive.exe build failed - run tools\keepalive\build_keepalive.bat to see why
+        exit /b 1
+    )
+)
+if not exist "%ROOT%\artifacts\keepalive\keepalive.exe" (
+    echo [FAIL] keepalive.exe not found: %ROOT%\artifacts\keepalive\keepalive.exe
+    exit /b 1
+)
+
 REM ---- refuse to ship a stale build ---------------------------------
 REM The DLL must not be older than any source file, otherwise the zip would
 REM carry code that predates the commit being released.
@@ -100,7 +114,7 @@ REM the zip lets the user verify the download before opening it.
 REM Every payload file that ends up executable/user-visible gets a line, so a
 REM user can also verify the keepalive scripts they are told to run.
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$items=@(@('%DLL%','hid.dll'),@('%ROOT%\tools\diagnostics\keepalive.ps1','keepalive.ps1'),@('%ROOT%\tools\diagnostics\keepalive.cmd','keepalive.cmd'));" ^
+  "$items=@(@('%DLL%','hid.dll'),@('%ROOT%\artifacts\keepalive\keepalive.exe','keepalive.exe'));" ^
   "$lines=foreach($i in $items){ $h=(Get-FileHash -LiteralPath $i[0] -Algorithm SHA256).Hash.ToLower(); $h + '  ' + $i[1] };" ^
   "Set-Content -LiteralPath '%REL%\SHA256SUMS.txt' -Value $lines -Encoding ASCII"
 if errorlevel 1 goto fail

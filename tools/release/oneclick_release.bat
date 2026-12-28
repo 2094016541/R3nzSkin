@@ -83,6 +83,16 @@ for %%f in ("%DLL%") do echo   hid.dll  %%~zf bytes
 del /q "%BAK%" >nul 2>&1
 echo.
 
+echo [3b/4] build keepalive.exe
+call "%ROOT%\tools\keepalive\build_keepalive.bat"
+if errorlevel 1 goto fail
+if not exist "%ROOT%\artifacts\keepalive\keepalive.exe" (
+    echo [FAIL] keepalive build reported success but no exe was produced
+    goto fail
+)
+for %%f in ("%ROOT%\artifacts\keepalive\keepalive.exe") do echo   keepalive.exe  %%~zf bytes
+echo.
+
 echo [4/4] verify
 call :verify_dll
 if errorlevel 1 goto fail

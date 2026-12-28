@@ -12,6 +12,13 @@ R3nzSkin 国服换肤
 4. 按 Insert 打开菜单，在「全局皮肤」里选皮肤。
    PageUp = 上一个皮肤，PageDown = 下一个皮肤。
 
+自动补回（可选，强烈建议）
+--------------------------
+游戏启动时客户端可能会删除 Game\hid.dll（issue #1）。
+让 hid.dll 与 keepalive.exe 待在同一个文件夹，右键 keepalive.exe ->
+以管理员身份运行，在图形界面点「安装并启动守护」即可。
+之后 hid.dll 被删会在约 50-70ms 内自动补回；无需 Python，无需脚本。
+
 卸载
 ----
 删除游戏 Game 目录下的 hid.dll 即可。
