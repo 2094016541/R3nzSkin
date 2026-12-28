@@ -471,15 +471,26 @@ static std::wstring FindGameDir()
         if (DirExists(r)) ScanForGame(r, 0, 6, cands);
     }
     if (cands.empty()) return L"";
-    // A machine can have two League installs (Riot client + WeGame). Picking
-    // purely by League of Legends.exe mtime selected the unused one and made
-    // the UI report "hid.dll missing" while the DLL was present in the Game
-    // folder the user actually plays. Prefer the install that already carries
-    // OUR hid.dll; fall back to the most recently updated install.
+    // Rank candidate installs:
+    //   1. already carries OUR hid.dll (the user is actively using it)
+    //   2. 国服路径（WeGameApps / WeGame / 英雄联盟 / 腾讯）
+    //   3. 外服路径（Riot Games / Riot Client）扣分，避免默认选到外服
+    //   4. 同分取 League of Legends.exe 较新的安装
     auto score = [](const std::pair<std::wstring, FILETIME>& c) -> int {
+        int s = 0;
         std::wstring dll = Join(c.first, L"hid.dll");
-        if (!FileExists(dll)) return 0;
-        return IsOurBuild(dll) ? 1 : 0;
+        if (FileExists(dll) && IsOurBuild(dll)) s += 100;
+        std::wstring lo = Lower(c.first);
+        if (lo.find(L"wegame") != std::wstring::npos ||
+            lo.find(L"英雄联盟") != std::wstring::npos ||
+            lo.find(L"腾讯") != std::wstring::npos) {
+            s += 60;
+        }
+        if (lo.find(L"riot games") != std::wstring::npos ||
+            lo.find(L"riot client") != std::wstring::npos) {
+            s -= 60;
+        }
+        return s;
     };
     auto best = cands.begin();
     int bestScore = score(*best);
@@ -1242,9 +1253,10 @@ static int CmdInstall()
             DeleteFileW(tmpDeploy.c_str());
             if (ce == 0) ce = ERROR_ACCESS_DENIED;
             OutLine(Format(L"[FAIL] 写入游戏目录 hid.dll 失败（错误 %lu：%s）：%s", (unsigned long)ce,
-                ce == ERROR_ACCESS_DENIED ? L"拒绝访问，可能被安全软件拦截或游戏正在运行" : L"写入失败",
+                ce == ERROR_ACCESS_DENIED ? L"拒绝访问，可能被占用、安全软件或目录权限拦截" : L"写入失败",
                 dst.c_str()));
-            OutLine(L"       请关闭游戏，并将本程序与 hid.dll 加入杀毒软件白名单，或右键以管理员身份运行。");
+            OutLine(L"       请关闭游戏后重试；仍失败请把本程序文件夹复制到桌面等普通目录再运行（不要在项目/构建目录内运行），");
+            OutLine(L"       或右键以管理员身份运行。");
             deployOk = false;
         } else {
             OutLine(L"已放回：" + dst);
@@ -1790,7 +1802,7 @@ static std::wstring CodeHint(DWORD code)
     case 6:  return L"无法写入安装目录（可能被安全软件拦截），请加白名单或以管理员身份运行";
     case 8:  return L"写入安装目录失败（可能被安全软件拦截）";
     case 9:  return L"写入配置文件失败";
-    case 10: return L"无法把 hid.dll 写入游戏目录（可能被占用或被安全软件拦截），请关闭游戏并加白名单/以管理员运行";
+    case 10: return L"无法把 hid.dll 写入游戏目录（被拒绝/占用）。请关闭游戏；若仍失败，把本程序文件夹复制到桌面等普通目录再运行，或右键以管理员身份运行";
     case 11: return L"后台守护启动失败（可能被安全软件拦截）";
     default: return Format(L"退出码 %lu", (unsigned long)code);
     }
