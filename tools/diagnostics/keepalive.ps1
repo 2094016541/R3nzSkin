@@ -6,9 +6,10 @@ keepalive.ps1 -- R3nzSkin 的 hid.dll 守护（安装 + 运行，单文件）。
 issue #1 反馈：客户端在**启动游戏时**就会删掉 Game\hid.dll（不只是手动点「修复」）。
 用户态挡不住删除（根因见 docs/38），只能"删了立刻放回"。
 
-## 一个文件，四种用法
+## 一个文件，多种用法
 
-  双击同目录的 keepalive.cmd          -> 安装（等价于 -Install）
+  双击同目录的 keepalive.cmd          -> 图形界面（推荐；一键安装 / 查看状态 / 卸载）
+  keepalive.ps1 -Gui                  -> 图形界面（同上）
   keepalive.ps1 -Install              -> 备份 hid.dll、写登录自启、放回、后台起守护
   keepalive.ps1 -Watch                -> 守护本体（由安装器/启动项调用）
   keepalive.ps1 -Status               -> 只报告状态，不写任何文件
@@ -39,6 +40,9 @@ param(
     [switch]$Watch,
     [switch]$Status,
     [switch]$Uninstall,
+    [switch]$Gui,
+    # 仅用于自动化回归：构建界面并刷新一次状态后立刻退出（不显示窗口）
+    [switch]$GuiSelfTest,
     [string]$GameDir = '',
     [string]$Backup = '',
     [string]$TargetRoot = '',
@@ -346,10 +350,14 @@ function Start-Install {
 function Get-KeepaliveProcesses {
     try {
         $selfPid = [int]$PID
+        # 只统计真正的守护进程（命令行含 -Watch 的 powershell）。GUI 窗口、
+        # -Status/-Install 调用者虽然命令行里也有 keepalive.ps1，但不是守护；
+        # 不过滤的话 GUI 打开时 -Uninstall 会把它误认为守护而空等 2 秒。
         return @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop |
             Where-Object {
                 $_.CommandLine -and
                 ($_.CommandLine -match 'keepalive\.ps1') -and
+                ($_.CommandLine -match '(?i)\s-Watch\b') -and
                 ([int]$_.ProcessId -ne $selfPid)
             })
     } catch {
@@ -442,9 +450,504 @@ function Invoke-Uninstall {
     Write-Host '本窗口会自行关闭，之后即可删除 keepalive.cmd / keepalive.ps1 所在文件夹。'
 }
 
+# ---------------------------------------------------------------- 图形界面（WPF）
+
+# WPF 界面（Windows PowerShell 5.1 自带PresentationFramework，零外部依赖）。
+# 所有实际动作仍由本文件的 -Install / -Status / -Uninstall 子进程完成，
+# GUI 只负责展示与转发，这样命令行用法与自动化测试完全不受影响。
+
+function Invoke-KeepaliveCli {
+    param([string[]]$CliArgs)
+    $all = @('-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath) + $CliArgs
+    $out = & powershell.exe @all 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    return [pscustomobject]@{ Code = $code; Output = (($out -as [string]).Trim()) }
+}
+
+function Set-GuiMessage {
+    param([string]$Text, [string]$Kind = 'muted')
+    $brush = $script:WpfBrushMuted
+    if ($Kind -eq 'ok') { $brush = $script:WpfBrushOk }
+    elseif ($Kind -eq 'warn') { $brush = $script:WpfBrushWarn }
+    elseif ($Kind -eq 'err') { $brush = $script:WpfBrushDanger }
+    $script:WpfTxtMsg.Text = $Text
+    $script:WpfTxtMsg.Foreground = $brush
+}
+
+function Update-GuiPump {
+    try {
+        $script:WpfWindow.UpdateLayout()
+        $script:WpfWindow.Dispatcher.Invoke(
+            [System.Windows.Threading.DispatcherPriority]::Render,
+            [Action]{})
+    } catch {}
+}
+
+function Set-GuiBusy {
+    param([bool]$Busy)
+    $enabled = -not $Busy
+    $script:WpfBtnInstall.IsEnabled = $enabled
+    $script:WpfBtnRefresh.IsEnabled = $enabled
+    $script:WpfBtnOpenDir.IsEnabled = $enabled
+    $script:WpfBtnUninstall.IsEnabled = $enabled
+    $script:WpfBtnBrowse.IsEnabled = $enabled
+    $script:WpfWindow.Cursor = if ($Busy) {
+        [System.Windows.Input.Cursors]::Wait
+    } else {
+        [System.Windows.Input.Cursors]::Arrow
+    }
+    Update-GuiPump
+}
+
+function Update-GuiStatus {
+    $gd = $script:WpfTxtGameDir.Text.Trim()
+    if (-not $gd) {
+        try { $gd = Find-GameDir } catch { $gd = '' }
+    }
+    if ($gd) {
+        $script:WpfTxtGameVal.Text = $gd
+        $script:WpfTxtGameVal.Foreground = $script:WpfBrushText
+        $dll = Join-Path $gd 'hid.dll'
+        if ([IO.File]::Exists($dll)) {
+            $len = (Get-Item -LiteralPath $dll).Length
+            if (Test-IsOurBuild $dll) {
+                $script:WpfTxtDllVal.Text = ("存在 · {0:N0} 字节 · 我们的构建" -f $len)
+                $script:WpfTxtDllVal.Foreground = $script:WpfBrushOk
+            } else {
+                $script:WpfTxtDllVal.Text = ("存在 · {0:N0} 字节 · 非我们的文件" -f $len)
+                $script:WpfTxtDllVal.Foreground = $script:WpfBrushWarn
+            }
+        } else {
+            $script:WpfTxtDllVal.Text = '缺失'
+            $script:WpfTxtDllVal.Foreground = $script:WpfBrushWarn
+        }
+    } else {
+        $script:WpfTxtGameVal.Text = '未找到（请点「选择文件夹」）'
+        $script:WpfTxtGameVal.Foreground = $script:WpfBrushWarn
+        $script:WpfTxtDllVal.Text = '—'
+        $script:WpfTxtDllVal.Foreground = $script:WpfBrushMuted
+    }
+
+    $procs = @(Get-KeepaliveProcesses)
+    if ($procs.Count -gt 0) {
+        $ids = ($procs | ForEach-Object { $_.ProcessId }) -join ', '
+        $script:WpfTxtProcVal.Text = "运行中 · $($procs.Count) 个（PID $ids）"
+        $script:WpfTxtProcVal.Foreground = $script:WpfBrushOk
+        $script:WpfTxtBadge.Text = '守护运行中'
+        $script:WpfTxtBadge.Foreground = $script:WpfBrushOk
+        $script:WpfBadge.Background = $script:WpfBrushOkBg
+    } else {
+        $script:WpfTxtProcVal.Text = '未运行'
+        $script:WpfTxtProcVal.Foreground = $script:WpfBrushWarn
+        $script:WpfTxtBadge.Text = '守护未运行'
+        $script:WpfTxtBadge.Foreground = $script:WpfBrushMuted
+        $script:WpfBadge.Background = $script:WpfBrushMutedBg
+    }
+
+    if (Test-Path -LiteralPath $StartupCmd) {
+        $script:WpfTxtAutoVal.Text = '已启用'
+        $script:WpfTxtAutoVal.Foreground = $script:WpfBrushOk
+    } else {
+        $script:WpfTxtAutoVal.Text = '未启用'
+        $script:WpfTxtAutoVal.Foreground = $script:WpfBrushMuted
+    }
+
+    if (Test-Path -LiteralPath $InstalledDll) {
+        $blen = (Get-Item -LiteralPath $InstalledDll).Length
+        $script:WpfTxtBakVal.Text = ("存在 · {0:N0} 字节" -f $blen)
+        $script:WpfTxtBakVal.Foreground = $script:WpfBrushText
+    } else {
+        $script:WpfTxtBakVal.Text = '缺失（尚未安装）'
+        $script:WpfTxtBakVal.Foreground = $script:WpfBrushMuted
+    }
+
+    try {
+        if ([IO.File]::Exists($InstalledLog)) {
+            $lines = @(Get-Content -LiteralPath $InstalledLog -Tail 5 -ErrorAction SilentlyContinue)
+            if ($lines.Count -gt 0) {
+                $script:WpfTxtLog.Text = ($lines -join "`r`n")
+                return
+            }
+        }
+        $script:WpfTxtLog.Text = '（暂无日志）'
+    } catch {
+        $script:WpfTxtLog.Text = '（日志读取失败）'
+    }
+}
+
+function Start-Gui {
+    param([switch]$SelfTest)
+
+    Add-Type -AssemblyName PresentationFramework
+    Add-Type -AssemblyName PresentationCore
+    Add-Type -AssemblyName WindowsBase
+    Add-Type -AssemblyName System.Windows.Forms
+
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="R3nzSkin 守护"
+        Width="640" Height="606"
+        WindowStartupLocation="CenterScreen"
+        ResizeMode="NoResize"
+        Background="#F8FAFC"
+        FontFamily="Microsoft YaHei UI, Segoe UI"
+        FontSize="13"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+  <Window.Resources>
+    <SolidColorBrush x:Key="BrushText" Color="#0F172A"/>
+    <SolidColorBrush x:Key="BrushMuted" Color="#64748B"/>
+    <SolidColorBrush x:Key="BrushPrimary" Color="#1E3A8A"/>
+    <SolidColorBrush x:Key="BrushDanger" Color="#DC2626"/>
+    <SolidColorBrush x:Key="BrushOk" Color="#15803D"/>
+    <SolidColorBrush x:Key="BrushWarn" Color="#B45309"/>
+    <SolidColorBrush x:Key="BrushOkBg" Color="#DCFCE7"/>
+    <SolidColorBrush x:Key="BrushMutedBg" Color="#E2E8F0"/>
+    <SolidColorBrush x:Key="BrushBorder" Color="#E2E8F0"/>
+    <SolidColorBrush x:Key="BrushLine" Color="#CBD5E1"/>
+    <SolidColorBrush x:Key="BrushCard" Color="#FFFFFF"/>
+
+    <Style x:Key="BtnBase" TargetType="Button">
+      <Setter Property="FontFamily" Value="Microsoft YaHei UI, Segoe UI"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="40"/>
+      <Setter Property="Padding" Value="12,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="6" SnapsToDevicePixels="True">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                RecognizesAccessKey="True"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Opacity" Value="0.88"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Bd" Property="Opacity" Value="0.76"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="BtnPrimary" TargetType="Button" BasedOn="{StaticResource BtnBase}">
+      <Setter Property="Background" Value="{StaticResource BrushPrimary}"/>
+      <Setter Property="Foreground" Value="White"/>
+    </Style>
+    <Style x:Key="BtnSecondary" TargetType="Button" BasedOn="{StaticResource BtnBase}">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="Foreground" Value="{StaticResource BrushPrimary}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource BrushLine}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+    </Style>
+    <Style x:Key="BtnDanger" TargetType="Button" BasedOn="{StaticResource BtnBase}">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="Foreground" Value="{StaticResource BrushDanger}"/>
+      <Setter Property="BorderBrush" Value="#FECACA"/>
+      <Setter Property="BorderThickness" Value="1"/>
+    </Style>
+    <Style x:Key="BtnLink" TargetType="Button" BasedOn="{StaticResource BtnBase}">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="{StaticResource BrushPrimary}"/>
+      <Setter Property="Height" Value="24"/>
+      <Setter Property="Padding" Value="4,0"/>
+      <Setter Property="FontWeight" Value="Normal"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="BorderThickness" Value="0"/>
+    </Style>
+
+    <Style x:Key="InputBox" TargetType="TextBox">
+      <Setter Property="Height" Value="34"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="Foreground" Value="{StaticResource BrushText}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource BrushLine}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="FontSize" Value="12.5"/>
+    </Style>
+  </Window.Resources>
+
+  <Grid Margin="30,22,30,20">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+    </Grid.RowDefinitions>
+
+    <Grid Grid.Row="0">
+      <TextBlock Text="R3nzSkin 守护" FontSize="24" FontWeight="Bold"
+                 Foreground="{StaticResource BrushText}" VerticalAlignment="Center"/>
+      <Border x:Name="Badge" HorizontalAlignment="Right" VerticalAlignment="Center"
+              CornerRadius="12" Background="{StaticResource BrushMutedBg}" Padding="10,4">
+        <TextBlock x:Name="TxtBadge" Text="守护未运行" FontSize="11"
+                   FontWeight="SemiBold" Foreground="{StaticResource BrushMuted}"/>
+      </Border>
+    </Grid>
+
+    <TextBlock Grid.Row="1" Margin="0,6,0,18"
+               Text="自动放回被客户端删除的 hid.dll · 删除后约 50ms 恢复"
+               FontSize="12" Foreground="{StaticResource BrushMuted}"/>
+
+    <Grid Grid.Row="2" Margin="0,0,0,16">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="72"/>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <TextBlock Grid.Column="0" Text="游戏目录" VerticalAlignment="Center"
+                 FontSize="12.5" Foreground="{StaticResource BrushMuted}"/>
+      <TextBox x:Name="TxtGameDir" Grid.Column="1" Style="{StaticResource InputBox}" Margin="0,0,10,0"/>
+      <Button x:Name="BtnBrowse" Grid.Column="2" Content="选择文件夹"
+              Style="{StaticResource BtnSecondary}" Height="34" FontSize="12" Padding="12,0"/>
+    </Grid>
+
+    <Border Grid.Row="3" Background="{StaticResource BrushCard}"
+            BorderBrush="{StaticResource BrushBorder}" BorderThickness="1"
+            CornerRadius="8" Padding="22,16" Margin="0,0,0,12">
+      <StackPanel>
+        <Grid Margin="0,0,0,10">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="104"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Grid.Column="0" Text="游戏目录" FontSize="12.5" Foreground="{StaticResource BrushMuted}"/>
+          <TextBlock x:Name="TxtGameVal" Grid.Column="1" Text="—" FontSize="12.5"
+                     Foreground="{StaticResource BrushText}" TextWrapping="Wrap"/>
+        </Grid>
+        <Grid Margin="0,0,0,10">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="104"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Grid.Column="0" Text="hid.dll" FontSize="12.5" Foreground="{StaticResource BrushMuted}"/>
+          <TextBlock x:Name="TxtDllVal" Grid.Column="1" Text="—" FontSize="12.5"
+                     Foreground="{StaticResource BrushText}" TextWrapping="Wrap"/>
+        </Grid>
+        <Grid Margin="0,0,0,10">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="104"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Grid.Column="0" Text="守护进程" FontSize="12.5" Foreground="{StaticResource BrushMuted}"/>
+          <TextBlock x:Name="TxtProcVal" Grid.Column="1" Text="未运行" FontSize="12.5"
+                     Foreground="{StaticResource BrushText}" TextWrapping="Wrap"/>
+        </Grid>
+        <Grid Margin="0,0,0,10">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="104"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Grid.Column="0" Text="登录自启" FontSize="12.5" Foreground="{StaticResource BrushMuted}"/>
+          <TextBlock x:Name="TxtAutoVal" Grid.Column="1" Text="未启用" FontSize="12.5"
+                     Foreground="{StaticResource BrushText}"/>
+        </Grid>
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="104"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Grid.Column="0" Text="备份文件" FontSize="12.5" Foreground="{StaticResource BrushMuted}"/>
+          <TextBlock x:Name="TxtBakVal" Grid.Column="1" Text="缺失" FontSize="12.5"
+                     Foreground="{StaticResource BrushText}"/>
+        </Grid>
+      </StackPanel>
+    </Border>
+
+    <Border Grid.Row="4" Background="{StaticResource BrushCard}"
+            BorderBrush="{StaticResource BrushBorder}" BorderThickness="1"
+            CornerRadius="8" Padding="18,10,18,12" Margin="0,0,0,16">
+      <StackPanel>
+        <Grid Margin="0,0,0,4">
+          <TextBlock Text="最近日志" FontSize="11.5" Foreground="{StaticResource BrushMuted}"
+                     VerticalAlignment="Center"/>
+          <Button x:Name="BtnLog" Content="打开日志文件" HorizontalAlignment="Right"
+                  Style="{StaticResource BtnLink}"/>
+        </Grid>
+        <TextBox x:Name="TxtLog" IsReadOnly="True" BorderThickness="0" Background="White"
+                 Foreground="{StaticResource BrushMuted}" FontFamily="Consolas" FontSize="11.5"
+                 Height="84" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                 HorizontalScrollBarVisibility="Disabled" IsTabStop="False"/>
+      </StackPanel>
+    </Border>
+
+    <Grid Grid.Row="5" Margin="0,0,0,12">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <Button x:Name="BtnInstall" Grid.Column="0" Content="安装并启动守护"
+              Style="{StaticResource BtnPrimary}" Width="184"/>
+      <Button x:Name="BtnRefresh" Grid.Column="2" Content="刷新状态"
+              Style="{StaticResource BtnSecondary}" Width="94" Margin="0,0,10,0"/>
+      <Button x:Name="BtnOpenDir" Grid.Column="3" Content="打开安装目录"
+              Style="{StaticResource BtnSecondary}" Width="114" Margin="0,0,10,0"/>
+      <Button x:Name="BtnUninstall" Grid.Column="4" Content="卸载守护"
+              Style="{StaticResource BtnDanger}" Width="94"/>
+    </Grid>
+
+    <TextBlock x:Name="TxtMsg" Grid.Row="6" Text="准备就绪。" FontSize="12"
+               Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap"/>
+  </Grid>
+</Window>
+'@
+
+    $reader = [System.Xml.XmlReader]::Create([System.IO.StringReader]::new($xaml))
+    try {
+        $window = [System.Windows.Markup.XamlReader]::Load($reader)
+    } finally {
+        $reader.Close()
+    }
+    $script:WpfWindow = $window
+
+    foreach ($n in 'Badge', 'TxtBadge', 'TxtGameDir', 'TxtGameVal', 'TxtDllVal',
+                   'TxtProcVal', 'TxtAutoVal', 'TxtBakVal', 'TxtLog', 'TxtMsg',
+                   'BtnBrowse', 'BtnInstall', 'BtnRefresh', 'BtnOpenDir', 'BtnUninstall', 'BtnLog') {
+        Set-Variable -Name ("Wpf" + $n) -Value $window.FindName($n) -Scope Script
+    }
+    $script:WpfBrushText     = $window.Resources['BrushText']
+    $script:WpfBrushMuted    = $window.Resources['BrushMuted']
+    $script:WpfBrushOk       = $window.Resources['BrushOk']
+    $script:WpfBrushWarn     = $window.Resources['BrushWarn']
+    $script:WpfBrushDanger   = $window.Resources['BrushDanger']
+    $script:WpfBrushOkBg     = $window.Resources['BrushOkBg']
+    $script:WpfBrushMutedBg  = $window.Resources['BrushMutedBg']
+    # FindName 返回的命名元素在资源之外，按 x:Name 取引用
+    $script:WpfBadge = $window.FindName('Badge')
+
+    # ---- 事件 ----
+    $script:WpfBtnBrowse.Add_Click({
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dlg.Description = '选择 League of Legends.exe 所在的 Game 目录'
+        $dlg.ShowNewFolderButton = $false
+        $cur = $script:WpfTxtGameDir.Text.Trim()
+        if ($cur -and (Test-Path -LiteralPath $cur)) { $dlg.SelectedPath = $cur }
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $script:WpfTxtGameDir.Text = $dlg.SelectedPath
+            Update-GuiStatus
+            Set-GuiMessage '已更新游戏目录。' 'muted'
+        }
+        $dlg.Dispose()
+    })
+
+    $script:WpfBtnRefresh.Add_Click({
+        Set-GuiBusy $true
+        Update-GuiStatus
+        Set-GuiBusy $false
+        Set-GuiMessage '状态已刷新。' 'muted'
+    })
+
+    $script:WpfBtnInstall.Add_Click({
+        $gd = $script:WpfTxtGameDir.Text.Trim()
+        if (-not $gd) {
+            Set-GuiMessage '请先选择游戏目录（League of Legends.exe 所在目录）。' 'err'
+            return
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $gd 'League of Legends.exe'))) {
+            Set-GuiMessage '所选目录下没有 League of Legends.exe，请重新选择 Game 目录。' 'err'
+            return
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $SelfDir 'hid.dll'))) {
+            Set-GuiMessage '当前文件夹里没有 hid.dll，请把 hid.dll 与脚本放在同一文件夹。' 'err'
+            return
+        }
+        Set-GuiBusy $true
+        Set-GuiMessage '正在安装并启动守护…' 'muted'
+        $r = Invoke-KeepaliveCli -CliArgs @('-Install', '-GameDir', $gd)
+        Set-GuiBusy $false
+        Update-GuiStatus
+        if ($r.Code -eq 0) {
+            Set-GuiMessage '安装完成，守护已在后台运行；以后被删会自动补回。' 'ok'
+        } else {
+            Set-GuiMessage ("安装失败（退出码 " + $r.Code + "）。可用 keepalive.cmd -Install 查看详细输出。") 'err'
+        }
+    })
+
+    $script:WpfBtnUninstall.Add_Click({
+        $ans = [System.Windows.MessageBox]::Show(
+            $script:WpfWindow,
+            "确定要卸载守护吗？`r`n`r`n将停止守护进程、删除登录自启与安装目录。`r`n游戏目录里的 hid.dll 不会被删除。",
+            '卸载确认',
+            [System.Windows.MessageBoxButton]::YesNo,
+            [System.Windows.MessageBoxImage]::Question)
+        if ($ans -ne [System.Windows.MessageBoxResult]::Yes) { return }
+        Set-GuiBusy $true
+        Set-GuiMessage '正在停止守护并清理…' 'muted'
+        $r = Invoke-KeepaliveCli -CliArgs @('-Uninstall')
+        Set-GuiBusy $false
+        Update-GuiStatus
+        if ($r.Code -eq 0) {
+            Set-GuiMessage '已卸载完成。需要时重新点「安装并启动守护」即可。' 'ok'
+        } else {
+            Set-GuiMessage ("卸载未完全成功（退出码 " + $r.Code + "）。请稍后重试。") 'err'
+        }
+    })
+
+    $script:WpfBtnOpenDir.Add_Click({
+        if (Test-Path -LiteralPath $TargetRoot) {
+            Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $TargetRoot + '"')
+        } else {
+            Set-GuiMessage ("安装目录还不存在：$TargetRoot（尚未安装）") 'muted'
+        }
+    })
+
+    $script:WpfBtnLog.Add_Click({
+        if ([IO.File]::Exists($InstalledLog)) {
+            Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $InstalledLog + '"')
+        } else {
+            Set-GuiMessage '还没有日志（守护尚未运行过）。' 'muted'
+        }
+    })
+
+    # 初始填充 + 刷新
+    Set-GuiBusy $true
+    Set-GuiMessage '正在查找游戏目录…' 'muted'
+    try {
+        $auto = Find-GameDir
+        if ($auto) { $script:WpfTxtGameDir.Text = $auto }
+    } catch {}
+    Update-GuiStatus
+    Set-GuiBusy $false
+    if ($script:WpfTxtMsg.Text -eq '正在查找游戏目录…') {
+        Set-GuiMessage '准备就绪。点击「安装并启动守护」即可。' 'muted'
+    }
+
+    if ($SelfTest) {
+        Write-Output ("GUI_SELFTEST OK gamedir={0} watchers={1} backup={2} startup={3}" -f `
+            $script:WpfTxtGameVal.Text, $script:WpfTxtProcVal.Text, $script:WpfTxtBakVal.Text, $script:WpfTxtAutoVal.Text)
+        $window.Close()
+        return
+    }
+
+    [void]$window.ShowDialog()
+}
+
 # ---------------------------------------------------------------- 分发
 
-if ($Watch)         { Start-Watch }
-elseif ($Uninstall) { Invoke-Uninstall }
-elseif ($Status)    { Show-Status }
-else                { Start-Install }
+if ($Watch)           { Start-Watch }
+elseif ($Uninstall)   { Invoke-Uninstall }
+elseif ($Status)      { Show-Status }
+elseif ($Install)     { Start-Install }
+elseif ($Gui -or $PSBoundParameters.Count -eq 0) { Start-Gui -SelfTest:$GuiSelfTest }
+else                  { Start-Gui }

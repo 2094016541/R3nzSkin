@@ -12,6 +12,7 @@ Covers:
   3. -Watch never overwrites a foreign file
   4. -Watch follows a DLL upgrade (a stale backup would silently roll back)
   5. -Status runs without writing anything
+  6. -Gui -GuiSelfTest builds the WPF window and fills status (no window shown)
 """
 import hashlib
 import shutil
@@ -243,6 +244,16 @@ def main():
     r = run_ps([ps1, "-Status", "-GameDir", game, "-TargetRoot", target])
     record("status exit 0", r.returncode == 0, "rc=%s" % r.returncode)
     record("status mentions game dir", str(game).lower() in r.stdout.lower())
+
+    print("[6] WPF GUI self-test (builds the window off-screen; no UI shown)")
+    r = run_ps([ps1, "-Gui", "-GuiSelfTest", "-GameDir", game, "-TargetRoot", target])
+    record("GUI window builds and fills status",
+           r.returncode == 0 and "GUI_SELFTEST OK" in r.stdout
+           and str(game).lower() in r.stdout.lower(),
+           "rc=%s" % r.returncode)
+    if r.returncode != 0:
+        print(r.stdout[-800:])
+        print(r.stderr[-800:])
 
     if lat:
         print("\n  mean %.0f ms  max %.0f ms" % (sum(lat) / len(lat), max(lat)))
