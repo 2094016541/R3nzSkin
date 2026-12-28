@@ -30,6 +30,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 #include <cstddef>
+#include "../../R3nzSkin/named_objects.hpp"
 // 注意：不要在本文件 include hidsdi.h/hidpi.h —— 它们的函数声明与这里
 // 带 __declspec(dllexport) 的 extern "C" 定义会冲突（C2375）。
 // 下面 44 个导出的参数个数/顺序/宽度按 SDK 头文件逐条核对，并由
@@ -118,19 +119,7 @@ static void hb(const char* tag, const char* detail = nullptr) noexcept
 static void signal_event(const wchar_t* prefix)
 {
 	wchar_t name[128]{};
-	::lstrcpynW(name, L"Local\\", 128);
-	::lstrcatW(name, prefix);
-	::lstrcatW(name, L"_");
-
-	wchar_t num[16]{};
-	int k = 0;
-	DWORD v = ::GetCurrentProcessId();
-	while (v) { num[k++] = (wchar_t)(L'0' + (v % 10)); v /= 10; }
-	if (k == 0) num[k++] = L'0';
-	wchar_t rev[16]{};
-	for (int i = 0; i < k; ++i) rev[i] = num[k - 1 - i];
-	rev[k] = L'\0';
-	::lstrcatW(name, rev);
+	r3nz_named::make_pid_name(name, 128, prefix);
 
 	const HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, name);
 	if (ev) { ::SetEvent(ev); ::CloseHandle(ev); }
@@ -502,7 +491,7 @@ __declspec(safebuffers) BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPV
 
 		// 第一件事：证明我们进来了。这是整个方案唯一的判据。
 		hb("DllMain PROCESS_ATTACH  hid.dll proxy reached");
-		signal_event(L"R3nzProxyAttach");
+		signal_event(r3nz_named::kAttachEventPrefix);
 
 		// DllMain 在加载器锁内：只允许 CreateThread，不允许 LoadLibrary。
 		// 真 hid.dll 的加载推迟到工作线程（那里已脱离加载器锁）。

@@ -44,6 +44,23 @@ namespace r3nz_config_path {
 	// 判定逻辑在 config_write_throttle.hpp（单一定义处）。
 	inline constexpr wchar_t kEnvWriteThrottle[] = L"R3NZSKIN_CONFIG_WRITE_THROTTLE";
 
+	// ---- R11：就绪事件（命名内核对象）按需创建 ----
+	// 默认不创建该事件：只在显式设置 R3NZSKIN_READY_EVENT=1 时由
+	// R3nzSkinSignalReady() 创建并置位 HidExt_Ready_v1（见 named_objects.hpp）。
+	// 仅供外部探针/自动化等待就绪，与 R1 的诊断日志开关相互独立。
+	inline constexpr wchar_t kEnvReadyEvent[] = L"R3NZSKIN_READY_EVENT";
+
+	// 读一个"默认关闭"的开关：只认 1/true/y/yes（不区分大小写），其余（含未设置）为 false。
+	inline bool env_flag_set(const wchar_t* name) noexcept
+	{
+		if (!name) return false;
+		wchar_t buf[8]{};
+		const DWORD n = ::GetEnvironmentVariableW(name, buf, 8);
+		if (n == 0 || n >= 8) return false;
+		const wchar_t c = buf[0];
+		return c == L'1' || c == L't' || c == L'T' || c == L'y' || c == L'Y';
+	}
+
 	// 读一个"默认开启"的开关：
 	//   变量未设置            -> true   （默认走原子写）
 	//   设为 0/f/false/n/no   -> false  （回旧直写路径，运行时回滚）

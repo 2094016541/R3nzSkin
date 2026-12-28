@@ -11,6 +11,7 @@
 #include <Windows.h>
 #include <cstdio>
 #include <cstdarg>
+#include "../../R3nzSkin/named_objects.hpp"
 
 static void info(const char* f, ...)
 {
@@ -56,7 +57,7 @@ static int run_case(int mode, const wchar_t* dll, DWORD pid)
 	info("目标 hwnd=0x%p tid=%lu", (void*)c.hwnd, c.tid);
 
 	const HANDLE evHooked = ::CreateEventW(nullptr, TRUE, FALSE, L"R3nzSkin_Hooked_v2");
-	const HANDLE evReady  = ::CreateEventW(nullptr, TRUE, FALSE, L"R3nzSkin_Ready_v1");
+	const HANDLE evReady  = ::CreateEventW(nullptr, TRUE, FALSE, r3nz_named::kReadyEventName);
 
 	const int base = pump(c.hwnd, 5, 500);
 	info("[基线] %d/5", base);

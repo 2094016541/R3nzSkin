@@ -2,7 +2,9 @@
 //
 // 为什么需要它：
 //   R3nzSkin.dll 不发 Local\R3nzProbeAttach_* / R3nzProbeHooked_*，
-//   它只发 R3nzSkin_Hooked_v2 / R3nzSkin_Ready_v1（见 hook_entry.cpp:21-22）。
+//   它只发 R3nzSkin_Hooked_v2 / 就绪事件（见 hook_entry.cpp:21-22）。
+//   R4 起就绪事件已改名为 HidExt_Ready_v1，本文件引用
+//   R3nzSkin/named_objects.hpp 的常量而不是硬编码旧名。
 //   用通用探针测它时 attach/hooked 必然 NO，那是测量错误，不是 DLL 问题。
 //
 // 判定核心：装钩前后线程答复率 + 正确的事件名。
@@ -10,6 +12,7 @@
 #include <Windows.h>
 #include <cstdio>
 #include <cstdarg>
+#include "../../R3nzSkin/named_objects.hpp"
 
 static void info(const char* f, ...)
 {
@@ -72,7 +75,7 @@ int wmain(int argc, wchar_t** argv)
 
 	// R3nzSkin.dll 自己的事件名（hook_entry.cpp:21-22）
 	const HANDLE evHooked = ::CreateEventW(nullptr, TRUE, FALSE, L"R3nzSkin_Hooked_v2");
-	const HANDLE evReady  = ::CreateEventW(nullptr, TRUE, FALSE, L"R3nzSkin_Ready_v1");
+	const HANDLE evReady  = ::CreateEventW(nullptr, TRUE, FALSE, r3nz_named::kReadyEventName);
 
 	const int base = pump_rate(c.hwnd, 5, 500);
 	info("[基线] 装钩前 %d/5", base);
@@ -108,7 +111,7 @@ int wmain(int argc, wchar_t** argv)
 	std::printf("\n===== 判定 =====\n");
 	std::printf("  线程: %d/5 -> %d/5 -> %d/5\n", base, after, afterUnhook);
 	std::printf("  R3nzSkin_Hooked_v2 = %s\n", wHooked == WAIT_OBJECT_0 ? "YES" : "NO");
-	std::printf("  R3nzSkin_Ready_v1  = %s\n", wReady  == WAIT_OBJECT_0 ? "YES" : "NO");
+	std::printf("  %ls  = %s\n", r3nz_named::kReadyEventName, wReady  == WAIT_OBJECT_0 ? "YES" : "NO");
 
 	const bool hurt = (afterUnhook < base);
 	std::printf("  %s\n", hurt ? "[!] 线程未恢复：装钩拖垮了目标线程" : "[OK] 线程未受损");

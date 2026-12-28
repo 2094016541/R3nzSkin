@@ -15,6 +15,8 @@
 #include "SDK/GameState.hpp"
 
 #include "heartbeat.hpp"
+#include "named_objects.hpp"
+#include "config_paths.hpp"
 #include "version.hpp"
 
 // 原由 hook_entry.cpp 提供（C 链接）；该文件已于 2026-12-07 随注入架构一起删除
@@ -23,12 +25,19 @@
 // SetWindowsHookEx，代理不需要它，而且它会把 R3nzSkinHookProc 等名字
 // 带进导出表，白白扩大在游戏进程里的可见面。
 // 但 R3nzSkinSignalReady 的语义（"初始化完成"事件）仍然有用，
-// 因此这里就地给一份等价实现，事件名沿用 hook_entry.cpp 当年的命名（该文件已删除）。
+// 因此这里就地给一份等价实现。
+// 【R4】事件名取 R3nzSkin/named_objects.hpp 的 kReadyEventName（HidExt_Ready_v1）。
+// 【R11】默认不创建这个命名事件；仅显式设置 R3NZSKIN_READY_EVENT=1 时创建并置位
+// （外部探针/自动化等待就绪时才需要，见 config_paths.hpp 的 kEnvReadyEvent）。
 #ifdef R3NZSKIN_AS_PROXY
 static void R3nzSkinSignalReady()
 {
+	if (!r3nz_config_path::env_flag_set(r3nz_config_path::kEnvReadyEvent)) {
+		r3nz_hb::log("SignalReady skipped (ready event disabled by default)");
+		return;
+	}
 	r3nz_hb::log("SignalReady (proxy mode)");
-	const HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, L"R3nzSkin_Ready_v1");
+	const HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, r3nz_named::kReadyEventName);
 	if (ev) {
 		::SetEvent(ev);
 		::CloseHandle(ev);
@@ -546,15 +555,8 @@ extern "C" __declspec(dllexport) void __cdecl R3nzSkinStartWorker()
 	// 不同进程 PID 不同，互不干扰（固定名字会挡住多开，不能用）。
 	{
 		wchar_t name[64]{};
-		const wchar_t* pre{ L"Local\\R3nzSkin.Worker." };
-		int p{ 0 };
-		while (pre[p]) { name[p] = pre[p]; ++p; }
-		DWORD pid{ ::GetCurrentProcessId() };
-		wchar_t digits[12]{};
-		int q{ 0 };
-		do { digits[q++] = static_cast<wchar_t>(L'0' + (pid % 10)); pid /= 10; } while (pid);
-		while (q > 0) name[p++] = digits[--q];
-		name[p] = 0;
+		// 【R4】单一定义处：仍为 Local\HidExt.Worker.<十进制 pid>，不补零、不截断 pid。
+		r3nz_named::make_pid_name(name, 64, r3nz_named::kWorkerMutexPrefix);
 
 		// bInitialOwner=TRUE：谁先建谁拥有；后到者拿到 ERROR_ALREADY_EXISTS
 		const HANDLE mtx{ ::CreateMutexW(nullptr, TRUE, name) };
