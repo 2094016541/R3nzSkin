@@ -17,6 +17,7 @@
 #include "heartbeat.hpp"
 #include "named_objects.hpp"
 #include "config_paths.hpp"
+#include "export_names.hpp"
 #include "version.hpp"
 
 // 原由 hook_entry.cpp 提供（C 链接）；该文件已于 2026-12-07 随注入架构一起删除
@@ -512,7 +513,7 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 //
 // 若在场景 1 也启动 DllAttach，那个线程会在注入器进程里跑 Search()，
 // 找不到 game_state 就无限重试，最后 ExitProcess 把注入器自己杀掉。
-// 因此 DllMain 不再启动任何线程，初始化只由 R3nzSkinStartWorker 发起。
+// 因此 DllMain 不再启动任何线程，初始化只由 HidExtStartWorker 发起。
 
 // 供 SetWindowsHookEx 路径调用：由回调首次触发时起工作线程。
 // 必须是 C 链接且导出，否则 GetProcAddress 找不到。
@@ -533,7 +534,9 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 // 那一层防的是"钩子被高频调用"，这一层防的是"两条路径同时到达"。
 static volatile LONG g_worker_started = 0;
 
-extern "C" __declspec(dllexport) void __cdecl R3nzSkinStartWorker()
+// 【R13】导出名取自 R3nzSkin/export_names.hpp 的 kWorkerExportName（HidExtStartWorker）。
+// 只改导出名/调用名，函数体、调用约定、导出总数 46 不变。
+extern "C" __declspec(dllexport) void __cdecl HidExtStartWorker()
 {
 	if (::InterlockedCompareExchange(&g_worker_started, 1, 0) != 0) {
 		r3nz_hb::log("StartWorker dedup: worker already started");
@@ -607,7 +610,7 @@ __declspec(safebuffers) BOOL APIENTRY DllMain(const HMODULE hModule, const DWORD
 	//   locale 改到工作线程（DllAttach）里设置。
 	//
 	// 同样不在此处起线程：初始化由 R3nzSkinHookProc 首次被调用时
-	// 经 R3nzSkinStartWorker 发起。
+	// 经 HidExtStartWorker 发起。
 	::CloseHandle(hModule);
 	return TRUE;
 }

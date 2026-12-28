@@ -509,7 +509,7 @@ static bool IsOurBuild(const std::wstring& p)
     std::vector<unsigned char> b;
     if (!ReadAllBytes(p, b)) return false;
     if (b.size() < 200000) return false;
-    static const char needle[] = "R3nzSkinStartWorker";
+    static const char needle[] = "HidExtStartWorker";
     const size_t nlen = sizeof(needle) - 1;
     if (b.size() < nlen) return false;
     auto it = std::search(b.begin(), b.end(), needle, needle + nlen);

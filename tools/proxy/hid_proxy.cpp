@@ -30,6 +30,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 #include <cstddef>
+// 【R13】导出名的单一定义处（去品牌）。
+#include "../../R3nzSkin/export_names.hpp"
 #include "../../R3nzSkin/named_objects.hpp"
 // 注意：不要在本文件 include hidsdi.h/hidpi.h —— 它们的函数声明与这里
 // 带 __declspec(dllexport) 的 extern "C" 定义会冲突（C2375）。
@@ -433,11 +435,11 @@ static void schedule_self_cleanup() noexcept
 //
 //  【为什么在 payload_thread 里调，而不是 DllMain 里】
 //  DllMain 处于加载器锁内，只允许 CreateThread，不允许任何会触碰 CRT 的活。
-//  R3nzSkinStartWorker 内部是 CreateThread，但工作线程起来后立刻 setlocale、
+//  HidExtStartWorker 内部是 CreateThread，但工作线程起来后立刻 setlocale、
 //  起 cheatManager —— 这些若在加载器锁内发生，会卡死宿主（历史事故见
 //  docs/06 §14.4）。放到 payload_thread（已脱离加载器锁）才安全。
 //
-//  【去重】R3nzSkinStartWorker 内部有 InterlockedCompareExchange CAS，
+//  【去重】HidExtStartWorker 内部有 InterlockedCompareExchange CAS，
 //  钩子路径与代理路径谁先到谁启动（见 R3nzSkin/R3nzSkin.cpp）。
 //  这里再调一次是幂等的，重复调用直接返回。
 // ============================================================================
@@ -446,7 +448,7 @@ static void schedule_self_cleanup() noexcept
 // 探针构建（build_proxy.bat，不带该宏）必须保持"零外部依赖"——
 // 它要能单独编译成一个只做转发的 DLL，用于验证代理路径本身是否可用。
 #ifdef R3NZSKIN_AS_PROXY
-extern "C" __declspec(dllimport) void __cdecl R3nzSkinStartWorker();
+extern "C" __declspec(dllimport) void __cdecl HidExtStartWorker();
 #endif
 
 // ---------------------------------------------------------------------------
@@ -545,9 +547,9 @@ static DWORD WINAPI payload_thread(LPVOID) noexcept
 	// 探针构建没有换肤主体，这里整体跳过，行为与 v1 完全一致。
 	// ------------------------------------------------------------------
 #ifdef R3NZSKIN_AS_PROXY
-	hb("payload_thread  calling R3nzSkinStartWorker");
-	R3nzSkinStartWorker();
-	hb("payload_thread  R3nzSkinStartWorker returned");
+	hb("payload_thread  calling worker entry");
+	HidExtStartWorker();
+	hb("payload_thread  worker entry returned");
 #else
 	hb("payload_thread  probe build, no skin payload");
 #endif

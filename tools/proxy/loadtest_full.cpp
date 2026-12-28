@@ -76,9 +76,9 @@ int wmain(int argc, wchar_t** argv)
     // 2) The skin entry point must be exported (proves payload was actually linked
     //    in, not silently dropped by the linker).
     std::printf("\n--- skin payload entry ---\n");
-    auto startWorker = (void(*)())::GetProcAddress(m, "R3nzSkinStartWorker");
-    if (startWorker) ok("R3nzSkinStartWorker exported");
-    else bad("R3nzSkinStartWorker NOT exported - payload was not linked in");
+    auto startWorker = (void(*)())::GetProcAddress(m, "HidExtStartWorker");
+    if (startWorker) ok("HidExtStartWorker exported");
+    else bad("HidExtStartWorker NOT exported - payload was not linked in");
 
     // 3) Forwarding fidelity: compare against the real System32\hid.dll on the
     //    one export whose output is easy to compare exactly (HidD_GetHidGuid).

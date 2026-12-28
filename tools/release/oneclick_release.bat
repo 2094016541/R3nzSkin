@@ -153,7 +153,7 @@ echo   loadtest  : not conclusive, falling back to weak check
 :verify_weak
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$p='%DLL%'; $b=[IO.File]::ReadAllBytes($p); $s=[Text.Encoding]::ASCII.GetString($b);" ^
-  "$need=@('R3nzSkinStartWorker','HidD_GetHidGuid','HidP_GetCaps');" ^
+  "$need=@('HidExtStartWorker','HidD_GetHidGuid','HidP_GetCaps');" ^
   "$miss=@($need | Where-Object { -not $s.Contains($_) });" ^
   "if ($miss.Count -gt 0) { Write-Host ('  [FAIL] missing export names: ' + ($miss -join ', ')); exit 1 }" ^
   "if ($b.Length -lt 200000) { Write-Host ('  [FAIL] file too small: ' + $b.Length + ' bytes'); exit 1 }" ^
