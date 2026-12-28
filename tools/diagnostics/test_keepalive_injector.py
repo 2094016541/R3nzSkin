@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -140,6 +141,40 @@ def main():
         r = run_exe([exe, "-Uninstall", "-TargetRoot", target3, "-StartupDir", startup3])
         record("uninstall after version-agnostic install exits 0", r.returncode == 0, "rc=%s" % r.returncode)
         record("game-side hid.dll removed by uninstall", not (game3 / "hid.dll").exists())
+
+        print("[7] uninstall kills a leftover watcher without watcher.pid")
+        game4 = work / "Game4"
+        game4.mkdir()
+        target4 = work / "R3nzSkin4"
+        startup4 = work / "Startup4"
+        startup4.mkdir()
+        r = run_exe([exe, "-Install", "-GameDir", game4, "-TargetRoot", target4,
+                     "-StartupDir", startup4, "-NoLaunch"])
+        record("install for leftover-watcher test", r.returncode == 0, "rc=%s" % r.returncode)
+        log4 = target4 / "keepalive.log"
+        pw = subprocess.Popen(
+            [str(target4 / "keepalive.exe"), "-Watch", "-GameDir", str(game4),
+             "-Backup", str(target4 / "hid.dll"), "-Log", str(log4)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        t0 = time.time()
+        while time.time() - t0 < 8 and not (log4.exists() and "START " in log4.read_text(encoding="utf-8", errors="replace")):
+            time.sleep(0.05)
+        record("watcher started for leftover test", pw.poll() is None)
+        pidfile = target4 / "watcher.pid"
+        record("watcher.pid exists before delete", pidfile.exists())
+        try:
+            pidfile.unlink()
+        except OSError:
+            pass
+        # Simulate an old persistent watcher whose pid file is gone; uninstall
+        # must still stop it, otherwise it restores hid.dll right after delete.
+        r = run_exe([exe, "-Uninstall", "-TargetRoot", target4, "-GameDir", game4,
+                     "-StartupDir", startup4])
+        record("uninstall with orphan watcher exits 0", r.returncode == 0, "rc=%s" % r.returncode)
+        record("orphan watcher terminated by uninstall", pw.poll() is not None)
+        record("game hid.dll removed with orphan watcher", not (game4 / "hid.dll").exists())
+        if pw.poll() is None:
+            pw.terminate()
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

@@ -275,6 +275,10 @@ static std::wstring KnownFolder(REFKNOWNFOLDERID id)
 static std::wstring TargetRoot()
 {
     if (!g_opt.targetRoot.empty()) return g_opt.targetRoot;
+    // Portable fallback used only when %LOCALAPPDATA%\R3nzSkin cannot be
+    // written (e.g. security software blocks writing there).
+    std::wstring alt = Join(g_selfDir, L"R3nzSkinData");
+    if (DirExists(alt)) return alt;
     return Join(LocalAppData(), L"R3nzSkin");
 }
 
@@ -394,13 +398,13 @@ static bool JsonFindInt(const std::wstring& t, const std::wstring& key, int& val
     return true;
 }
 
-static void WriteWatchConfig(const std::wstring& path)
+static bool WriteWatchConfig(const std::wstring& path)
 {
     std::wstring j = L"{\"GameDir\":\"" + JsonEscape(g_opt.gameDir) + L"\",\"Backup\":\"" +
         JsonEscape(InstalledDll()) + L"\",\"Log\":\"" + JsonEscape(InstalledLog()) +
         L"\",\"ProcName\":\"" + JsonEscape(ProcName()) +
         L"\",\"IntervalMs\":" + std::to_wstring(g_opt.intervalMs) + L"}";
-    WriteAllText(path, j, false);
+    return WriteAllText(path, j, false);
 }
 
 static bool LoadWatchConfig(const std::wstring& path)
@@ -697,6 +701,71 @@ static DWORD ReadWatcherPid()
     return ProcessAlive(pid) ? pid : 0;
 }
 
+static bool ProcessImagePath(DWORD pid, std::wstring& out)
+{
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD n = _countof(buf);
+    BOOL ok = QueryFullProcessImageNameW(h, 0, buf, &n);
+    CloseHandle(h);
+    if (ok) out.assign(buf, n);
+    return ok != FALSE;
+}
+
+// Stops every watcher that belongs to the install dir `root`:
+//   1. graceful stop through watcher.pid + stop.flag;
+//   2. force-terminate anything still running root\keepalive.exe (covers old
+//      persistent builds or a missing/stale pid file).
+// Why: a surviving watcher re-creates Game\hid.dll within ~50ms after
+// uninstall deleted it, so the uninstall would think the delete failed. It
+// also keeps root\keepalive.exe locked, breaking the install copy.
+static void StopAllWatchers(const std::wstring& root)
+{
+    const std::wstring instExe = Join(root, L"keepalive.exe");
+    const std::wstring stopFlag = Join(root, L"stop.flag");
+    const std::wstring pidFile = Join(root, L"watcher.pid");
+
+    bool ok = false;
+    std::wstring t = Trim(ReadTextAuto(pidFile, ok));
+    DWORD pid = (ok && !t.empty()) ? (DWORD)_wtoi(t.c_str()) : 0;
+    if (pid && ProcessAlive(pid)) {
+        WriteAllText(stopFlag, L"stop", false);
+        OutLine(L"已请求守护进程退出...");
+        for (int i = 0; i < 15; ++i) {
+            Sleep(200);
+            if (!ProcessAlive(pid)) break;
+        }
+    }
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (pe.th32ProcessID == GetCurrentProcessId()) continue;
+                std::wstring img;
+                if (!ProcessImagePath(pe.th32ProcessID, img)) continue;
+                if (!EqualsNoCase(img, instExe)) continue;
+                HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+                if (h) {
+                    TerminateProcess(h, 0);
+                    WaitForSingleObject(h, 1500);
+                    CloseHandle(h);
+                    OutLine(L"已结束残留守护进程（PID " + std::to_wstring(pe.th32ProcessID) + L"）");
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    if (pid && ProcessAlive(pid)) {
+        OutLine(L"[WARN] 守护进程未退出（PID " + std::to_wstring(pid) + L"），可能被安全软件拦截");
+    }
+    DeleteFileW(stopFlag.c_str());
+    DeleteFileW(pidFile.c_str());
+}
+
 static uint64_t NowMs() { return (uint64_t)GetTickCount64(); }
 
 // 只按映像名做只读枚举（Toolhelp 快照）：不打开、不注入、不修改任何游戏进程。
@@ -843,7 +912,7 @@ static std::wstring QuoteArg(const std::wstring& a)
     return r;
 }
 
-static bool RunChild(const std::vector<std::wstring>& args, DWORD& exitCode)
+static bool RunChild(const std::vector<std::wstring>& args, DWORD& exitCode, std::wstring* outText = nullptr)
 {
     std::wstring cmd = QuoteArg(g_selfPath);
     for (auto& a : args) cmd += L" " + QuoteArg(a);
@@ -851,12 +920,42 @@ static bool RunChild(const std::vector<std::wstring>& args, DWORD& exitCode)
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
+
+    // Capture child stdout/stderr into %TEMP%\r3nz_injector_last.log so the GUI
+    // can show the real failure reason (previously the console output was
+    // hidden and the GUI only saw an exit code).
+    HANDLE hOut = INVALID_HANDLE_VALUE;
+    HANDLE hNul = INVALID_HANDLE_VALUE;
+    std::wstring outPath;
+    if (outText) {
+        wchar_t tmp[MAX_PATH * 2]{};
+        DWORD n = GetTempPathW(_countof(tmp), tmp);
+        if (n > 0 && n < _countof(tmp)) {
+            outPath = Join(std::wstring(tmp), L"r3nz_injector_last.log");
+            SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
+            hOut = CreateFileW(outPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hOut != INVALID_HANDLE_VALUE) {
+                hNul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                si.dwFlags |= STARTF_USESTDHANDLES;
+                si.hStdOutput = hOut;
+                si.hStdError = hOut;
+                si.hStdInput = (hNul != INVALID_HANDLE_VALUE) ? hNul : nullptr;
+            }
+        }
+    }
+
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> buf(cmd.begin(), cmd.end());
     buf.push_back(0);
-    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-        nullptr, nullptr, &si, &pi)) {
+    BOOL spawned = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, outText ? TRUE : FALSE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (hOut != INVALID_HANDLE_VALUE) CloseHandle(hOut);
+    if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
+    if (!spawned) {
         exitCode = GetLastError();
+        if (outText) *outText = Format(L"[FAIL] 无法启动子进程（错误 %lu）", (unsigned long)exitCode);
         return false;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -865,12 +964,17 @@ static bool RunChild(const std::vector<std::wstring>& args, DWORD& exitCode)
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     exitCode = code;
+    if (outText && !outPath.empty()) {
+        bool ok = false;
+        std::wstring t = ReadTextAuto(outPath, ok);
+        if (ok) *outText = t;
+    }
     return true;
 }
 
-static DWORD SpawnWatcher()
+static DWORD SpawnWatcher(const std::wstring& exePath)
 {
-    std::wstring cmd = QuoteArg(InstalledExe()) + L" -Watch -GameDir " + QuoteArg(g_opt.gameDir) +
+    std::wstring cmd = QuoteArg(exePath) + L" -Watch -GameDir " + QuoteArg(g_opt.gameDir) +
         L" -Backup " + QuoteArg(InstalledDll()) + L" -Log " + QuoteArg(InstalledLog()) +
         L" -ProcName " + QuoteArg(ProcName()) +
         L" -GameWaitMs " + std::to_wstring(g_opt.gameWaitMs) +
@@ -882,7 +986,7 @@ static DWORD SpawnWatcher()
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> buf(cmd.begin(), cmd.end());
     buf.push_back(0);
-    if (!CreateProcessW(InstalledExe().c_str(), buf.data(), nullptr, nullptr, FALSE,
+    if (!CreateProcessW(exePath.c_str(), buf.data(), nullptr, nullptr, FALSE,
         0, nullptr, nullptr, &si, &pi)) {
         return 0;
     }
@@ -941,14 +1045,17 @@ static int CmdInstall()
     g_opt.gameDir = gd;
     OutLine(L"游戏目录：" + g_opt.gameDir);
 
-    const std::wstring root = TargetRoot();
-    if (!DirExists(root)) CreateDirectoryW(root.c_str(), nullptr);
+    std::wstring root = TargetRoot();
+    const std::wstring dst = Join(g_opt.gameDir, L"hid.dll");
+
+    // Stop any previous watcher first: it may hold root\keepalive.exe or
+    // re-create Game\hid.dll while we copy files.
+    StopAllWatchers(root);
 
     // 版本无关：hid.dll 更新时只把新 DLL 放进游戏目录即可，注入程序无需重新下载。
     // 备份来源在「游戏目录现有 hid.dll / 已有备份 / 同目录随包 hid.dll」里取版本最高者
     // （版本相同优先取游戏目录，即用户刚替换的新构建）。这样旧注入程序不会把新
     // hid.dll 降级；游戏目录缺文件时也会用版本最高的那份补回。
-    const std::wstring dst = Join(g_opt.gameDir, L"hid.dll");
     struct BackupCand {
         std::wstring path;
         std::wstring ver;
@@ -963,7 +1070,7 @@ static int CmdInstall()
         return c;
     };
     BackupCand cGame = makeCand(dst, true, L"游戏目录");
-    BackupCand cBak = makeCand(InstalledDll(), false, L"已有备份");
+    BackupCand cBak = makeCand(Join(root, L"hid.dll"), false, L"已有备份");
     BackupCand cSrc = makeCand(srcDll, false, L"随包 hid.dll");
     BackupCand* pick = nullptr;
     auto consider = [&](BackupCand& c) {
@@ -980,16 +1087,65 @@ static int CmdInstall()
     std::wstring backupVer = pick->ver;
     std::wstring backupFrom = pick->label;
 
-    const std::wstring instExe = InstalledExe();
-    if (!EqualsNoCase(g_selfPath, instExe)) CopyFileW(g_selfPath.c_str(), instExe.c_str(), FALSE);
-    if (!EqualsNoCase(backupSrc, InstalledDll())) {
-        if (!CopyFileW(backupSrc.c_str(), InstalledDll().c_str(), FALSE))
-            OutLine(L"[WARN] 写入备份失败：" + std::to_wstring(GetLastError()));
+    // Create the install dir and write the hid.dll backup. If %LOCALAPPDATA%
+    // cannot be written (e.g. security software blocks it), fall back to
+    // R3nzSkinData next to the exe; TargetRoot() then resolves to that folder
+    // for the GUI/CLI as well.
+    auto prepareRoot = [&](const std::wstring& r, std::wstring& exeOut, std::wstring& dllOut) -> DWORD {
+        exeOut = Join(r, L"keepalive.exe");
+        dllOut = Join(r, L"hid.dll");
+        if (!DirExists(r)) {
+            if (!CreateDirectoryW(r.c_str(), nullptr) && !DirExists(r)) return GetLastError();
+        }
+        if (!EqualsNoCase(backupSrc, dllOut)) {
+            if (!CopyFileW(backupSrc.c_str(), dllOut.c_str(), FALSE)) return GetLastError();
+        }
+        return 0;
+    };
+    std::wstring instExe, instDll;
+    DWORD rootErr = prepareRoot(root, instExe, instDll);
+    if (rootErr != 0) {
+        std::wstring alt = Join(g_selfDir, L"R3nzSkinData");
+        DWORD altErr = 1;
+        std::wstring altExe, altDll;
+        if (!EqualsNoCase(alt, root)) altErr = prepareRoot(alt, altExe, altDll);
+        if (altErr == 0) {
+            OutLine(Format(L"[WARN] 默认安装目录不可写（错误 %lu），改用程序目录：%s",
+                (unsigned long)rootErr, alt.c_str()));
+            if (DirExists(root)) RemoveDirectoryW(root.c_str());   // only removes an empty dir
+            root = alt;
+            instExe = altExe;
+            instDll = altDll;
+        } else {
+            OutLine(Format(L"[FAIL] 写入安装目录失败（错误 %lu：%s）：%s", (unsigned long)rootErr,
+                rootErr == ERROR_ACCESS_DENIED ? L"拒绝访问，可能被安全软件拦截" : L"请检查权限与磁盘空间",
+                root.c_str()));
+            OutLine(L"       可将本程序与 hid.dll 所在文件夹加入杀毒软件白名单后重试。");
+            return 6;
+        }
+    }
+    g_opt.targetRoot = root;   // make InstalledDll()/InstalledLog() resolve to the chosen root
+
+    std::wstring watchExe = instExe;
+    if (!EqualsNoCase(g_selfPath, instExe)) {
+        if (!CopyFileW(g_selfPath.c_str(), instExe.c_str(), FALSE)) {
+            DWORD e = GetLastError();
+            if (FileExists(instExe)) {
+                OutLine(Format(L"[WARN] 更新安装副本失败（错误 %lu），继续使用已有副本", (unsigned long)e));
+            } else {
+                OutLine(Format(L"[WARN] 写入安装副本失败（错误 %lu），守护将直接从程序目录运行", (unsigned long)e));
+                watchExe = g_selfPath;
+            }
+        }
     }
     OutLine(L"已备份到：" + root + (backupVer.empty() ? L"" : L"（hid.dll " + DisplayVersion(backupVer) + L"，来源：" + backupFrom + L"）"));
 
     const std::wstring cfgPath = Join(root, L"watch.json");
-    WriteWatchConfig(cfgPath);
+    if (!WriteWatchConfig(cfgPath)) {
+        DWORD e = GetLastError();
+        OutLine(Format(L"[FAIL] 写入配置失败（错误 %lu）：%s", (unsigned long)e, cfgPath.c_str()));
+        return 9;
+    }
 
     // R2：默认不写任何登录自启；只有显式 -InstallStartup 才写，且用中性文件名。
     if (g_opt.installStartup) {
@@ -1028,25 +1184,42 @@ static int CmdInstall()
         else OutLine(L"[WARN] 旧版启动项清理失败：" + LegacyStartupCmd());
     }
 
+    bool deployOk = true;
     if (!FileExists(dst)) {
         const std::wstring tmpDeploy = Join(g_opt.gameDir, L"hid.r3nz.install.tmp");
-        if (CopyFileW(InstalledDll().c_str(), tmpDeploy.c_str(), FALSE) &&
-            MoveFileExW(tmpDeploy.c_str(), dst.c_str(), 0)) {
-            OutLine(L"已放回：" + dst);
+        DWORD ce = 0;
+        if (CopyFileW(instDll.c_str(), tmpDeploy.c_str(), FALSE)) {
+            if (!MoveFileExW(tmpDeploy.c_str(), dst.c_str(), 0)) ce = GetLastError();
         } else {
+            ce = GetLastError();
+        }
+        if (ce != 0 || !FileExists(dst)) {
             DeleteFileW(tmpDeploy.c_str());
-            if (FileExists(dst)) OutLine(L"目标已存在，不覆盖：" + dst);
-            else OutLine(L"[WARN] 放回失败（可能需要管理员权限）");
+            if (ce == 0) ce = ERROR_ACCESS_DENIED;
+            if (!FileExists(dst)) {
+                OutLine(Format(L"[FAIL] 写入游戏目录 hid.dll 失败（错误 %lu：%s）：%s", (unsigned long)ce,
+                    ce == ERROR_ACCESS_DENIED ? L"拒绝访问，请关闭游戏/以管理员运行/检查安全软件" : L"写入失败",
+                    dst.c_str()));
+                deployOk = false;
+            }
+        } else {
+            OutLine(L"已放回：" + dst);
         }
     } else {
         OutLine(L"目标已存在，不覆盖：" + dst);
     }
+    if (!deployOk) return 10;
 
     if (!g_opt.noLaunch) {
-        DeleteFileW(StopFlagPath(InstalledDll()).c_str());
-        DWORD pid = SpawnWatcher();
-        if (pid) OutLine(L"守护已在后台启动（PID " + std::to_wstring(pid) + L"），等待游戏运行；游戏退出后自动结束。");
-        else OutLine(L"[WARN] 后台启动失败：" + std::to_wstring(GetLastError()));
+        DeleteFileW(StopFlagPath(instDll).c_str());
+        DWORD pid = SpawnWatcher(watchExe);
+        if (pid) {
+            OutLine(L"守护已在后台启动（PID " + std::to_wstring(pid) + L"），等待游戏运行；游戏退出后自动结束。");
+        } else {
+            DWORD e = GetLastError();
+            OutLine(Format(L"[FAIL] 后台守护启动失败（错误 %lu）：%s", (unsigned long)e, watchExe.c_str()));
+            return 11;
+        }
     }
 
     OutLine(L"");
@@ -1060,9 +1233,7 @@ static int CmdInstall()
 
 static int CmdUninstall()
 {
-    DWORD pid = ReadWatcherPid();
     const std::wstring root = TargetRoot();
-    const std::wstring stopFlag = Join(root, L"stop.flag");
     int rc = 0;
 
     // Resolve the game folder BEFORE the install dir (watch.json) is removed.
@@ -1071,17 +1242,9 @@ static int CmdUninstall()
     if (gd.empty() || !DirExists(gd)) gd = FindGameDir();
     const std::wstring bakPath = InstalledDll();
 
-    if (pid) {
-        WriteAllText(stopFlag, L"stop", false);
-        OutLine(L"已请求守护进程退出（等待 3 秒）...");
-        for (int i = 0; i < 20; ++i) {
-            Sleep(200);
-            if (!ProcessAlive(pid)) break;
-        }
-        if (ProcessAlive(pid)) OutLine(L"[WARN] 守护进程未在 3 秒内退出（可能需要手动结束）");
-    } else {
-        OutLine(L"守护进程：未在运行");
-    }
+    // 停掉守护（含旧版常驻进程/丢失 pid 文件的残留进程），否则它会在删除后
+    // 约 50ms 内把 hid.dll 补回，让卸载误判为「删除失败」。
+    StopAllWatchers(root);
 
     // 清理中性名启动项与旧版品牌名启动项（卸载要删净）。
     const std::wstring startupFiles[2] = { StartupCmd(), LegacyStartupCmd() };
@@ -1102,13 +1265,20 @@ static int CmdUninstall()
         if (hi.exists) {
             bool ours = hi.ours || (FileExists(bakPath) && FilesEqual(dst, bakPath));
             if (ours) {
-                DeleteFileW(dst.c_str());
-                if (FileExists(dst)) {
-                    Sleep(300);
-                    DeleteFileW(dst.c_str());
+                DWORD lastErr = 0;
+                for (int attempt = 0; attempt < 5 && FileExists(dst); ++attempt) {
+                    DWORD attrs = GetFileAttributesW(dst.c_str());
+                    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY))
+                        SetFileAttributesW(dst.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+                    if (DeleteFileW(dst.c_str())) break;
+                    lastErr = GetLastError();
+                    Sleep(120);
                 }
                 if (FileExists(dst)) {
-                    OutLine(L"[WARN] 游戏目录 hid.dll 删除失败（游戏可能正在运行，请关闭游戏后重试）：" + dst);
+                    OutLine(Format(L"[WARN] 游戏目录 hid.dll 删除失败（错误 %lu：%s）：%s",
+                        (unsigned long)lastErr,
+                        lastErr == ERROR_ACCESS_DENIED ? L"拒绝访问，可能被占用或被安全软件拦截" : L"文件可能正被占用",
+                        dst.c_str()));
                     rc = 4;
                 } else {
                     OutLine(L"已删除游戏目录 hid.dll：" + dst);
@@ -1175,6 +1345,12 @@ static int CmdUninstall()
             if (rc == 0) rc = 5;
         }
     }
+    // 若之前用过程序目录回退安装（R3nzSkinData），或 %LOCALAPPDATA% 下留有
+    // 空的默认目录，卸载时一并清掉空目录，避免界面把残留空目录判成未卸载。
+    const std::wstring altRoot = Join(g_selfDir, L"R3nzSkinData");
+    const std::wstring defRoot = Join(LocalAppData(), L"R3nzSkin");
+    if (!EqualsNoCase(root, altRoot) && DirExists(altRoot)) RemoveDirectoryW(altRoot.c_str());
+    if (!EqualsNoCase(root, defRoot) && DirExists(defRoot)) RemoveDirectoryW(defRoot.c_str());
     OutLine(L"");
     if (rc == 0) OutLine(L"卸载完成。游戏目录中由本程序放入的 hid.dll 已一并删除。");
     else OutLine(L"卸载未完全成功，请查看上面的提示。");
@@ -1563,6 +1739,28 @@ static void DrawButton(HDC dc, const std::wstring& text, const RECT& r, int id, 
     DrawTextIn(dc, text, r, ui.fBold, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+static std::wstring FailLine(const std::wstring& t)
+{
+    std::wstring lastAny, lastWarn, lastFail;
+    size_t p = 0;
+    while (p < t.size()) {
+        size_t q = t.find(L'\n', p);
+        std::wstring line = q == std::wstring::npos ? t.substr(p) : t.substr(p, q - p);
+        while (!line.empty() && (line.back() == L'\r' || line.back() == L'\n')) line.pop_back();
+        line = Trim(line);
+        if (!line.empty()) {
+            lastAny = line;
+            if (line.find(L"[WARN]") != std::wstring::npos) lastWarn = line;
+            if (line.find(L"[FAIL]") != std::wstring::npos) lastFail = line;
+        }
+        if (q == std::wstring::npos) break;
+        p = q + 1;
+    }
+    if (!lastFail.empty()) return lastFail;
+    if (!lastWarn.empty()) return lastWarn;
+    return lastAny;
+}
+
 static void DoInstall()
 {
     wchar_t buf[1024]{};
@@ -1580,11 +1778,25 @@ static void DoInstall()
     SetBusy(true);
     SetMsg(L"正在安装：部署 hid.dll 并启动按需守护…", K_MUTED);
     DWORD code = 1;
-    RunChild({ L"-Install", L"-GameDir", gd }, code);
+    std::wstring out;
+    bool launched = RunChild({ L"-Install", L"-GameDir", gd }, code, &out);
     SetBusy(false);
     UpdateStatus(false);   // 安装完成后自动刷新一次
-    if (code == 0) SetMsg(L"安装完成：hid.dll 已部署，后台守护已启动（等待游戏运行；游戏退出后自动结束）。", K_OK);
-    else SetMsg(Format(L"安装失败（退出码 %lu）。可在命令行运行 keepalive.exe -Install 查看详细输出。", (unsigned long)code), K_DANGER);
+    // Do not trust the exit code alone: verify the files really landed.
+    HidInfo bakNow = ProbeHid(InstalledDll());
+    HidInfo dllNow = ProbeHid(Join(gd, L"hid.dll"));
+    if (launched && code == 0 && bakNow.exists && dllNow.exists) {
+        if (ReadWatcherPid()) {
+            SetMsg(L"安装完成：hid.dll 已部署，后台守护已启动（等待游戏运行；游戏退出后自动结束）。", K_OK);
+        } else {
+            SetMsg(L"安装完成：hid.dll 已部署，但后台守护未在运行（可能被安全软件拦截）。可点「刷新状态」再确认。", K_WARN);
+        }
+    } else {
+        std::wstring detail = FailLine(out);
+        if (detail.empty()) detail = Format(L"退出码 %lu", (unsigned long)code);
+        SetMsg(L"安装未完成：" + detail, K_DANGER);
+        if (!out.empty()) MessageBoxW(ui.hwnd, out.c_str(), L"安装失败详情", MB_OK | MB_ICONWARNING);
+    }
     InvalidateRect(ui.hwnd, nullptr, FALSE);
     UpdateWindow(ui.hwnd);
 }
@@ -1603,13 +1815,24 @@ static void DoUninstall()
     SetBusy(true);
     SetMsg(L"正在停止守护并清理…", K_MUTED);
     DWORD code = 1;
-    if (!gd.empty()) RunChild({ L"-Uninstall", L"-GameDir", gd }, code);
-    else RunChild({ L"-Uninstall" }, code);
+    std::wstring out;
+    bool launched;
+    if (!gd.empty()) launched = RunChild({ L"-Uninstall", L"-GameDir", gd }, code, &out);
+    else launched = RunChild({ L"-Uninstall" }, code, &out);
     SetBusy(false);
     UpdateStatus(false);   // 卸载完成后自动刷新一次
-    if (code == 0) SetMsg(L"已卸载：后台守护、安装目录与游戏目录中由本程序放入的 hid.dll 均已清理。", K_OK);
-    else if (code == 4) SetMsg(L"守护与安装目录已清理，但游戏目录的 hid.dll 未能删除（游戏可能正在运行，关闭游戏后重试卸载）。", K_DANGER);
-    else SetMsg(Format(L"卸载未完全成功（退出码 %lu）。请稍后重试。", (unsigned long)code), K_DANGER);
+    bool rootGone = !DirExists(TargetRoot());
+    HidInfo dllAfter;
+    if (!gd.empty()) dllAfter = ProbeHid(Join(gd, L"hid.dll"));
+    bool ourDllLeft = dllAfter.exists && dllAfter.ours;
+    if (launched && code == 0 && rootGone && !ourDllLeft) {
+        SetMsg(L"已卸载：后台守护、安装目录与游戏目录中由本程序放入的 hid.dll 均已清理。", K_OK);
+    } else {
+        std::wstring detail = FailLine(out);
+        if (detail.empty()) detail = Format(L"退出码 %lu", (unsigned long)code);
+        SetMsg(L"卸载未完成：" + detail, K_DANGER);
+        if (!out.empty()) MessageBoxW(ui.hwnd, out.c_str(), L"卸载失败详情", MB_OK | MB_ICONWARNING);
+    }
     InvalidateRect(ui.hwnd, nullptr, FALSE);
     UpdateWindow(ui.hwnd);
 }
