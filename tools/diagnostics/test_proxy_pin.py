@@ -15,6 +15,10 @@ ace-trace.dll）。
 用法：
   python tools/diagnostics/test_proxy_pin.py                  # 测当前构建
   python tools/diagnostics/test_proxy_pin.py path\\to\\old.dll # 反向验证（应崩溃）
+
+R1 说明：心跳日志默认静默（仅 R3NZSKIN_DIAG_LOG=1 时写）。本测试需要读
+%TEMP%\\r3nz_proxy_attach_<pid>.log 来断言 pinned OK / 单次 ATTACH，
+所以只给子进程注入 R3NZSKIN_DIAG_LOG=1，不改变被测 DLL 的默认值。
 """
 import ctypes
 import os
@@ -77,8 +81,11 @@ def main():
     if not dll.exists():
         print("missing %s -- build first" % dll)
         return 2
+    # R1：心跳默认静默，本回归需要心跳日志 → 仅对子进程显式 opt-in。
+    env = dict(os.environ)
+    env["R3NZSKIN_DIAG_LOG"] = "1"
     r = subprocess.run([sys.executable, str(Path(__file__)), "--child", str(dll)],
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, timeout=60, env=env)
     out = r.stdout or ""
     print(out.strip())
     if r.returncode != 0:

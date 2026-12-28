@@ -185,16 +185,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\diagnostics\report_log
 
 ### 4.3 日志在哪
 
-DLL 按顺序尝试三个位置，实际只写第一个能用的：
+**诊断日志默认关闭**：正常运行不写任何日志文件。要排查时，先在**启动游戏的那个环境**里显式设置 `R3NZSKIN_DIAG_LOG=1`（只接受精确值 `1`）：
 
-| 顺序 | 路径 |
-|---|---|
-| 1 | `%TEMP%\r3nz_dll.log` |
-| 2 | `%LOCALAPPDATA%\Temp\r3nz_dll.log` |
-| 3 | `<DLL 所在目录>\r3nz_dll.log` |
+```powershell
+$env:R3NZSKIN_DIAG_LOG = "1"
+# 从同一个终端启动游戏；验证完关闭终端或 Remove-Item Env:R3NZSKIN_DIAG_LOG
+```
 
-> 若游戏从被改过 `TEMP` 的终端拉起，日志会落进那个子目录。
-> 按老路径找不到时，去 `%LOCALAPPDATA%\Temp` 找。
+开启后，每个文件只写**一个**位置（`%TEMP%` 指游戏进程的 `GetTempPathW()`）；写入失败即放弃，不回退到 `%LOCALAPPDATA%\Temp`，也不会写进 `hid.dll` 所在目录：
+
+| 文件 | 来源 | 默认 |
+|---|---|---|
+| `%TEMP%\r3nz_dll.log` | `R3nzSkin/heartbeat.hpp` 心跳/功能日志 | 静默 |
+| `%TEMP%\r3nz_sig.log` | `R3nzSkin/memory.cpp` 特征码扫描报告 | 静默 |
+| `%TEMP%\r3nz_proxy_attach_<pid>.log` | `tools/proxy/hid_proxy.cpp` 代理心跳 | 静默 |
+
+> 磁盘上若留有旧版本写下的 `r3nz_*.log`，它们只是历史文件，不会开启日志开关。
+> 若游戏从被改过 `TEMP` 的终端拉起，开启后日志会落在那个子目录——这是唯一落点。
 
 ### 4.4 关键日志行
 

@@ -21,7 +21,8 @@
 //   · 绝不改变返回值语义 —— 否则游戏输入会坏，一眼就能看出被劫持
 //   · 找不到系统 hid.dll 时绝不能返回假成功，宁可让游戏报错
 //
-// 【判据】%TEMP%\r3nz_proxy_attach_<pid>.log 是否出现。
+// 【判据】显式设置环境变量 R3NZSKIN_DIAG_LOG=1 时，
+//   %TEMP%\r3nz_proxy_attach_<pid>.log 是否出现（默认静默，不写任何文件）。
 //   进程内文件证据，不受 ACE 模块枚举拦截（Win32=5）影响。
 //   这个方法论已在 docs/06 第十五节验证过。
 //
@@ -31,6 +32,7 @@
 #include <Windows.h>
 #include <cstddef>
 // 【R13】导出名的单一定义处（去品牌）。
+#include "../../R3nzSkin/diag_log.hpp"
 #include "../../R3nzSkin/export_names.hpp"
 #include "../../R3nzSkin/named_objects.hpp"
 // 注意：不要在本文件 include hidsdi.h/hidpi.h —— 它们的函数声明与这里
@@ -56,6 +58,11 @@ static void append_bounded(wchar_t* dst, std::size_t cap, const wchar_t* suffix)
 
 static void hb(const char* tag, const char* detail = nullptr) noexcept
 {
+	// R1：诊断写盘默认静默；只有显式 R3NZSKIN_DIAG_LOG=1 才写
+	// %TEMP%\r3nz_proxy_attach_<pid>.log。只写这一个位置，失败即放弃、不回退。
+	if (!r3nz_diag::log_enabled())
+		return;
+
 	wchar_t tmp[MAX_PATH]{};
 	if (::GetTempPathW(MAX_PATH, tmp) == 0)
 		return;
