@@ -10,6 +10,7 @@
 #include "imgui/imgui.h"
 #include "imgui/imgui_impl_dx11.h"
 #include "imgui/imgui_impl_win32.h"
+#include "window_class.hpp"
 #include "vmt_smart_hook.hpp"
 
 #include "CheatManager.hpp"
@@ -1154,7 +1155,7 @@ namespace d3d_vtable {
 			wc.cbSize = sizeof(wc);
 			wc.lpfnWndProc = dummy_wndproc;
 			wc.hInstance = ::GetModuleHandleW(nullptr);
-			wc.lpszClassName = L"r3nz_dummy_wnd";
+			wc.lpszClassName = r3nz_window::kDummyClass;
 			::RegisterClassExW(&wc);   // 已注册会失败，忽略
 
 			const HWND hwnd{ ::CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
@@ -1274,7 +1275,7 @@ namespace d3d_vtable {
 				if (dev) dev->Release();
 				if (sc) sc->Release();
 				::DestroyWindow(hwnd);
-				::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+				::UnregisterClassW(r3nz_window::kDummyClass, wc.hInstance);
 			}
 
 			return ok;

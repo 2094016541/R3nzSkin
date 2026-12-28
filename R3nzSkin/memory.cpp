@@ -412,7 +412,7 @@ void Memory::dumpSignatureReport() const noexcept
 	if (!fp)
 		return;
 
-	std::fprintf(fp, "# R3nzSkin 进程内扫描报告\n");
+	std::fprintf(fp, "# 进程内扫描报告\n");
 	std::fprintf(fp, "# 模块基址: 0x%llX\n", static_cast<unsigned long long>(this->base));
 	std::fprintf(fp, "# 必填缺失: %d  可选缺失: %d  整体: %s\n",
 		this->missingRequired, this->missingOptional,

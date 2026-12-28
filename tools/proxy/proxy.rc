@@ -9,9 +9,10 @@
 // WHY THE FIELD VALUES
 //   InternalName / OriginalFilename are "hid.dll" so the module presents itself
 //   consistently with the name it is loaded under.
-//   ProductName is "R3nzSkin" rather than something like "Microsoft Input
-//   Device" -- there is a real 117,760-byte Microsoft hid.dll in System32 and
-//   claiming to be it invites a direct comparison and a Conflict dialog.
+//   FileDescription / ProductName carry only a neutral generic component label:
+//   the DLL forwards the HID user-mode APIs. They do NOT copy Microsoft's
+//   product name from System32\hid.dll and no longer spell the project name.
+//   Attribution stays in LegalCopyright + GUI footer.
 //
 // FILEVERSION / PRODUCTVERSION
 //   These identify THIS build for the user: they must match the release tag in
@@ -37,12 +38,12 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription",  "R3nzSkin CN"
+            VALUE "FileDescription",  "HID User Library"
             VALUE "FileVersion",      "1.3.5.0"
             VALUE "InternalName",     "hid.dll"
             VALUE "LegalCopyright",   "Copyright (c) 2021-2023 R3nzTheCodeGOD; CN adaptation 2026"
             VALUE "OriginalFilename", "hid.dll"
-            VALUE "ProductName",      "R3nzSkin CN"
+            VALUE "ProductName",      "HID User Library"
             VALUE "ProductVersion",   "1.3.5.0"
         END
     END
