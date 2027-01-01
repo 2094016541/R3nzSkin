@@ -940,13 +940,10 @@ namespace d3d_vtable {
 			// 产生大量重复的内存写入（可被观测的写入热点）。
 			// 现在只在"对象数量变化"或"手动请求"时才真正下发。
 			static std::uint32_t lastHeroCount{ 0 };
-			static std::uint32_t lastMinionCount{ 0 };
 
 			const auto heroes{ cheatManager.memory->heroList };
-			const auto minions{ cheatManager.memory->minionList };
 
 			const std::uint32_t heroCount{ heroes ? static_cast<std::uint32_t>(heroes->length) : 0u };
-			const std::uint32_t minionCount{ minions ? static_cast<std::uint32_t>(minions->length) : 0u };
 
 			// 【2026-12-07 可观测性】把"为什么进不进 init"写出来。
 			//
@@ -962,7 +959,6 @@ namespace d3d_vtable {
 					r3nz_hb::logv("render: playerOk", "v", playerOk ? 1 : 0);
 					r3nz_hb::logv("render: listReady", "v", listReady ? 1 : 0);
 					r3nz_hb::logv("render: heroCount", "n", static_cast<long long>(heroCount));
-					r3nz_hb::logv("render: minionCount", "n", static_cast<long long>(minionCount));
 				}
 			}
 
@@ -977,11 +973,12 @@ namespace d3d_vtable {
 			// 每摆一次就调一次 init()。真机日志 pid=25232 里 22 秒 50 次
 			// "render: calling init()" 就是 refresh_runtime_pointers() 每 3 秒
 			// 把 heroList 清空再被探针装回造成的（同时已修该处）。
-			// lastHeroCount/lastMinionCount 仍在块内更新，所以减少时也能记住新基线。
-			if (heroCount > lastHeroCount || minionCount > lastMinionCount
+			// lastHeroCount 仍在块内更新，所以减少时也能记住新基线。
+			// 【2027-01-01 清理】小兵/防御塔/野怪列表已随 docs/30 移除，
+			// 不再读取 minionList 作为触发条件（heroList 单独即可）。
+			if (heroCount > lastHeroCount
 				|| cheatManager.hooks->hasPendingForceApply()) {
 				lastHeroCount = heroCount;
-				lastMinionCount = minionCount;
 				r3nz_hb::log("render: calling init()");
 				cheatManager.hooks->init();
 			}
@@ -1401,7 +1398,6 @@ void Hooks::init() noexcept
 {
 	const auto rawPlayer{ cheatManager.memory->localPlayer };
 	const auto heroes{ cheatManager.memory->heroList };
-	const auto minions{ cheatManager.memory->minionList };
 
 	// 【2026-12-05 关键修正】gameState 级联失效不能当作"无事可做"。
 	//
@@ -1420,7 +1416,6 @@ void Hooks::init() noexcept
 	//   · heroList 可用      -> 能给敌方/友方换肤
 	//   · 两者都不可用       -> 才真正无事可做
 	const bool haveHeroes{ verify_hero_list(heroes, cheatManager.memory->base) };
-	const bool haveMinions{ minions && minions->list && minions->length > 0 };
 
 	{
 		static bool logged{ false };
@@ -1428,7 +1423,6 @@ void Hooks::init() noexcept
 			logged = true;
 			r3nz_hb::logv("Hooks::init reachability player", "v", rawPlayer ? 1 : 0);
 			r3nz_hb::logv("Hooks::init reachability heroes", "v", haveHeroes ? heroes->length : 0);
-			r3nz_hb::logv("Hooks::init reachability minions", "v", haveMinions ? minions->length : 0);
 		}
 	}
 
@@ -1524,7 +1518,7 @@ void Hooks::init() noexcept
 	// 这意味着"给自己和队友/敌人下发皮肤"这段逻辑在整个进程生命周期里**只会执行一次**。
 	//
 	// 缺陷表现（可推演，且与 GUI 行为一致）：
-	//   · Hooks::render() 在 heroCount/minionCount 变化时才调 init()；
+	//   · Hooks::render() 在 heroCount 变化时才调 init()；
 	//   · 即使调到了 init()，call_once 的 lambda 也只在第一次真正跑；
 	//   · GUI 里 "Current Skin" 下拉框走的是 player->change_skin() 直接下发，
 	//     所以"给自己换肤"看起来是好的 —— 掩盖了这个缺陷；
