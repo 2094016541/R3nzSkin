@@ -48,22 +48,11 @@ static void R3nzSkinSignalReady()
 extern "C" __declspec(dllimport) void __cdecl R3nzSkinSignalReady();
 #endif
 
-bool WINAPI HideThread(const HANDLE hThread) noexcept
-{
-	__try {
-		using FnSetInformationThread = NTSTATUS(NTAPI*)(HANDLE ThreadHandle, UINT ThreadInformationClass, PVOID ThreadInformation, ULONG ThreadInformationLength);
-		const auto NtSetInformationThread{ reinterpret_cast<FnSetInformationThread>(::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtSetInformationThread")) };
-
-		if (!NtSetInformationThread)
-			return false;
-
-		if (const auto status{ NtSetInformationThread(hThread, 0x11u, nullptr, 0ul) }; status == 0x00000000)
-			return true;
-	} __except (TRUE) {
-		return false;
-	}
-	return false;
-}
+// 【2027-01-01 R7 收尾】已移除 HideThread（NtSetInformationThread(0x11)）。
+// 原因：它只切断调试事件投递，返回值原本只喂一行日志，对换肤没有任何
+// 功能作用，却把 "NtSetInformationThread" / "ntdll.dll" 字符串与
+// anti-debug 语义带进游戏进程（研究分支 R7 A 侧审计已确认全仓无任何
+// 调试器探测）。保留本注释记录该决定，勿再引入。
 
 // ===========================================================================
 // 【2026-12-08 新增】把宿主客户端的版本号写进日志
@@ -193,8 +182,6 @@ __declspec(safebuffers) static void WINAPI DllAttach([[maybe_unused]] LPVOID lp)
 
 	cheatManager.start();
 	r3nz_hb::log("DllAttach cheatManager.start ok");
-	if (HideThread(::GetCurrentThread()))
-		cheatManager.logger->addLog("线程已隐藏!\n");
 
 	// ========================================================================
 	// 【2026-12-05】诊断模式：只扫描 + 写报告，**不挂钩、不渲染**

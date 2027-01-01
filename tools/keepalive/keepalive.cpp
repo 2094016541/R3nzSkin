@@ -69,7 +69,7 @@ struct Options {
     std::wstring config;
     std::wstring log;
     std::wstring procName;         // 空 = 默认 League of Legends.exe（-ProcName 覆盖）
-    int intervalMs = 50;
+    int intervalMs = 250;   // 2027-01-01 降痕：默认轮询由 50ms 放宽到 250ms（仍足够在预检删文件后补回）
     int gameWaitMs = kDefaultGameWaitMs;  // -Watch 等待游戏出现的窗口；0=立即判断
 };
 
@@ -728,8 +728,9 @@ static bool ProcessImagePath(DWORD pid, std::wstring& out)
 //   1. graceful stop through watcher.pid + stop.flag;
 //   2. force-terminate anything still running root\keepalive.exe (covers old
 //      persistent builds or a missing/stale pid file).
-// Why: a surviving watcher re-creates Game\hid.dll within ~50ms after
-// uninstall deleted it, so the uninstall would think the delete failed. It
+// Why: a surviving watcher re-creates Game\hid.dll within one poll interval
+// (default 250ms) after uninstall deleted it, so the uninstall would think
+// the delete failed. It
 // also keeps root\keepalive.exe locked, breaking the install copy.
 static void StopAllWatchers(const std::wstring& root)
 {
@@ -835,7 +836,7 @@ static int StartWatch()
     const std::wstring pidPath = PidFilePath(g_opt.backup);
     const std::wstring procName = ProcName();
     const int waitMs = g_opt.gameWaitMs < 0 ? 0 : g_opt.gameWaitMs;
-    const uint64_t pollMs = (uint64_t)(g_opt.intervalMs > 0 ? g_opt.intervalMs : 50);
+    const uint64_t pollMs = (uint64_t)(g_opt.intervalMs > 0 ? g_opt.intervalMs : 250);
     uint64_t procEvery = pollMs * 4;
     if (procEvery < 200) procEvery = 200;
 
@@ -1279,7 +1280,7 @@ static int CmdInstall()
     }
 
     OutLine(L"");
-    OutLine(L"完成。守护只在游戏运行期间补回被删的 hid.dll（约 50ms 内）；游戏退出后自动结束。");
+    OutLine(L"完成。守护只在游戏运行期间补回被删的 hid.dll（约 0.25 秒内）；游戏退出后自动结束。");
     OutLine(L"查看状态：" + FileName(g_selfPath) + L" -Status");
     if (g_opt.installStartup) OutLine(L"取消自启：" + FileName(g_selfPath) + L" -Uninstall，或删除 " + StartupCmd());
     else OutLine(L"登录自启：未启用（默认不写）");
@@ -1299,7 +1300,7 @@ static int CmdUninstall()
     const std::wstring bakPath = InstalledDll();
 
     // 停掉守护（含旧版常驻进程/丢失 pid 文件的残留进程），否则它会在删除后
-    // 约 50ms 内把 hid.dll 补回，让卸载误判为「删除失败」。
+    // 下一个轮询周期（默认 250ms）内把 hid.dll 补回，让卸载误判为「删除失败」。
     StopAllWatchers(root);
 
     // 清理中性名启动项与旧版品牌名启动项（卸载要删净）。
@@ -1753,7 +1754,7 @@ static void Paint(HDC target)
 
     // ---- 说明文字（不显示日志内容；hid.dll 自带日志）----
     RECT rh1 = { S(30), S(384), S(612), S(402) };
-    DrawTextIn(target, L"安装：部署 hid.dll 并在游戏运行期间守护（被删约 50ms 补回，退出即停）。", rh1,
+    DrawTextIn(target, L"安装：部署 hid.dll 并在游戏运行期间守护（被删约 0.25 秒补回，退出即停）。", rh1,
         ui.fTiny, RGB(100, 116, 139), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     RECT rh2 = { S(30), S(402), S(612), S(420) };
     DrawTextIn(target, L"日志：由 hid.dll 自行记录（r3nz_dll.log），此处不再重复显示。", rh2,
