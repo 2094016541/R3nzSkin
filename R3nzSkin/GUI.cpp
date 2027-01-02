@@ -265,24 +265,15 @@ void GUI::render() noexcept
 							}
 						}
 
-						// 【2027-01-02 体验优化】两行说明，减少"复活后怎么又变回去"类困惑。
-						ImGui::TextDisabled("提示：选「默认」= 原皮；死亡复活 / 开大变身约 0.3 秒后自动恢复所选皮肤。");
-						ImGui::TextDisabled("快捷键 PageUp/PageDown 可直接切换皮肤（可在「其它设置」改键）。");
-
 						// ================================================
-						// 【2027-01-02 issue #7】炫彩说明
+						// 【2027-01-02 issue #7/#8】选择框下方不再有任何提示行
+						//（用户要求：说明内容写在 release notes，不放菜单）。
 						//
-						// 炫彩已经是皮肤列表里的**独立条目**（名称带「炫彩」，
-						// 每个炫彩有自己的 skin_id，来自 Data Dragon 生成表，
-						// 如奥恩「创乐之神」的 12~16 号），选中即换，无需额外操作。
-						//
-						// gear 型炫彩（skin_info::chroma_names，需 LCU 采集）当前
-						// 没有数据源，9287 条里 chromas=0，列表恒为空。因此：
-						//   1. 不再渲染"（该皮肤无炫彩数据）"——那是死分支的
-						//      误导文案（issue #7 用户反馈）；
-						//   2. 只有真有 chroma_names 数据时才渲染炫彩下拉框。
+						// 炫彩=皮肤列表里带「炫彩」字样的独立条目（每个炫彩有
+						// 自己的 skin_id），选中即换。gear 型炫彩
+						//（skin_info::chroma_names，需 LCU 采集）当前没有数据源
+						//（表头 chromas=0），下拉框只在真有数据时渲染。
 						// ================================================
-						ImGui::TextDisabled("名称带「炫彩」的条目就是该皮肤的炫彩版，直接选择即可。");
 						const auto selIdx{ cheatManager.config->current_combo_skin_index };
 						if (selIdx > 0 && static_cast<std::size_t>(selIdx) <= values.size()) {
 							auto& pick{ values[selIdx - 1] };

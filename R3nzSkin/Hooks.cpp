@@ -642,20 +642,19 @@ namespace d3d_vtable {
 	// ===================================================================
 // ===================================================================
 // 【2027-01-02 issue #5】看护参数与逐对象状态槽（玩家 + 队友/敌人共用）。
-// 【2027-01-02 issue #6】落定窗口 1500ms -> 250ms，并新增"确认重建"步：
-//   1500ms 是 2026-12-21 issue #3 为修"重生模型透明"加的保守等待 ——
-//   代价是每次复活皮肤都要 1.5~2s 才回来（用户本轮反馈）。现在改为：
-//     · 快速步：漂移持续 kRespawnSettleMs(250ms) 即下发，常见情况
-//       ~0.3s 内皮肤回来；
+// 【2027-01-02 issue #6】1500ms 落定 -> 250ms + 确认重建步。
+// 【2027-01-02 issue #8】**即时下发**：检测到漂移当帧就写（50ms 门控内
+//   必然发生），不再有落定窗口 —— 用户要求复活/变身后皮肤无延迟。
+//   早期下发撞上游戏自己的重建（旧 issue #3 透明场景）由确认步兜底：
 //     · 确认步：下发后 kConfirmDelayMs(1200ms) 无条件 force_rebuild
-//       重建一次。若快速步撞上了游戏自己的重生重建（旧透明问题），
-//       此时字段值已正确、正常路径会被幂等短路挡住，只有 force 路径
-//       能把半成品模型重建干净 —— 最坏情况从"永远透明/永远等 1.5s"
-//       变成"最多 ~1.2s 后被确认步修正"。
+//       重建一次。若首写被游戏的重建覆盖/留在半成品状态，此时字段值
+//       已正确、正常路径会被幂等短路挡住，只有 force 路径能重建干净
+//       —— 最坏情况"最多 ~1.2s 后被确认步修正"。
+//   时序约束：同一目标两次写入最少隔 kHealIntervalMs(500ms)；连续
+//   自愈超过 kMaxHealRun 次退避 10s（游戏持续重置时写入只会火上浇油）。
 // ===================================================================
 namespace reapply {
 
-	constexpr ::DWORD kRespawnSettleMs{ 250 };    // 漂移持续多久才下发（快速步）
 	constexpr ::DWORD kConfirmDelayMs{ 1200 };   // 下发后多久做一次确认重建
 	constexpr ::DWORD kHealIntervalMs{ 500 };     // 两次下发之间的最小间隔
 	constexpr ::DWORD kHealBackoffMs{ 10000 };    // 连续自愈失败后的退避
@@ -665,21 +664,20 @@ namespace reapply {
 	// 16 个槽远超"配置过皮肤的其他英雄"数量；槽满时按轮转覆盖。
 	struct other_heal_state {
 		const void* obj{ nullptr };
-		::DWORD driftSince{ 0 };
 		::DWORD confirmAt{ 0 };
 		std::int32_t run{ 0 };
 	};
 	constexpr std::size_t kMaxOtherHealSlots{ 16 };
 
-	// 通用漂移自愈：base_skin 与 stack 首元素任一与目标皮肤不符、
-	// 且漂移持续 kRespawnSettleMs 以上，才下发一次 change_skin。
+	// 通用漂移自愈：base_skin 与 stack 首元素任一与目标皮肤不符即下发
+	//（issue #8：检测当帧就写，无落定窗口）。
 	//
 	// 【2027-01-02 issue #6】确认步挂在 confirmAt 上，**先于** drifted
 	// 判断执行 —— 确认时刻到达时字段多半已正确（drift==false），但恰恰
 	// 这种"无漂移"场景才需要 force 重建去修复早期下发留下的半成品外观。
 	bool heal_if_drifted(AIBaseCommon* obj, const char* model, std::int32_t targetSkin,
 		::DWORD now, const char* tag,
-		::DWORD& driftSince, ::DWORD& confirmAt, ::DWORD& lastApply, ::DWORD& backoffUntil,
+		::DWORD& confirmAt, ::DWORD& lastApply, ::DWORD& backoffUntil,
 		std::int32_t& healRun, std::int32_t& healTotal) noexcept
 	{
 		const auto stack{ obj->get_character_data_stack() };
@@ -713,20 +711,10 @@ namespace reapply {
 			|| (frontSkin >= 0 && frontSkin != targetSkin) };
 
 		if (!drifted) {
-			// 目标状态稳定：清空计数，下次重生/变身重新计时。
-			driftSince = 0;
+			// 目标状态稳定：清空计数。
 			healRun = 0;
 			return false;
 		}
-
-		// 快速步：漂移持续 kRespawnSettleMs 即下发（issue #6：250ms）。
-		if (driftSince == 0) {
-			driftSince = now;
-			return false;
-		}
-		const ::DWORD driftedMs{ now - driftSince };
-		if (driftedMs < kRespawnSettleMs)
-			return false;
 
 		if (backoffUntil != 0 && static_cast<std::int32_t>(now - backoffUntil) < 0)
 			return false;
@@ -735,7 +723,6 @@ namespace reapply {
 			return false;
 
 		lastApply = now;
-		driftSince = 0;
 		++healRun;
 		++healTotal;
 
@@ -754,11 +741,10 @@ namespace reapply {
 		// 这条日志是"重置到底发生在哪一层"的证据：base=base_skin，
 		// front=stack 首元素。tag 区分自己（self）与队友/敌人（other）。
 		char detail[144]{};
-		wsprintfA(detail, "%s base=%ld front=%ld want=%ld n=%ld wait=%lums",
+		wsprintfA(detail, "%s base=%ld front=%ld want=%ld n=%ld",
 			tag,
 			static_cast<long>(baseSkin), static_cast<long>(frontSkin),
-			static_cast<long>(targetSkin), static_cast<long>(healTotal),
-			static_cast<unsigned long>(driftedMs));
+			static_cast<long>(targetSkin), static_cast<long>(healTotal));
 		r3nz_hb::log("reapply: drift healed", detail);
 
 		obj->change_skin(model, targetSkin);
@@ -809,13 +795,12 @@ static void reapply_player_if_drifted(AIBaseCommon* player, ::DWORD now) noexcep
 
 	static ::DWORD lastApply{ 0 };
 	static ::DWORD backoffUntil{ 0 };
-	static ::DWORD driftSince{ 0 };
 	static ::DWORD confirmAt{ 0 };
 	static std::int32_t healRun{ 0 };
 	static std::int32_t healTotal{ 0 };
 
 	reapply::heal_if_drifted(player, model, targetSkin, now, "self",
-		driftSince, confirmAt, lastApply, backoffUntil, healRun, healTotal);
+		confirmAt, lastApply, backoffUntil, healRun, healTotal);
 }
 
 // ===================================================================
@@ -824,8 +809,8 @@ static void reapply_player_if_drifted(AIBaseCommon* player, ::DWORD now) noexcep
 // 这是"等等"类反馈里同样存在的缺口：队友/敌人的皮肤只在 heroList
 // 数量变化或 forceApply 时下发一次，而英雄死亡重生不改变列表长度 ——
 // 他们一重生，游戏按服务端皮肤重建外观，我们选的皮肤就永久丢失
-// （直到下一次有人进对局）。现在与玩家看护同一套时序（250ms 快速下发 +
-// 1.2s 确认重建 + 500ms 限频 + 连续失败退避，见 issue #6）持续兜住。
+// （直到下一次有人进对局）。现在与玩家看护同一套时序（即时下发 +
+// 1.2s 确认重建 + 500ms 限频 + 连续失败退避，见 issue #6/#8）持续兜住。
 //
 // 安全边界：
 //   · 只处理配置过皮肤（config entry > 0）的英雄，没配置的一个字节都不写；
@@ -901,7 +886,139 @@ static void heal_others_if_drifted(AIBaseCommon* player, ::DWORD now) noexcept
 		}
 
 		reapply::heal_if_drifted(hero, model, targetSkin, now, "other",
-			slot->driftSince, slot->confirmAt, lastApply, backoffUntil, slot->run, healTotal);
+			slot->confirmAt, lastApply, backoffUntil, slot->run, healTotal);
+	}
+}
+
+// ===================================================================
+// 【2027-01-02 issue #8】玩家自己的克隆体/幻象看护。
+//
+// 用户反馈：劫影子放的技能特效已是所选皮肤，但**影子本体**仍是原皮
+// —— 影子不是英雄（不在 heroList），而是 minionList 里的一个对象
+//（AIMinionClient : AIBaseCommon），有自己的 CharacterDataStack，
+// 出生时皮肤取默认值；玩家段与"队友/敌人"段两路看护都覆盖不到它。
+// 同类对象：萨科镜像、悟空分身、乐芙兰镜像等"本体同模型"的克隆。
+//
+// 策略（从严收窄，宁漏勿错）：
+//   · 只扫 minionList，每 kCloneScanIntervalMs(250ms) 一次
+//    （列表可达数百项，模型名哈希有成本）；
+//   · 只处理**模型名与玩家基础英雄模型名完全相同**（strcmp==0）的
+//     对象 —— 排除小兵/野怪/装备型宠物（AnnieTibbers、NidaleeTrap
+//     等都带后缀，不会精确命中）；
+//   · 只处理**与玩家同队**的对象 —— 敌方镜像英雄的克隆属于对手，
+//     不碰；
+//   · 目标皮肤直接沿用玩家当前所选（玩家段已把 idxCfg/resolve_skins
+//     验过一遍）；下发走 change_skin，幂等短路保证无漂移零写入；
+//   · Viego / Sylas 玩家跳过（与玩家段同一条例外）。
+//
+// 诊断：对"前缀匹配但不精确匹配"的模型名，一局限量记录一次
+//（至多 8 个不同名字）—— 若真机影子模型名带后缀（如 ZedShadow），
+// 这条日志就是下一轮扩展 whitelist 的直接证据。
+// ===================================================================
+static void heal_own_clones_if_drifted(AIBaseCommon* player, ::DWORD now) noexcept
+{
+	constexpr ::DWORD kCloneScanIntervalMs{ 250 };
+
+	const auto idxCfg{ cheatManager.config->current_combo_skin_index };
+	if (idxCfg <= 0)
+		return;
+
+	const auto playerModel{ player->get_model_str() };
+	if (!playerModel || !playerModel[0])
+		return;
+
+	const auto playerHash{ fnv::hash_runtime(playerModel) };
+	if (playerHash == FNV("Viego") || playerHash == FNV("Sylas"))
+		return;
+
+	// 基础英雄模型名 = 皮肤表里 skin_id==0 条目的 model_name。
+	SkinDatabase::resolved_skins rs{};
+	if (!cheatManager.database->resolve_skins(playerModel, rs)
+		|| !rs.values || rs.values->empty())
+		return;
+	const char* baseModel{ nullptr };
+	for (const auto& si : *rs.values) {
+		if (si.skin_id == 0) { baseModel = si.model_name; break; }
+	}
+	if (!baseModel || !baseModel[0])
+		return;
+
+	const auto idx{ idxCfg - 1 };
+	if (idx < 0 || static_cast<std::size_t>(idx) >= rs.values->size())
+		return;
+	const auto targetSkin{ (*rs.values)[idx].skin_id };
+
+	const auto minions{ cheatManager.memory->minionList };
+	if (!minions || !is_readable_pointer(minions, 0x18))
+		return;
+
+	static ::DWORD lastScan{ 0 };
+	if (lastScan != 0 && (now - lastScan) < kCloneScanIntervalMs)
+		return;
+	lastScan = now;
+
+	__try {
+		const auto len{ minions->length };
+		if (len <= 0 || len > 4096)
+			return;
+		if (!minions->list)
+			return;
+
+		const auto myTeam{ player->get_team() };
+		const auto baseLen{ std::strlen(baseModel) };
+
+		for (std::int32_t i{ 0 }; i < len; ++i) {
+			const auto obj{ minions->list[i] };
+			if (!obj || obj == player)
+				continue;
+			if (!is_readable_pointer(obj, 0x40))
+				continue;
+
+			const auto objModel{ obj->get_model_str() };
+			if (!objModel || !objModel[0])
+				continue;
+
+			// 精确匹配才写；前缀匹配只做一次性诊断日志。
+			if (std::strcmp(objModel, baseModel) == 0) {
+				if (obj->get_team() != myTeam)
+					continue;
+				// 玩家段同款节拍：lastApply 已是玩家/队友敌人共用的，
+				// 这里独立一个节拍，避免克隆体下发挤占主节拍。
+				static ::DWORD lastCloneApply{ 0 };
+				static ::DWORD cloneBackoffUntil{ 0 };
+				static ::DWORD cloneConfirmAt{ 0 };
+				static std::int32_t cloneRun{ 0 };
+				static std::int32_t cloneTotal{ 0 };
+
+				if (cloneBackoffUntil != 0
+					&& static_cast<std::int32_t>(now - cloneBackoffUntil) < 0)
+					continue;
+				if (lastCloneApply != 0 && (now - lastCloneApply) < reapply::kHealIntervalMs)
+					continue;
+
+				reapply::heal_if_drifted(obj, objModel, targetSkin, now, "clone",
+					cloneConfirmAt, lastCloneApply, cloneBackoffUntil,
+					cloneRun, cloneTotal);
+			} else if (std::strncmp(objModel, baseModel, baseLen) == 0) {
+				// 带后缀的候选（如 ZedShadow?）：一局每名字只记一次。
+				static fnv::hash seen[8]{ 0, 0, 0, 0, 0, 0, 0, 0 };
+				const auto h{ fnv::hash_runtime(objModel) };
+				bool logged{ false };
+				for (const auto s : seen) {
+					if (s == h) { logged = true; break; }
+				}
+				if (!logged) {
+					for (auto& s : seen) {
+						if (s == 0) { s = h; break; }
+					}
+					char detail[128]{};
+					wsprintfA(detail, "model=%s (prefix of %s, not exact -- skipped)", objModel, baseModel);
+					r3nz_hb::log("clone scan: candidate", detail);
+				}
+			}
+		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		// minionList 指针可能来自形状兜底，坏了就整轮跳过。
 	}
 }
 
@@ -921,6 +1038,7 @@ static void reapply_if_drifted() noexcept
 
 	reapply_player_if_drifted(player, now);
 	heal_others_if_drifted(player, now);
+	heal_own_clones_if_drifted(player, now);
 }
 
 	static void render() noexcept
