@@ -46,8 +46,11 @@ for n in missing:
     problems.append(f"referenced but missing on disk: {n}")
 
 # 4) Files on disk that nothing references -- warn only, not an error.
+#    2027-01-02: only numbered docs (NN-*.md) are subject to the index rule;
+#    release-notes / other non-numbered files are exempt.
 on_disk = {p.name for p in README.parent.glob("*.md")} - {"README.md"}
-unreferenced = sorted(on_disk - referenced)
+numbered = {n for n in on_disk if re.match(r"^\d{2}-", n)}
+unreferenced = sorted(numbered - referenced)
 for n in unreferenced:
     problems.append(f"on disk but not indexed: {n}")
 
