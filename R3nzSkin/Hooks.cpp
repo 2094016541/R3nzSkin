@@ -26,6 +26,10 @@ LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARA
 // 前置声明放在这里：render() 与多个 verify_* 都早于其定义就用到它。
 bool is_readable_pointer(const void* p, std::size_t need = 0x10) noexcept;
 
+// 【2027-01-02 issue #5】heroList 实证校验（定义在 Hooks::init 之前）。
+// heal_others_if_drifted（漂移看护的队友/敌人段）定义在它前面，先声明。
+static bool verify_hero_list(ManagerTemplate<AIHero>* list, std::uintptr_t base) noexcept;
+
 // 【2026-12-06 删除】testFunc() 原本是 F7 触发的调试输出。
 //
 // 它没有任何判空：minions 为 nullptr 时 `minions->length` 立刻访问冲突；
@@ -70,7 +74,13 @@ static bool handle_hotkey_impl(WPARAM wParam) noexcept
 		if (!stack)
 			return true;
 
-		const auto playerHash{ fnv::hash_runtime(playerModel) };
+		// 【2027-01-02 issue #5】gear 查表用基础英雄哈希：变身期间
+		// （模型名是形态名）specialSkins 的 champHash 是基础英雄，
+		// 直接按当前模型哈希查会落空。
+		SkinDatabase::resolved_skins gearRs{};
+		const auto playerHash{ cheatManager.database->resolve_skins(playerModel, gearRs)
+			? gearRs.champion_hash
+			: fnv::hash_runtime(playerModel) };
 		// 【2026-12-06】gear 走实测偏移读，不再直接访问 base_skin.gear。
 		const auto curSkin{ stack->get_skin() };
 		if (const auto it{ std::ranges::find_if(cheatManager.database->specialSkins,
@@ -96,11 +106,13 @@ static bool handle_hotkey_impl(WPARAM wParam) noexcept
 		&& (wParam == cheatManager.config->nextSkinKey.getKey()
 			|| wParam == cheatManager.config->previousSkinKey.getKey()))
 	{
-		const auto& values{
-			cheatManager.database->champions_skins[fnv::hash_runtime(playerModel)] };
-		if (values.empty())
+		// 【2027-01-02 issue #5】变身期间（模型名是形态名）也用 resolver
+		// 回表到基础英雄的皮肤表，快捷键不再静默失效。
+		SkinDatabase::resolved_skins rs{};
+		if (!cheatManager.database->resolve_skins(playerModel, rs) || !rs.values || rs.values->empty())
 			return true;
 
+		const auto& values{ *rs.values };
 		const auto count{ static_cast<std::int32_t>(values.size()) };
 		const bool next{ wParam == cheatManager.config->nextSkinKey.getKey() };
 
@@ -618,74 +630,45 @@ namespace d3d_vtable {
 	//   · Viego / Sylas 跳过：他们变身时 stack 里会多出别的英雄的条目，
 	//     按模型名查表会把别人的皮肤套到自己身上（与 init() 里 stack 同步
 	//     段同一条例外）。
+	//
+	// 【2027-01-02 issue #5】本看护已拆成两段并升级：
+	//   · 玩家段（reapply_player_if_drifted）：查表改走 resolve_skins()，
+	//     变身英雄开大后按形态模型名回表，变身期间不再失效；
+	//   · 队友/敌人段（heal_others_if_drifted）：配置过皮肤的其他英雄
+	//     重生后皮肤不再丢失（他们的重生不改变 heroList 长度，
+	//     原实现永远不会再下发）。
 	// ===================================================================
-	static void reapply_if_drifted() noexcept
+// ===================================================================
+// 【2027-01-02 issue #5】看护参数与逐对象状态槽（玩家 + 队友/敌人共用）。
+// ===================================================================
+namespace reapply {
+
+	constexpr ::DWORD kRespawnSettleMs{ 1500 };   // 漂移持续多久才动手
+	constexpr ::DWORD kHealIntervalMs{ 500 };     // 两次下发之间的最小间隔
+	constexpr ::DWORD kHealBackoffMs{ 10000 };    // 连续自愈失败后的退避
+	constexpr std::int32_t kMaxHealRun{ 4 };
+
+	// 队友/敌人看护的逐对象状态槽。heroList 里的对象指针一局内稳定，
+	// 16 个槽远超"配置过皮肤的其他英雄"数量；槽满时按轮转覆盖。
+	struct other_heal_state {
+		const void* obj{ nullptr };
+		::DWORD driftSince{ 0 };
+		std::int32_t run{ 0 };
+	};
+	constexpr std::size_t kMaxOtherHealSlots{ 16 };
+
+	// 通用漂移自愈：base_skin 与 stack 首元素任一与目标皮肤不符、
+	// 且漂移持续 kRespawnSettleMs 以上，才下发一次 change_skin。
+	// 时序规则与 2026-12-21 issue #3 的修复一致（等游戏自己的重建流程
+	// 落定，避免与重生/变身重建交叠把模型留在半成品状态）。
+	bool heal_if_drifted(AIBaseCommon* obj, const char* model, std::int32_t targetSkin,
+		::DWORD now, const char* tag,
+		::DWORD& driftSince, ::DWORD& lastApply, ::DWORD& backoffUntil,
+		std::int32_t& healRun, std::int32_t& healTotal) noexcept
 	{
-		const auto player{ cheatManager.memory->localPlayer };
-		if (!player || !AIBaseCommon::stack_offset_usable())
-			return;
-
-		// ================================================================
-		// 【2026-12-10 卡顿修复】50 ms 门控挪到最前面。
-		//
-		// 原来门控写在"取模型名 → FNV 哈希 → 查 173 英雄的 map → 读 skin id"
-		// **之后**，于是这几件重活每帧都做一遍（144 fps 下每秒 144 次），
-		// 门控形同虚设。真机日志里它与 list probe 的两次写盘一起，
-		// 构成渲染线程上的固定每帧开销。
-		//
-		// 正确顺序：先判断"这一帧该不该查"，再决定要不要读内存。
-		// ================================================================
-		static ::DWORD lastCheck{ 0 };
-		static ::DWORD lastApply{ 0 };
-		static ::DWORD backoffUntil{ 0 };
-		static ::DWORD driftSince{ 0 };
-		static std::int32_t healRun{ 0 };
-		static std::int32_t healTotal{ 0 };
-
-		// 【2026-12-21 issue #3】drift 持续多久才动手。
-		// 100 ms（旧行为：2 次 50 ms 采样）会撞上游戏自己的重生重建窗口；
-		// 1.5 s 让重生流程先落定，再下发皮肤。这是"重生后模型透明"修复的核心。
-		constexpr ::DWORD kRespawnSettleMs{ 1500 };
-
-		const auto now{ ::GetTickCount() };
-
-		// 50 ms 一次足够：144 fps 下 Present 每秒进 144 次，没必要每次都读
-		// 两个 int32；真重置是秒级事件，50 ms 内必然看得到。
-		if (lastCheck != 0 && (now - lastCheck) < 50u)
-			return;
-		lastCheck = now;
-
-		const auto idxCfg{ cheatManager.config->current_combo_skin_index };
-		if (idxCfg <= 0)
-			return;
-
-		const auto model{ player->get_model_str() };
-		if (!model || !model[0])
-			return;
-
-		const auto modelHash{ fnv::hash_runtime(model) };
-		if (modelHash == FNV("Viego") || modelHash == FNV("Sylas"))
-			return;
-
-		const auto stack{ player->get_character_data_stack() };
+		const auto stack{ obj->get_character_data_stack() };
 		if (!stack)
-			return;
-
-		const auto& values{ cheatManager.database->champions_skins[modelHash] };
-		if (values.empty())
-			return;
-
-		const auto idx{ idxCfg - 1 };
-		if (static_cast<std::size_t>(idx) >= values.size())
-			return;
-
-		const auto targetSkin{ values[idx].skin_id };
-
-		static bool armed{ false };
-		if (!armed) {
-			armed = true;
-			r3nz_hb::logv("reapply: watch armed", "idx", idxCfg);
-		}
+			return false;
 
 		const auto baseSkin{ stack->get_skin() };
 		const auto frontSkin{ stack->get_front_skin() };
@@ -693,60 +676,210 @@ namespace d3d_vtable {
 			|| (frontSkin >= 0 && frontSkin != targetSkin) };
 
 		if (!drifted) {
-			// 目标状态稳定：清空计数，下次重生重新计时。
+			// 目标状态稳定：清空计数，下次重生/变身重新计时。
 			driftSince = 0;
 			healRun = 0;
-			return;
+			return false;
 		}
 
-		// 【2026-12-21 issue #3】等游戏自己的重生重建走完再下发。
-		//
-		// 旧逻辑：连续 2 次采样（≈100 ms）就立刻 change_skin()，也就是紧跟
-		// 在游戏把 base_skin.skin 重置回 0 之后约 100 ms 调 update(true)。
-		// 真机（卡莎，死亡→泉水重生）反馈此时模型会一直透明 —— 游戏自己的
-		// 重生重建流程还没结束，两次重建交叠，新模型停在半成品状态。
-		// 现在改成"漂移持续 ≥ kRespawnSettleMs 才动手"，多等这 1.5 s
-		// 只是让选中的皮肤晚一点回来，不会漏掉任何一次重生。
-		if (driftSince == 0)
+		// 等游戏自己的重建走完再下发（kRespawnSettleMs）。
+		if (driftSince == 0) {
 			driftSince = now;
+			return false;
+		}
 		const ::DWORD driftedMs{ now - driftSince };
 		if (driftedMs < kRespawnSettleMs)
-			return;
+			return false;
 
 		if (backoffUntil != 0 && static_cast<std::int32_t>(now - backoffUntil) < 0)
-			return;
+			return false;
 
-		if (lastApply != 0 && (now - lastApply) < 500u)
-			return;
+		if (lastApply != 0 && (now - lastApply) < kHealIntervalMs)
+			return false;
 
 		lastApply = now;
 		driftSince = 0;
 		++healRun;
 		++healTotal;
 
-		if (healRun > 4) {
-			backoffUntil = now + 10000u;
+		if (healRun > kMaxHealRun) {
+			backoffUntil = now + kHealBackoffMs;
 			healRun = 0;
 			static bool once{ false };
 			if (!once) {
 				once = true;
 				r3nz_hb::log("reapply: backing off 10s (drift keeps coming back)");
 			}
-			return;
+			return false;
 		}
 
 		// 这条日志是"重置到底发生在哪一层"的证据：base=base_skin，
-		// front=stack 首元素。两者都会让外观回到默认皮肤，但修法不同。
-		// wait= 是这次漂移持续了多久才动手（应 ≥ 1500，见 kRespawnSettleMs）。
-		char detail[128]{};
-		wsprintfA(detail, "base=%ld front=%ld want=%ld n=%ld wait=%lums",
+		// front=stack 首元素。tag 区分自己（self）与队友/敌人（other）。
+		char detail[144]{};
+		wsprintfA(detail, "%s base=%ld front=%ld want=%ld n=%ld wait=%lums",
+			tag,
 			static_cast<long>(baseSkin), static_cast<long>(frontSkin),
 			static_cast<long>(targetSkin), static_cast<long>(healTotal),
 			static_cast<unsigned long>(driftedMs));
 		r3nz_hb::log("reapply: drift healed", detail);
 
-		player->change_skin(values[idx].model_name, targetSkin);
+		obj->change_skin(model, targetSkin);
+		return true;
 	}
+}
+
+// 玩家自己的漂移看护。
+//
+// 【2027-01-02 issue #5】查表改走 SkinDatabase::resolve_skins()：
+// 豹女/蜘蛛/龙女/纳尔/凯隐开大后模型名变成形态名（NidaleeCougar 等），
+// 直接 champions_skins[modelHash] 落空，原来的实现会在 values.empty()
+// 处提前返回 —— 变身期间整段自愈失效，模型保持自己的皮肤（issue 报告 1）。
+// resolve_skins 按最长前缀回表返回基础英雄的皮肤表，变身期间也能取到
+// 目标皮肤；下发用当前（形态）模型名，update(true) 会按栈顶记录重建。
+static void reapply_player_if_drifted(AIBaseCommon* player, ::DWORD now) noexcept
+{
+	const auto idxCfg{ cheatManager.config->current_combo_skin_index };
+	if (idxCfg <= 0)
+		return;
+
+	const auto model{ player->get_model_str() };
+	if (!model || !model[0])
+		return;
+
+	const auto modelHash{ fnv::hash_runtime(model) };
+	if (modelHash == FNV("Viego") || modelHash == FNV("Sylas"))
+		return;
+
+	SkinDatabase::resolved_skins rs{};
+	if (!cheatManager.database->resolve_skins(model, rs) || !rs.values || rs.values->empty())
+		return;
+
+	const auto idx{ idxCfg - 1 };
+	if (idx < 0 || static_cast<std::size_t>(idx) >= rs.values->size())
+		return;
+
+	const auto targetSkin{ (*rs.values)[idx].skin_id };
+
+	static bool armed{ false };
+	if (!armed) {
+		armed = true;
+		r3nz_hb::logv("reapply: watch armed", "idx", idxCfg);
+	}
+
+	static ::DWORD lastApply{ 0 };
+	static ::DWORD backoffUntil{ 0 };
+	static ::DWORD driftSince{ 0 };
+	static std::int32_t healRun{ 0 };
+	static std::int32_t healTotal{ 0 };
+
+	reapply::heal_if_drifted(player, model, targetSkin, now, "self",
+		driftSince, lastApply, backoffUntil, healRun, healTotal);
+}
+
+// ===================================================================
+// 【2027-01-02 issue #5】队友/敌人（配置过皮肤的）漂移看护。
+//
+// 这是"等等"类反馈里同样存在的缺口：队友/敌人的皮肤只在 heroList
+// 数量变化或 forceApply 时下发一次，而英雄死亡重生不改变列表长度 ——
+// 他们一重生，游戏按服务端皮肤重建外观，我们选的皮肤就永久丢失
+// （直到下一次有人进对局）。现在与玩家看护同一套时序（1.5s 落定 +
+// 500ms 限频 + 连续失败退避）持续兜住。
+//
+// 安全边界：
+//   · 只处理配置过皮肤（config entry > 0）的英雄，没配置的一个字节都不写；
+//   · PracticeTool_TargetDummy / Viego / Sylas 跳过（理由同 init()）；
+//   · 每个对象独立判漂移与落定，写路径复用 change_skin（内部幂等短路，
+//     没漂移时零写入）。
+// ===================================================================
+static void heal_others_if_drifted(AIBaseCommon* player, ::DWORD now) noexcept
+{
+	const auto heroes{ cheatManager.memory->heroList };
+	if (!verify_hero_list(heroes, cheatManager.memory->base))
+		return;
+	if (!is_readable_pointer(player, 0x40))
+		return;
+
+	static ::DWORD lastApply{ 0 };
+	static ::DWORD backoffUntil{ 0 };
+	static std::int32_t healTotal{ 0 };
+
+	// 全局限频：所有其他英雄共用一个下发节奏。
+	if (lastApply != 0 && (now - lastApply) < reapply::kHealIntervalMs)
+		return;
+	if (backoffUntil != 0 && static_cast<std::int32_t>(now - backoffUntil) < 0)
+		return;
+
+	const auto myTeam{ player->get_team() };
+
+	static reapply::other_heal_state slots[reapply::kMaxOtherHealSlots];
+	static std::size_t cursor{ 0 };
+
+	for (std::int32_t i{ 0 }; i < heroes->length; ++i) {
+		const auto hero{ heroes->list[i] };
+		if (!hero || hero == player)
+			continue;
+		if (!is_readable_pointer(hero, 0x40))
+			continue;
+
+		const auto model{ hero->get_model_str() };
+		if (!model || !model[0])
+			continue;
+
+		const auto modelHash{ fnv::hash_runtime(model) };
+		if (modelHash == FNV("PracticeTool_TargetDummy")
+			|| modelHash == FNV("Viego") || modelHash == FNV("Sylas"))
+			continue;
+
+		// 变身期间模型名是形态名，resolve_skins 给出基础英雄的哈希，
+		// 配置键保持与 init() 下发时一致。
+		SkinDatabase::resolved_skins rs{};
+		if (!cheatManager.database->resolve_skins(model, rs) || !rs.values || rs.values->empty())
+			continue;
+
+		const auto& cfgMap{ myTeam != hero->get_team()
+			? cheatManager.config->current_combo_enemy_skin_index
+			: cheatManager.config->current_combo_ally_skin_index };
+		const auto entry{ cfgMap.find(rs.champion_hash) };
+		if (entry == cfgMap.end() || entry->second <= 0)
+			continue;
+		const auto idx{ entry->second - 1 };
+		if (idx < 0 || static_cast<std::size_t>(idx) >= rs.values->size())
+			continue;
+		const auto targetSkin{ (*rs.values)[idx].skin_id };
+
+		reapply::other_heal_state* slot{ nullptr };
+		for (auto& s : slots) {
+			if (s.obj == hero) { slot = &s; break; }
+		}
+		if (!slot) {
+			slot = &slots[cursor];
+			cursor = (cursor + 1) % reapply::kMaxOtherHealSlots;
+			*slot = {};
+			slot->obj = hero;
+		}
+
+		reapply::heal_if_drifted(hero, model, targetSkin, now, "other",
+			slot->driftSince, lastApply, backoffUntil, slot->run, healTotal);
+	}
+}
+
+static void reapply_if_drifted() noexcept
+{
+	const auto player{ cheatManager.memory->localPlayer };
+	if (!player || !AIBaseCommon::stack_offset_usable())
+		return;
+
+	// 50 ms 门控（2026-12-10 卡顿修复保留）：144 fps 下 Present 每秒进
+	// 144 次，没必要每次都读内存；玩家与队友/敌人两组看护共用这一次节拍。
+	static ::DWORD lastCheck{ 0 };
+	const auto now{ ::GetTickCount() };
+	if (lastCheck != 0 && (now - lastCheck) < 50u)
+		return;
+	lastCheck = now;
+
+	reapply_player_if_drifted(player, now);
+	heal_others_if_drifted(player, now);
+}
 
 	static void render() noexcept
 	{
@@ -1537,15 +1670,25 @@ void Hooks::init() noexcept
 
 		if (player && playerStack) {
 			if (cheatManager.config->current_combo_skin_index > 0) {
-				const auto& values{ cheatManager.database->champions_skins[fnv::hash_runtime(player->get_model_str() ? player->get_model_str() : "")] };
-				const auto idx{ cheatManager.config->current_combo_skin_index - 1 };
-				if (idx >= 0 && static_cast<std::size_t>(idx) < values.size()) {
-					r3nz_hb::log("Hooks::init -> player->change_skin (self)");
-					player->change_skin(values[idx].model_name, values[idx].skin_id);
-					r3nz_hb::log("Hooks::init -> player->change_skin returned");
+				// 【2027-01-02 issue #5】改走 resolve_skins：进对局时若玩家
+				// 已处于变身形态（模型名是形态名），也能回表到基础英雄的皮肤表。
+				SkinDatabase::resolved_skins rs{};
+				const char* selfModel{ player->get_model_str() };
+				if (!cheatManager.database->resolve_skins(selfModel, rs)
+					|| !rs.values || rs.values->empty()) {
+					char skipDetail[96]{};
+					wsprintfA(skipDetail, "model=%s", selfModel ? selfModel : "(null)");
+					r3nz_hb::log("Hooks::init self SKIP: no skin table for model", skipDetail);
 				} else {
-					// 兜底表里没有当前英雄时，这里会越界。记下来，绝不静默。
-					r3nz_hb::logv("Hooks::init self SKIP: index out of range", "values", static_cast<long long>(values.size()));
+					const auto idx{ cheatManager.config->current_combo_skin_index - 1 };
+					if (idx >= 0 && static_cast<std::size_t>(idx) < rs.values->size()) {
+						r3nz_hb::log("Hooks::init -> player->change_skin (self)");
+						player->change_skin(selfModel, (*rs.values)[idx].skin_id);
+						r3nz_hb::log("Hooks::init -> player->change_skin returned");
+					} else {
+						// 兜底表里没有当前英雄时，这里会越界。记下来，绝不静默。
+						r3nz_hb::logv("Hooks::init self SKIP: index out of range", "values", static_cast<long long>(rs.values->size()));
+					}
 				}
 			} else {
 				r3nz_hb::log("Hooks::init self SKIP: combo index is 0 (default skin selected)");

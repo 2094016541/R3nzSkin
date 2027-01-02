@@ -39,6 +39,29 @@ public:
 
 	void load() noexcept;
 
+	// ===================================================================
+	// 【2027-01-02 issue #5】形态模型解析（变身英雄的皮肤跟随）
+	//
+	// 变身类英雄（豹女/蜘蛛/龙女/纳尔/凯隐）开大后，游戏会把栈顶记录换成
+	// 形态模型名（NidaleeCougar / EliseSpider / ShyvanaDragon / GnarBig /
+	// KaynRhaast / KaynAssassin），并按服务端皮肤重置。此时按形态模型名
+	// 直接查 champions_skins 必然落空（表键是基础英雄名）。
+	//
+	// 解析顺序：
+	//   1. 按模型名直接查表（未变身时命中，行为与以前完全一致）；
+	//   2. 落空时按「最长前缀」回表：经典皮肤条目的 model_name 即基础
+	//      英雄模型名，形态名 = 基础名 + 后缀（如 Nidalee + Cougar）。
+	//      要求基础名 ≥3 字符且严格短于形态名，避免把英雄本身误判成形态。
+	//
+	// champion_hash 是基础英雄的 FNV 哈希，供 Config 里按英雄存皮肤序号
+	// 的两张 map（ally/enemy）使用 —— 变身期间配置键必须仍是基础英雄。
+	// ===================================================================
+	struct resolved_skins {
+		std::vector<skin_info>* values{ nullptr };   // 基础英雄的皮肤表（非空）
+		std::uint64_t champion_hash{ 0 };            // 基础英雄模型名的 FNV
+	};
+	[[nodiscard]] bool resolve_skins(const char* model, resolved_skins& out) noexcept;
+
 	// 【2026-12-06 新增】把皮肤表里所有会**显示**的字符填进 out。
 	//
 	// 为什么需要它：字体字形集原本是「常用简体 2500 字 + 一段手写的界面用字」。

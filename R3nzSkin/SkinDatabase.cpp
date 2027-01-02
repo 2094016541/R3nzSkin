@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <ranges>
 #include <string>
@@ -337,4 +338,70 @@ void SkinDatabase::load_builtin_fallback() noexcept
 	// 【2026-12-07 移除】饰品/守卫皮肤填充已删除（ward_name_pool /
 	// wards_skins 随四类换肤一并移除）。
 	// 完整实现见 commit 70da1b5 之前的 git 历史。
+}
+
+// ===========================================================================
+// 【2027-01-02 issue #5】形态模型解析
+// ===========================================================================
+// 未变身时按模型名直接查表，行为与直接 champions_skins[hash] 完全一致；
+// 查不到（变身形态模型名）时按最长前缀回表，返回基础英雄的皮肤表。
+// 只读遍历（173 个英雄 × 1 个经典条目），仅在直接查表落空时发生，
+// 变身英雄每 50ms 门控一次，成本可忽略。
+// ===========================================================================
+bool SkinDatabase::resolve_skins(const char* model, resolved_skins& out) noexcept
+{
+	out.values = nullptr;
+	out.champion_hash = 0;
+
+	if (!model || !model[0])
+		return false;
+
+	const auto modelHash{ fnv::hash_runtime(model) };
+	const auto it{ this->champions_skins.find(modelHash) };
+	if (it != this->champions_skins.end() && !it->second.empty()) {
+		out.values = &it->second;
+		out.champion_hash = modelHash;
+		return true;
+	}
+
+	// ---- 最长前缀回表：形态模型名 = 基础英雄名 + 形态后缀 ----
+	const std::size_t mlen{ std::strlen(model) };
+	std::vector<skin_info>* best{ nullptr };
+	std::uint64_t bestHash{ 0 };
+	std::size_t bestLen{ 0 };
+
+	for (auto& kv : this->champions_skins) {
+		if (kv.second.empty())
+			continue;
+
+		// 经典皮肤（skin_id == 0）条目的 model_name 就是基础英雄模型名；
+		// 个别英雄没有 0 号条目时退回第一条。
+		const skin_info* base{ nullptr };
+		for (const auto& si : kv.second) {
+			if (si.skin_id == 0) { base = &si; break; }
+		}
+		if (!base) base = &kv.second.front();
+		if (!base->model_name)
+			continue;
+
+		const std::size_t blen{ std::strlen(base->model_name) };
+		// 基础名至少 3 字符，且必须严格短于形态名（形态 = 基础 + 后缀），
+		// 否则任何已存在的英雄名都会把自己误判成"自己的形态"。
+		if (blen < 3 || blen >= mlen)
+			continue;
+		if (std::strncmp(model, base->model_name, blen) != 0)
+			continue;
+		if (blen > bestLen) {
+			bestLen = blen;
+			bestHash = kv.first;
+			best = &kv.second;
+		}
+	}
+
+	if (!best)
+		return false;
+
+	out.values = best;
+	out.champion_hash = bestHash;
+	return true;
 }

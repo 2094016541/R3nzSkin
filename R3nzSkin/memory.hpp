@@ -183,6 +183,21 @@ public:
 
 	// 【2026-12-07】扫描线程完成后的状态落定，由渲染线程调用（O(1)）。
 	void finish_list_probe() noexcept;
+
+	// ===================================================================
+	// 【2027-01-02 issue #5】SkinId 的进程内测量（实现见 stack_probe.cpp）。
+	//
+	// 变身英雄掉皮肤、召唤物（夹子/小蜘蛛/影子）特效不换肤，根因相同：
+	// 这些路径的皮肤来源是对象上的加密 SkinId 字段（xor_value<int32>），
+	// 而国服 SIG_SKINID hits=0，字段从未被写入。
+	//
+	// 探针只读扫描玩家对象，命中判据见 stack_probe.cpp 的注释；
+	// 全部校验通过才写 offsets::AIBaseCommon::SkinId，否则保持 0
+	// （change_skin 的 haveSkinId 分支关闭，行为与现在完全一致）。
+	// 调用时机由 stack 探针首次成功处驱动，每个进程只跑一次。
+	// ===================================================================
+	bool probe_skin_id(AIBaseCommon* player) noexcept;
+	bool skinIdProbed{ false };
 private:
 	void update(bool gameClient = true) noexcept;
 

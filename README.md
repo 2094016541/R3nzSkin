@@ -285,6 +285,9 @@ ACE 官方产品页公开介绍设备维度能力：
 | **死亡重生后皮肤回默认** | v1.1.0 已修；v1.3.4 起会等游戏重生流程落定（约 1.5 秒）再自动切回所选皮肤。若仍异常，看日志的 `reapply: drift healed`（带 `wait=`） |
 | **死亡重生后模型透明** | issue #3；v1.3.4 已修（自愈等 1.5 秒、不再与游戏重生重建交叠）。日志判据：`reapply: drift healed … wait=15xxms` |
 | **稻草人（费德提克）换肤无效** | v1.3.4 已修：游戏模型名是 `FiddleSticks`（大写 S）、表里曾写成 DDragon 的 `Fiddlesticks` → 查表/探针白名单都对不上。日志应出现 `stack probe: FOUND … model=FiddleSticks` |
+| **变身英雄（豹女/蜘蛛/龙女/纳尔/凯隐）开大后掉皮肤** | issue #5；已修：开大后约 1.5~2 秒内自动切回所选皮肤（形态模型名回表）。期间快捷键与菜单也照常可用 |
+| **夹子 / 小蜘蛛 / 劫的影子等离体特效不换肤** | issue #5；已修：皮肤来源在加密 `SkinId` 字段，改为进程内结构探针自动定位（日志 `skinid probe: FOUND`）。只对**之后**重新生成/施放的影子、夹子生效，已存在的不会追溯。若日志为 `no unique candidate` 则本客户端探针不适用，保持原行为（无害） |
+| **队友/敌人重生后我们给的皮肤丢了** | issue #5 同构缺口；已修：配置过皮肤的其他英雄现在也会持续看护（日志 `reapply: drift healed other …`） |
 | **游戏更新后换肤失效** | 看 `stack probe:` 是 `verified known offset 0x3648`（偏移没变）还是 `verified by layout scan`（偏移变了但已自动找回）。两者都属正常；若出现 `scanned_full=1` 才是真问题 |
 | 游戏闪退 | `SEH caught` 系列、`SIG_GOLDREDIRECT` |
 | 日志找不到 | 三个候选路径（见 4.3） |

@@ -60,12 +60,14 @@
 // int32 equals that name's length, does not happen by accident.
 
 #include <Windows.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
 #include "CheatManager.hpp"
+#include "encryption.hpp"
 #include "fnv_hash.hpp"
 #include "heartbeat.hpp"
 #include "memory.hpp"
@@ -829,5 +831,191 @@ bool Memory::probe_character_data_stack(AIBaseCommon* player) noexcept
 		r3nz_hb::log("stack probe: WARNING", detail);
 	}
 
+	// ===================================================================
+	// 【2027-01-02 issue #5】stack 探针首次成功的同一时刻做 SkinId 测量。
+	//
+	// 时机是刻意的：此刻 change_skin 尚未写入过任何东西（本函数的所有
+	// 调用点都先于 Hooks::init 的 forceApply / GUI 的手动下发），
+	// stack->get_skin() 就是服务端下发的原始皮肤 —— 这是 SkinId
+	// 解密值校验唯一可靠的参照值。错过这个窗口，我们写的皮肤序号会把
+	// "服务端皮肤"和"我们改的皮肤"混在一起，探针就不再可信。
+	// ===================================================================
+	this->probe_skin_id(player);
+
+	return true;
+}
+
+// ===========================================================================
+// 【2027-01-02 issue #5】SkinId 的进程内测量
+// ===========================================================================
+//
+// 现象（真机 / issue #5）：
+//   1. 豹女、蜘蛛等变身英雄开大后，模型回到自己的皮肤；
+//   2. 豹女 W 夹子、蜘蛛的小蜘蛛、劫的影子等召唤物/离体特效不换肤。
+//
+// 根因：这些路径的皮肤来源不是我们改过的 CharacterDataStack，而是对象上的
+// 加密 SkinId 字段（上游 xor_value<std::int32_t>，见 encryption.hpp）。
+// 变身时游戏按 SkinId 重推栈记录；召唤物出生时按施法者的 SkinId 决定外观。
+// 国服 SIG_SKINID hits=0，这个字段从未被写入 —— 模型换肤（走 stack）正常，
+// 皮肤来源在 SkinId 的路径全部保持原样。
+//
+// 不靠特征码，靠结构判据在玩家对象上就地找。xor_value<int32> 的布局
+// （encryption.hpp，#pragma pack(4)，T=int32）：
+//
+//     +0   u8  xor_key_was_init    必为 1（字段在用）
+//     +1   u8  bytes_xor_count     sizeof(T)=4 -> (4-0)/4 = 1
+//     +2   u8  bytes_xor_count_8   4 % 4 = 0
+//     +4   i32 xor_key
+//     +8   u8  value_index         必须 <= 3（表内索引）
+//     +12  i32 values_table[4]
+//
+//     decrypt() = values_table[value_index] ^ ~key   （int32 恰好用满 4 字节）
+//
+// 校验：解密值必须等于当前真实皮肤。本探针在 change_skin 第一次写入之前
+// 运行（由 stack 探针首次成功处调用），此刻 stack->get_skin() 就是服务端
+// 下发的原始皮肤 —— 两个互相独立的来源一致才算命中。
+//
+// 误报概率：四个结构字节（1,1,0,vi<=3）+ 解密值等于特定皮肤序号，联合起来
+// 在 24 KiB 扫描窗口内误报概率可忽略；再要求候选恰好唯一才安装。
+//
+// 安全边界：
+//   · 全程只读。唯一写动作是把命中偏移放进 offsets::AIBaseCommon::SkinId。
+//   · 找不到 / 多命中 / 结构不符 -> 保持 0。change_skin 的 haveSkinId
+//     分支保持关闭，行为与探针存在之前完全一致（零副作用）。
+//   · 扫描窗口限制在 player 所在的已提交可读 Region 内，不跨页。
+//   · 扫描体独立成函数（无 C++ 对象析构），SEH 兜底。
+// ===========================================================================
+namespace {
+
+	struct skinid_scan {
+		std::uint32_t offsets[8]{};
+		int count{ 0 };
+		bool ok{ false };
+	};
+
+	// 扫描 [start, end) 内所有 4 字节对齐的 xor_value<int32> 候选。
+	// start/end 必须落在同一已提交可读 Region 内（调用方保证），
+	// SEH 只是最后一道保险。
+	skinid_scan scan_skinid_candidates(std::uintptr_t start, std::uintptr_t end, std::int32_t want) noexcept
+	{
+		skinid_scan r;
+		__try {
+			for (auto p{ start }; p + 28 <= end; p += 4) {
+				std::uint8_t b[28];
+				std::memcpy(b, reinterpret_cast<const void*>(p), sizeof(b));
+
+				// 结构判据：见上方布局注释。
+				if (b[0] != 1 || b[1] != 1 || b[2] != 0)
+					continue;
+				if (b[8] > 3)
+					continue;
+
+				std::uint32_t key{ 0 }, val{ 0 };
+				std::memcpy(&key, b + 4, 4);
+				std::memcpy(&val, b + 12 + 4 * b[8], 4);
+
+				// decrypt() = table[vi] ^ ~key（int32 场景）
+				if ((val ^ ~key) == static_cast<std::uint32_t>(want)) {
+					if (r.count < 8)
+						r.offsets[r.count] = static_cast<std::uint32_t>(p - start);
+					++r.count;
+				}
+			}
+			r.ok = true;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER) {
+			r.ok = false;
+		}
+		return r;
+	}
+
+} // namespace
+
+bool Memory::probe_skin_id(AIBaseCommon* player) noexcept
+{
+	if (this->skinIdProbed)
+		return offsets::AIBaseCommon::SkinId != 0;
+	this->skinIdProbed = true;
+
+	// 特征码已经解出（外服或未来的国服码命中）：直接沿用，不测量。
+	if (offsets::AIBaseCommon::SkinId != 0)
+		return true;
+
+	if (!player || !AIBaseCommon::stack_offset_usable()) {
+		r3nz_hb::log("skinid probe: SKIP (player or stack offset unusable)");
+		return false;
+	}
+
+	const auto stack{ player->get_character_data_stack() };
+	if (!stack) {
+		r3nz_hb::log("skinid probe: SKIP (stack block unreadable)");
+		return false;
+	}
+
+	// 当前真实皮肤（此刻尚未被我们改过，见调用点注释）。
+	const auto owned{ stack->get_skin() };
+	if (owned < 0 || owned > 200) {
+		r3nz_hb::logv("skinid probe: SKIP (owned skin out of range)", "owned", owned);
+		return false;
+	}
+
+	const auto playerAddr{ reinterpret_cast<std::uintptr_t>(player) };
+
+	// 扫描窗口限制在 player 起始的已提交可读 Region 内，
+	// 且不超过字段偏移上限（与 stack 探针同一上限来源）。
+	MEMORY_BASIC_INFORMATION mbi{};
+	if (::VirtualQuery(player, &mbi, sizeof(mbi)) != sizeof(mbi)
+		|| mbi.State != MEM_COMMIT
+		|| (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+		|| !(mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+			| PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+		r3nz_hb::log("skinid probe: SKIP (player region not readable)");
+		return false;
+	}
+	const auto regionEnd{ reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize };
+	const auto scanEnd{ std::min<std::uintptr_t>(regionEnd,
+		playerAddr + static_cast<std::uintptr_t>(AIBaseCommon::max_field_offset())) };
+
+	const auto scan{ scan_skinid_candidates(playerAddr, scanEnd, owned) };
+	if (!scan.ok) {
+		r3nz_hb::log("skinid probe: SKIP (fault during scan)");
+		return false;
+	}
+	if (scan.count != 1) {
+		// 0 个 = 结构或皮肤来源与本客户端假设不符；多个 = 判据不够唯一。
+		// 两种情况都保持 SkinId=0，绝不让 change_skin 拿着候选去赌。
+		char detail[128]{};
+		wsprintfA(detail, "count=%d owned=%ld", scan.count, static_cast<long>(owned));
+		r3nz_hb::log("skinid probe: no unique candidate", detail);
+		return false;
+	}
+
+	const auto candOff{ static_cast<std::uint64_t>(scan.offsets[0]) };
+	if (candOff < 0x10 || candOff >= AIBaseCommon::max_field_offset()) {
+		r3nz_hb::log("skinid probe: candidate out of range");
+		return false;
+	}
+
+	// 复核：按候选偏移再独立读一遍并解密（这一步用 xor_value 自己的
+	// decrypt() 实现，与扫描循环的展开逻辑互为印证）。
+	bool verified{ false };
+	__try {
+		auto* xv{ reinterpret_cast<xor_value<std::int32_t>*>(playerAddr + candOff) };
+		verified = (xv->decrypt() == owned);
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		verified = false;
+	}
+	if (!verified) {
+		r3nz_hb::log("skinid probe: re-read decrypt mismatch");
+		return false;
+	}
+
+	offsets::AIBaseCommon::SkinId = candOff;
+
+	char detail[160]{};
+	wsprintfA(detail, "off=0x%I64X owned=%ld (VFX/pets path now follows change_skin)",
+		static_cast<unsigned long long>(candOff), static_cast<long>(owned));
+	r3nz_hb::log("skinid probe: FOUND", detail);
 	return true;
 }

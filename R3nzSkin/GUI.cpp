@@ -233,14 +233,16 @@ void GUI::render() noexcept
 					}
 					ImGui::TextDisabled("若持续出现，请查看日志里的 stack probe 行。");
 				} else {
-					const auto champHash{
-						fnv::hash_runtime(playerModel ? playerModel : "") };
-					auto& values{ cheatManager.database->champions_skins[champHash] };
-
-					if (values.empty()) {
+					// 【2027-01-02 issue #5】改走 resolve_skins：变身期间
+					// （模型名是形态名）菜单仍然显示基础英雄的皮肤表，
+					// 选中的皮肤序号也仍然落在基础英雄上。
+					SkinDatabase::resolved_skins rs{};
+					if (!cheatManager.database->resolve_skins(playerModel, rs)
+						|| !rs.values || rs.values->empty()) {
 						ImGui::TextDisabled("当前英雄没有可用的皮肤数据。");
 						ImGui::TextDisabled("（模型名未匹配到皮肤表；请查看日志里的模型名）");
 					} else {
+						auto& values{ *rs.values };
 						ImGui::Text("我的皮肤（%zu 款）:", values.size());
 
 						if (ImGui::Combo("##my_skin", &cheatManager.config->current_combo_skin_index,
@@ -337,11 +339,14 @@ void GUI::render() noexcept
 				//
 				// 保留一个只作用于自己的随机按钮：需求是"改自己的皮肤"，
 				// 这个功能仍然属于该范围。
-				if (playerUsable) {
-					if (ImGui::Button("随机我的皮肤")) {
-						if (const auto& vals{ cheatManager.database->champions_skins[fnv::hash_runtime(playerModel)] };
-							!vals.empty()) {
-							const auto pick{ random(1ull, vals.size()) };
+			if (playerUsable) {
+				if (ImGui::Button("随机我的皮肤")) {
+					// 【2027-01-02 issue #5】变身期间同样按 resolver 回表。
+					SkinDatabase::resolved_skins rs{};
+					if (cheatManager.database->resolve_skins(playerModel, rs)
+						&& rs.values && !rs.values->empty()) {
+						auto& vals{ *rs.values };
+						const auto pick{ random(1ull, vals.size()) };
 							cheatManager.config->current_combo_skin_index = static_cast<std::int32_t>(pick);
 							player->change_skin(vals[pick - 1].model_name, vals[pick - 1].skin_id);
 							// 【2026-12-28 issue #4】随机换肤也是一次手动选择，同步保存。
