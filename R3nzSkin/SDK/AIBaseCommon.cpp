@@ -128,7 +128,8 @@ bool AIBaseCommon::checkSpecialSkins(const char* model, const std::int32_t skin)
 	return false;
 }
 
-void AIBaseCommon::change_skin(const char* model, const std::int32_t skin) noexcept
+void AIBaseCommon::change_skin(const char* model, const std::int32_t skin,
+	bool force_rebuild) noexcept
 {
 	if (skin == -1)
 		return;
@@ -161,13 +162,18 @@ void AIBaseCommon::change_skin(const char* model, const std::int32_t skin) noexc
 	// 「base_skin 在 0x18」算的地址，真机 strOff=0x88 时读的是块内无关位置。
 	// 改走 get_skin()：它按实测偏移取址，且未测出时返回 -1（此时短路不成立，
 	// 继续往下走，由 set_skin() 自己决定能否写）。
+	//
+	// 【2027-01-02 issue #6】force_rebuild 时跳过本短路：看护的确认步要在
+	// "字段值已正确、但外观重建撞车停在半成品"的场景下无条件重建一次。
 	{
-		const auto curModel{ this->get_model_str() };
-		const auto curSkin{ stack->get_skin() };
-		if (curSkin >= 0 && curSkin == skin && curModel && model
-			&& std::strcmp(curModel, model) == 0
-			&& stack->front_matches(skin)) {
-			return;
+		if (!force_rebuild) {
+			const auto curModel{ this->get_model_str() };
+			const auto curSkin{ stack->get_skin() };
+			if (curSkin >= 0 && curSkin == skin && curModel && model
+				&& std::strcmp(curModel, model) == 0
+				&& stack->front_matches(skin)) {
+				return;
+			}
 		}
 	}
 

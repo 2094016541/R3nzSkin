@@ -618,12 +618,14 @@ namespace d3d_vtable {
 	//   · 只在用户确实选了皮肤（current_combo_skin_index > 0）时工作 ——
 	//     选了"默认"就不该有任何写入，否则用户回不到原皮。
 	//   · 偏移 / 玩家 / 模型名任一读不到就直接返回，不猜。
-	//   · 【2026-12-21 issue #3】漂移必须**持续 kRespawnSettleMs 才处理**：
-	//     原来只等"连续 2 次采样"（≈100 ms）就立刻调 update(true)。真机反馈
-	//     （卡莎换肤 → 死亡 → 泉水重生）模型变成透明：重置回 0 之后约 100 ms
-	//     正是游戏自己的"重生重建角色外观"还在跑的时候，此时再调一次
-	//     update(true) 会把模型留在半成品状态（透明）。现在改成先等游戏的
-	//     重生流程落定，再下发皮肤 —— 代价只是重生后皮肤晚 ~1.5 s 回来。
+	//   · 【2026-12-21 issue #3 / 2027-01-02 issue #6】漂移先快速下发、
+	//     再确认重建：原来"连续 2 次采样（≈100 ms）就立刻调 update(true)"
+	//     会撞上游戏自己的重生重建，把模型留在半成品（透明）；于是改成了
+	//     固定等 1.5s —— 但代价是每次复活皮肤都要 1.5~2s 才回来（用户
+	//     本轮反馈）。现在改成两段式：漂移持续 250ms 就下发（常见情况
+	//     ~0.3s 回皮），下发 1.2s 后无条件 force 重建一次兜底 —— 早期
+	//     下发若真撞上了重建，字段值此时已正确、只有跳过幂等短路的
+	//     force 路径能把半成品模型修复，最坏 ~1.2s 内被确认步纠正。
 	//   · 同一目标最多每 500 ms 自愈一次；连续自愈超过 4 次说明"写完立刻
 	//     又被重置"，此时退避 10 秒并留一条日志，避免变成每 500 ms 一次的
 	//     写入抖动。
@@ -640,10 +642,21 @@ namespace d3d_vtable {
 	// ===================================================================
 // ===================================================================
 // 【2027-01-02 issue #5】看护参数与逐对象状态槽（玩家 + 队友/敌人共用）。
+// 【2027-01-02 issue #6】落定窗口 1500ms -> 250ms，并新增"确认重建"步：
+//   1500ms 是 2026-12-21 issue #3 为修"重生模型透明"加的保守等待 ——
+//   代价是每次复活皮肤都要 1.5~2s 才回来（用户本轮反馈）。现在改为：
+//     · 快速步：漂移持续 kRespawnSettleMs(250ms) 即下发，常见情况
+//       ~0.3s 内皮肤回来；
+//     · 确认步：下发后 kConfirmDelayMs(1200ms) 无条件 force_rebuild
+//       重建一次。若快速步撞上了游戏自己的重生重建（旧透明问题），
+//       此时字段值已正确、正常路径会被幂等短路挡住，只有 force 路径
+//       能把半成品模型重建干净 —— 最坏情况从"永远透明/永远等 1.5s"
+//       变成"最多 ~1.2s 后被确认步修正"。
 // ===================================================================
 namespace reapply {
 
-	constexpr ::DWORD kRespawnSettleMs{ 1500 };   // 漂移持续多久才动手
+	constexpr ::DWORD kRespawnSettleMs{ 250 };    // 漂移持续多久才下发（快速步）
+	constexpr ::DWORD kConfirmDelayMs{ 1200 };   // 下发后多久做一次确认重建
 	constexpr ::DWORD kHealIntervalMs{ 500 };     // 两次下发之间的最小间隔
 	constexpr ::DWORD kHealBackoffMs{ 10000 };    // 连续自愈失败后的退避
 	constexpr std::int32_t kMaxHealRun{ 4 };
@@ -653,22 +666,46 @@ namespace reapply {
 	struct other_heal_state {
 		const void* obj{ nullptr };
 		::DWORD driftSince{ 0 };
+		::DWORD confirmAt{ 0 };
 		std::int32_t run{ 0 };
 	};
 	constexpr std::size_t kMaxOtherHealSlots{ 16 };
 
 	// 通用漂移自愈：base_skin 与 stack 首元素任一与目标皮肤不符、
 	// 且漂移持续 kRespawnSettleMs 以上，才下发一次 change_skin。
-	// 时序规则与 2026-12-21 issue #3 的修复一致（等游戏自己的重建流程
-	// 落定，避免与重生/变身重建交叠把模型留在半成品状态）。
+	//
+	// 【2027-01-02 issue #6】确认步挂在 confirmAt 上，**先于** drifted
+	// 判断执行 —— 确认时刻到达时字段多半已正确（drift==false），但恰恰
+	// 这种"无漂移"场景才需要 force 重建去修复早期下发留下的半成品外观。
 	bool heal_if_drifted(AIBaseCommon* obj, const char* model, std::int32_t targetSkin,
 		::DWORD now, const char* tag,
-		::DWORD& driftSince, ::DWORD& lastApply, ::DWORD& backoffUntil,
+		::DWORD& driftSince, ::DWORD& confirmAt, ::DWORD& lastApply, ::DWORD& backoffUntil,
 		std::int32_t& healRun, std::int32_t& healTotal) noexcept
 	{
 		const auto stack{ obj->get_character_data_stack() };
 		if (!stack)
 			return false;
+
+		// ---- 确认步（issue #6）：到点就无条件重建一次 ----
+		// 退避期间不发确认（那时说明游戏在持续重置，写入只会火上浇油）；
+		// 与普通下发共用 lastApply 节拍，避免确认步紧跟一次新的下发。
+		if (confirmAt != 0
+			&& static_cast<std::int32_t>(now - confirmAt) >= 0
+			&& (backoffUntil == 0 || static_cast<std::int32_t>(now - backoffUntil) >= 0)
+			&& (lastApply == 0 || (now - lastApply) >= kHealIntervalMs))
+		{
+			confirmAt = 0;
+			lastApply = now;
+			++healTotal;
+
+			char detail[128]{};
+			wsprintfA(detail, "%s want=%ld n=%ld", tag,
+				static_cast<long>(targetSkin), static_cast<long>(healTotal));
+			r3nz_hb::log("reapply: confirm rebuild", detail);
+
+			obj->change_skin(model, targetSkin, true);
+			return true;
+		}
 
 		const auto baseSkin{ stack->get_skin() };
 		const auto frontSkin{ stack->get_front_skin() };
@@ -682,7 +719,7 @@ namespace reapply {
 			return false;
 		}
 
-		// 等游戏自己的重建走完再下发（kRespawnSettleMs）。
+		// 快速步：漂移持续 kRespawnSettleMs 即下发（issue #6：250ms）。
 		if (driftSince == 0) {
 			driftSince = now;
 			return false;
@@ -705,6 +742,7 @@ namespace reapply {
 		if (healRun > kMaxHealRun) {
 			backoffUntil = now + kHealBackoffMs;
 			healRun = 0;
+			confirmAt = 0;
 			static bool once{ false };
 			if (!once) {
 				once = true;
@@ -724,6 +762,9 @@ namespace reapply {
 		r3nz_hb::log("reapply: drift healed", detail);
 
 		obj->change_skin(model, targetSkin);
+		// 挂一次确认：kConfirmDelayMs 后无条件 force 重建（issue #6）。
+		// 若期间又发生新的漂移自愈，confirmAt 会被顺延，始终只有一次待确认。
+		confirmAt = now + kConfirmDelayMs;
 		return true;
 	}
 }
@@ -769,11 +810,12 @@ static void reapply_player_if_drifted(AIBaseCommon* player, ::DWORD now) noexcep
 	static ::DWORD lastApply{ 0 };
 	static ::DWORD backoffUntil{ 0 };
 	static ::DWORD driftSince{ 0 };
+	static ::DWORD confirmAt{ 0 };
 	static std::int32_t healRun{ 0 };
 	static std::int32_t healTotal{ 0 };
 
 	reapply::heal_if_drifted(player, model, targetSkin, now, "self",
-		driftSince, lastApply, backoffUntil, healRun, healTotal);
+		driftSince, confirmAt, lastApply, backoffUntil, healRun, healTotal);
 }
 
 // ===================================================================
@@ -782,8 +824,8 @@ static void reapply_player_if_drifted(AIBaseCommon* player, ::DWORD now) noexcep
 // 这是"等等"类反馈里同样存在的缺口：队友/敌人的皮肤只在 heroList
 // 数量变化或 forceApply 时下发一次，而英雄死亡重生不改变列表长度 ——
 // 他们一重生，游戏按服务端皮肤重建外观，我们选的皮肤就永久丢失
-// （直到下一次有人进对局）。现在与玩家看护同一套时序（1.5s 落定 +
-// 500ms 限频 + 连续失败退避）持续兜住。
+// （直到下一次有人进对局）。现在与玩家看护同一套时序（250ms 快速下发 +
+// 1.2s 确认重建 + 500ms 限频 + 连续失败退避，见 issue #6）持续兜住。
 //
 // 安全边界：
 //   · 只处理配置过皮肤（config entry > 0）的英雄，没配置的一个字节都不写；
@@ -859,7 +901,7 @@ static void heal_others_if_drifted(AIBaseCommon* player, ::DWORD now) noexcept
 		}
 
 		reapply::heal_if_drifted(hero, model, targetSkin, now, "other",
-			slot->driftSince, lastApply, backoffUntil, slot->run, healTotal);
+			slot->driftSince, slot->confirmAt, lastApply, backoffUntil, slot->run, healTotal);
 	}
 }
 

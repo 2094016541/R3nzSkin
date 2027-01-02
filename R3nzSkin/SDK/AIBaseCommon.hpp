@@ -114,7 +114,14 @@ public:
 	// 供 memory.cpp 的实证校验与探针共用同一上限，避免两处写不同的魔数。
 	static constexpr std::uint64_t max_field_offset() noexcept { return kMaxFieldOffset; }
 
-	void change_skin(const char* model, const std::int32_t skin) noexcept;
+	// force_rebuild（2027-01-02 issue #6）：跳过幂等短路，无条件走完整
+	// 写入 + update(true) 重建。用途：漂移看护"快速下发"之后的确计步 ——
+	// 若早期下发撞上游戏自己的重生/变身重建，模型可能停在半成品状态，
+	// 而此时皮肤字段已是目标值，正常路径的幂等短路会拒绝重写，透明模型
+	// 就永远无人修复。force=true 由看护在确认时刻调用一次，把外观干净地
+	// 重建出来；普通调用点（GUI/热键/init）不传，行为与原来逐字节一致。
+	void change_skin(const char* model, const std::int32_t skin,
+		bool force_rebuild = false) noexcept;
 private:
 	bool checkSpecialSkins(const char* model, const std::int32_t skin) noexcept;
 };

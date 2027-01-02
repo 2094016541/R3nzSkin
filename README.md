@@ -282,10 +282,10 @@ ACE 官方产品页公开介绍设备维度能力：
 | 进对局卡住几秒 | `list probe: BEGIN` 的 tid 是否等于 Present 的 tid |
 | 皮肤选了没反应 | 是否选了「默认」；`change_skin: dispatch` 的 `layoutOk` 是否为 1 |
 | **选好的皮肤下次进游戏又变回默认** | v1.3.5 起会按英雄记住上次选择（`文档\R3nzSkin\R3nzSkin64` 里的 `<英雄模型名>.current_combo_skin_index`）。日志应出现 `config: restored saved skin for champion  idx=N` |
-| **死亡重生后皮肤回默认** | v1.1.0 已修；v1.3.4 起会等游戏重生流程落定（约 1.5 秒）再自动切回所选皮肤。若仍异常，看日志的 `reapply: drift healed`（带 `wait=`） |
-| **死亡重生后模型透明** | issue #3；v1.3.4 已修（自愈等 1.5 秒、不再与游戏重生重建交叠）。日志判据：`reapply: drift healed … wait=15xxms` |
+| **死亡重生后皮肤回默认** | v1.1.0 已修；v1.3.5 起快速恢复：漂移 0.25 秒即自动切回所选皮肤，1.2 秒后还会强制重建一次兜底。日志判据 `reapply: drift healed`（`wait=` 应为 ~250ms）+ `reapply: confirm rebuild` |
+| **死亡重生后模型透明** | issue #3；已修：早期下发若撞上游戏重生重建，确认步（`reapply: confirm rebuild`，跳过幂等短路）会在 1.2 秒内把半成品模型重建干净，不会停留 |
 | **稻草人（费德提克）换肤无效** | v1.3.4 已修：游戏模型名是 `FiddleSticks`（大写 S）、表里曾写成 DDragon 的 `Fiddlesticks` → 查表/探针白名单都对不上。日志应出现 `stack probe: FOUND … model=FiddleSticks` |
-| **变身英雄（豹女/蜘蛛/龙女/纳尔/凯隐）开大后掉皮肤** | issue #5；已修：开大后约 1.5~2 秒内自动切回所选皮肤（形态模型名回表）。期间快捷键与菜单也照常可用 |
+| **变身英雄（豹女/蜘蛛/龙女/纳尔/凯隐）开大后掉皮肤** | issue #5；已修：开大后约 0.3 秒内自动切回所选皮肤（形态模型名回表）。期间快捷键与菜单也照常可用 |
 | **夹子 / 小蜘蛛 / 劫的影子等离体特效不换肤** | issue #5；已修：皮肤来源在加密 `SkinId` 字段，改为进程内结构探针自动定位（日志 `skinid probe: FOUND`）。只对**之后**重新生成/施放的影子、夹子生效，已存在的不会追溯。若日志为 `no unique candidate` 则本客户端探针不适用，保持原行为（无害） |
 | **队友/敌人重生后我们给的皮肤丢了** | issue #5 同构缺口；已修：配置过皮肤的其他英雄现在也会持续看护（日志 `reapply: drift healed other …`） |
 | **游戏更新后换肤失效** | 看 `stack probe:` 是 `verified known offset 0x3648`（偏移没变）还是 `verified by layout scan`（偏移变了但已自动找回）。两者都属正常；若出现 `scanned_full=1` 才是真问题 |
