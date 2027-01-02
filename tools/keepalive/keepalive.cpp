@@ -1958,6 +1958,49 @@ static void DoBrowse()
     SetMsg(L"已更新游戏目录。", K_MUTED);
 }
 
+// ---------------------------------------------------------------- 拖拽填入
+// 【2027-01-02 体验优化】把 Game 目录（或它的上级目录）、League of Legends.exe、
+// hid.dll 直接拖进窗口即可填入游戏目录。只读判断，不改任何逻辑路径；
+// 校验规则与「浏览…」一致（目录里必须真的有 League of Legends.exe）。
+static void HandleDrop(HDROP hdrop)
+{
+    wchar_t path[MAX_PATH * 4]{};
+    UINT n = DragQueryFileW(hdrop, 0, path, _countof(path));
+    DragFinish(hdrop);
+    if (n == 0) return;
+
+    std::wstring gd;
+    DWORD attr = GetFileAttributesW(path);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        gd = path;
+    } else {
+        // 文件：只认 League of Legends.exe / hid.dll，取其所在目录。
+        size_t pos = std::wstring(path).find_last_of(L"\\/");
+        std::wstring name = (pos == std::wstring::npos) ? path : (path + pos + 1);
+        if (EqualsNoCase(name, L"League of Legends.exe") || EqualsNoCase(name, L"hid.dll")) {
+            gd = DirName(path);
+        }
+    }
+
+    // 拖的是安装根目录时自动下钻一层 Game（WeGame 目录结构常见）。
+    if (!gd.empty() && !FileExists(Join(gd, L"League of Legends.exe"))) {
+        if (FileExists(Join(gd, L"Game\\League of Legends.exe")))
+            gd = Join(gd, L"Game");
+    }
+
+    if (gd.empty() || !FileExists(Join(gd, L"League of Legends.exe"))) {
+        SetMsg(L"拖拽未生效：请拖入 Game 目录，或其中的 League of Legends.exe / hid.dll。", K_WARN);
+        return;
+    }
+
+    SetWindowTextW(ui.hEdit, gd.c_str());
+    ui.autoFound = true;
+    UpdateStatus(false);
+    SetMsg(L"已从拖拽填入游戏目录。", K_OK);
+    InvalidateRect(ui.hwnd, nullptr, FALSE);
+    UpdateWindow(ui.hwnd);
+}
+
 static void Activate(int id)
 {
     switch (id) {
@@ -1996,6 +2039,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             hwnd, (HMENU)1001, g_inst, nullptr);
         SendMessageW(ui.hEdit, WM_SETFONT, (WPARAM)ui.fUi, TRUE);
         SendMessageW(ui.hEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(2), S(2)));
+        DragAcceptFiles(hwnd, TRUE);   // 体验优化：支持拖拽填入游戏目录
         SetTimer(hwnd, 1, 40, nullptr);   // 首次自动探测游戏目录
         SetTimer(hwnd, 2, 1200, nullptr); // 轻量实时刷新（安装/卸载外也能跟上状态变化）
         return 0;
@@ -2008,7 +2052,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 SetMsg(L"正在查找游戏目录…", K_MUTED);
                 UpdateStatus(true);
                 SetCursor(old);
-                if (!ui.autoFound) SetMsg(L"未自动找到游戏目录，请点「浏览…」选择 League of Legends.exe 所在目录。", K_WARN);
+                if (!ui.autoFound) SetMsg(L"未自动找到游戏目录：点「浏览…」选择，或直接把 Game 文件夹拖进本窗口。", K_WARN);
                 else SetMsg(L"准备就绪。确认游戏目录后点「安装」即可。", K_MUTED);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -2097,8 +2141,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     }
+    case WM_DROPFILES:
+        if (!ui.busy) HandleDrop((HDROP)wp);
+        return 0;
     case WM_KEYDOWN:
         if (wp == VK_RETURN && !ui.busy) { Activate(BTN_INSTALL); return 0; }
+        if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
         break;
     case WM_CLOSE:
         DestroyWindow(hwnd);
@@ -2161,8 +2209,30 @@ static HWND CreateGuiWindow(bool show)
     return h;
 }
 
+// 【2027-01-02 体验优化】单实例：GUI 只允许跑一个。
+// 双击第二次时把已有窗口唤到前台并退出新进程 —— 两个 GUI 同时装/卸
+// 会互相踩（一个在写 hid.dll 另一个在删）。互斥体故意持有到进程退出
+// 不释放（首实例退出时内核自动回收）；创建失败时放行，绝不因此卡死。
+static bool TryFocusExistingGui()
+{
+    HANDLE m = CreateMutexW(nullptr, TRUE, L"Local\\R3nzSkinInjectorGui");
+    if (!m) return false;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND prev = FindWindowW(L"R3nzSkinInjectorGui", nullptr);
+        if (prev) {
+            if (IsIconic(prev)) ShowWindowAsync(prev, SW_RESTORE);
+            SetForegroundWindow(prev);
+        }
+        CloseHandle(m);
+        return true;
+    }
+    // 首个实例：句柄保持持有（不存全局、不释放），进程退出即回收。
+    return false;
+}
+
 static int RunGui(bool selfTest)
 {
+    if (!selfTest && TryFocusExistingGui()) return 0;
     HWND h = CreateGuiWindow(!selfTest);
     if (!h) {
         OutLine(L"[FAIL] 创建窗口失败");
