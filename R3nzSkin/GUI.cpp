@@ -270,15 +270,19 @@ void GUI::render() noexcept
 						ImGui::TextDisabled("快捷键 PageUp/PageDown 可直接切换皮肤（可在「其它设置」改键）。");
 
 						// ================================================
-						// 【2026-12-05 新增】炫彩选择
+						// 【2027-01-02 issue #7】炫彩说明
 						//
-						// 游戏里"炫彩"不是独立的 skin id，而是同一个皮肤下的
-						// gear 序号（CharacterDataStack::base_skin.gear）。
-						// 所以选炫彩 = 在当前皮肤上改 gear 并触发 update。
+						// 炫彩已经是皮肤列表里的**独立条目**（名称带「炫彩」，
+						// 每个炫彩有自己的 skin_id，来自 Data Dragon 生成表，
+						// 如奥恩「创乐之神」的 12~16 号），选中即换，无需额外操作。
 						//
-						// chroma_names 由 LCU 采集（tools/datamine/lcu_fetch_skins.py）
-						// 提供；未采集时该列表为空，控件显示"（该皮肤无炫彩数据）"。
+						// gear 型炫彩（skin_info::chroma_names，需 LCU 采集）当前
+						// 没有数据源，9287 条里 chromas=0，列表恒为空。因此：
+						//   1. 不再渲染"（该皮肤无炫彩数据）"——那是死分支的
+						//      误导文案（issue #7 用户反馈）；
+						//   2. 只有真有 chroma_names 数据时才渲染炫彩下拉框。
 						// ================================================
+						ImGui::TextDisabled("名称带「炫彩」的条目就是该皮肤的炫彩版，直接选择即可。");
 						const auto selIdx{ cheatManager.config->current_combo_skin_index };
 						if (selIdx > 0 && static_cast<std::size_t>(selIdx) <= values.size()) {
 							auto& pick{ values[selIdx - 1] };
@@ -299,8 +303,6 @@ void GUI::render() noexcept
 									stackSafe->update(true);
 									cheatManager.config->save();
 								}
-							} else {
-								ImGui::TextDisabled("（该皮肤无炫彩数据）");
 							}
 						}
 					}
